@@ -7,8 +7,21 @@ public protocol TextPlanner: Sendable {
 extension CloudBrain: TextPlanner {}
 
 extension CompatibleBrain: TextPlanner {
-    /// The only read-only tool exposed when explicit home fixtures are supplied.
+    /// The read-only home query tool exposed when explicit home fixtures are supplied.
     public static let statusToolName = "home_status"
+    /// The restricted low-risk local media/volume tool exposed during compatible planning.
+    public static let mediaToolName = "media_control"
+
+    /// Low-risk media playback and system-audio tools permitted in compatible mode.
+    public static let allowedMediaTools: Set<Tool> = [
+        .play, .pause, .seek, .nextTrack, .previousTrack,
+        .systemVolume, .adjustSystemVolume, .muteSystem, .unmuteSystem
+    ]
+
+    private static let mediaActionNames = [
+        "pause", "play", "next", "previous", "seek",
+        "set_volume", "adjust_volume", "mute", "unmute"
+    ]
 
     private static let maxResponseBytes = 262_144
     private static let maxReplyLength = 180
@@ -16,39 +29,28 @@ extension CompatibleBrain: TextPlanner {
     private static let probePrompt = "连接测试：请用简短中文回复“已就绪”，不要执行任何操作。"
 
     public func plan(_ text: String, context: [String], state: String, mediaOnly: Bool, fixtures: [String]? = nil) async throws -> Plan {
-        try Task.checkCancellation()
-        guard !mediaOnly else {
-            throw Problem.message("兼容模型仅支持中文对话和只读查询，不支持快捷指令媒体控制")
-        }
-        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedText.isEmpty, !Self.containsIllegalControlCharacter(trimmedText) else {
-            throw Problem.message("输入内容无效，未发送给兼容模型")
-        }
-        let allowedFixtures = try Self.normalizedFixtures(fixtures)
-        let body = try buildRequestBody(text: trimmedText, context: context, fixtures: allowedFixtures)
-
-        let data: Data
-        do {
-            data = try await postChat(body)
-        } catch let problem as Problem {
-            throw problem
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            try Task.checkCancellation()
-            throw Problem.message("兼容服务请求失败，未获得模型回复")
-        }
-
-        try Task.checkCancellation()
-        let plan = try Self.parseResponse(data, fixtures: allowedFixtures)
-        return try plan.checked(mediaOnly: mediaOnly, desktop: false)
+        try await planInternal(
+            text,
+            context: context,
+            state: state,
+            mediaOnly: mediaOnly,
+            fixtures: fixtures,
+            allowTools: true
+        )
     }
 
     /// Verify basic Chinese chat connectivity using a synthetic request with no real context or tools.
     public func probe() async throws -> String {
         try Task.checkCancellation()
         let start = ContinuousClock.now
-        let result = try await plan(Self.probePrompt, context: [], state: "", mediaOnly: false, fixtures: nil)
+        let result = try await planInternal(
+            Self.probePrompt,
+            context: [],
+            state: "",
+            mediaOnly: false,
+            fixtures: nil,
+            allowTools: false
+        )
         try Task.checkCancellation()
         guard result.steps.isEmpty else {
             throw Problem.message("兼容服务测试返回了非预期动作，未通过")
@@ -59,21 +61,134 @@ extension CompatibleBrain: TextPlanner {
         return "对话测试通过 · \(model) · \(ms) ms · \(preview)"
     }
 
+    /// Checks whether a single step satisfies the compatible-mode hard safety boundary.
+    public static func isValidCompatibleStep(_ step: ToolCall) -> Bool {
+        step.valid && (step.action == .homeStatus || allowedMediaTools.contains(step.action))
+    }
+
+    /// Enforces the compatible-mode hard safety boundary on a parsed plan:
+    /// empty, all `.homeStatus` (unique, <= 6), or all low-risk media/volume actions —
+    /// never home writes, never desktop actions, and never mixing home queries with media actions.
+    public static func validateCompatiblePlan(_ plan: Plan) throws -> Plan {
+        guard !plan.steps.isEmpty else { return plan }
+        guard plan.steps.count <= maxQueryTargets else {
+            throw Problem.message("兼容模型返回的操作数量超出限制，未执行")
+        }
+        for step in plan.steps {
+            guard step.valid else {
+                throw Problem.message("兼容模型动作参数无效，未执行")
+            }
+            if step.action.desktop {
+                throw Problem.message("兼容模式禁止执行桌面控制，已拒绝")
+            }
+            if step.action.household && step.action != .homeStatus {
+                throw Problem.message("兼容模式禁止执行家居写操作，已拒绝")
+            }
+            guard step.action == .homeStatus || allowedMediaTools.contains(step.action) else {
+                throw Problem.message("兼容模型返回了未授权的动作，已拒绝")
+            }
+        }
+        let hasHomeStatus = plan.steps.contains { $0.action == .homeStatus }
+        let hasMedia = plan.steps.contains { allowedMediaTools.contains($0.action) }
+        guard !(hasHomeStatus && hasMedia) else {
+            throw Problem.message("兼容模式不允许将家居查询与媒体控制混合在同一轮调用中，未执行")
+        }
+        if hasHomeStatus {
+            let names = plan.steps.map(\.text)
+            guard Set(names).count == names.count else {
+                throw Problem.message("兼容模型重复指定了同一设备，未执行")
+            }
+        }
+        return plan
+    }
+
+    /// Identifies network/service-unreachable failures (never cancellations or model/protocol errors).
+    public static func isConnectivityError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let urlError = error as? URLError {
+            return urlError.code != .cancelled
+        }
+        if error is POSIXError {
+            return true
+        }
+        if let problem = error as? Problem, case .message(let text) = problem {
+            if text.hasPrefix("无法连接兼容服务") { return true }
+            if text.contains("HTTP 502") || text.contains("HTTP 503") || text.contains("HTTP 504") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func planInternal(
+        _ text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]?,
+        allowTools: Bool
+    ) async throws -> Plan {
+        try Task.checkCancellation()
+        guard !mediaOnly else {
+            throw Problem.message("兼容模型仅支持中文对话、只读查询和低风险媒体控制，不支持快捷指令入口")
+        }
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty, !Self.containsIllegalControlCharacter(trimmedText) else {
+            throw Problem.message("输入内容无效，未发送给兼容模型")
+        }
+        let allowedFixtures = allowTools ? try Self.normalizedFixtures(fixtures) : nil
+        let body = try buildRequestBody(
+            text: trimmedText,
+            context: context,
+            fixtures: allowedFixtures,
+            allowTools: allowTools
+        )
+
+        let data: Data
+        do {
+            data = try await postChat(body)
+        } catch let problem as Problem {
+            throw problem
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let posix as POSIXError {
+            try Task.checkCancellation()
+            _ = posix
+            throw Problem.message("无法连接兼容服务，请检查地址、服务状态及超时设置")
+        } catch {
+            try Task.checkCancellation()
+            throw Problem.message("兼容服务请求失败，未获得模型回复")
+        }
+
+        try Task.checkCancellation()
+        let plan = try Self.parseResponse(data, fixtures: allowedFixtures, allowTools: allowTools)
+        let validated = try Self.validateCompatiblePlan(plan)
+        return try validated.checked(mediaOnly: mediaOnly, desktop: false)
+    }
+
     // MARK: - Request Construction
 
-    private func buildRequestBody(text: String, context: [String], fixtures: [String]?) throws -> Data {
+    private func buildRequestBody(text: String, context: [String], fixtures: [String]?, allowTools: Bool) throws -> Data {
         let systemPrompt: String
-        if let fixtures {
+        if !allowTools {
+            systemPrompt = """
+            你是中文家庭助手，当前仅用于连接测试与普通中文对话，没有任何可用工具，不能控制设备、媒体或电脑。
+            请直接用简短、清晰、单行的中文自然回答，不要声称已执行任何操作。
+            """
+        } else if let fixtures {
             let list = fixtures.map { "「\($0)」" }.joined(separator: "、")
             systemPrompt = """
-            你是中文家庭助手，当前仅支持对话澄清和只读状态查询，禁止修改任何设备状态或执行控制操作。
-            仅当用户明确询问设备当前开关或在线状态时，才可调用一次 \(Self.statusToolName) 工具，并传入参数 names（字符串数组，最多 \(Self.maxQueryTargets) 项，不可重复，必须严格从以下列表选择）：\(list)。
-            如果用户要求开关灯、调光、运行场景、控制电脑或媒体，或者表达否定、取消、假设、歧义或目标不在列表中，请不要调用任何工具，直接用简短单行中文回答或澄清，不要声称已执行操作。
+            你是中文家庭助手，当前仅支持中文对话、已列出家庭设备的只读状态查询（\(Self.statusToolName)）和低风险本地媒体/系统音量控制（\(Self.mediaToolName)）。
+            严格禁止修改任何家庭设备状态（如打开、关闭、调暗、调亮、运行场景），也禁止执行任何电脑桌面或应用控制操作。
+            仅当用户明确询问设备当前开关或在线状态时，才可调用一次 \(Self.statusToolName)，参数 names 必须严格从以下列表选择（最多 \(Self.maxQueryTargets) 项，不可重复）：\(list)。
+            仅当用户明确要求媒体播放或系统音量控制时，才可调用一次 \(Self.mediaToolName)；如果句子中先否定了家庭设备操作再要求媒体控制（例如「先别关灯，暂停电影」），请只调用 \(Self.mediaToolName)（action 为 "pause"），绝对不要触碰灯光。
+            如果用户要求打开/关闭/调暗家庭设备、运行场景、控制电脑应用，或者表达取消（如「算了」「别动」「什么都别做」）、纯否定（如「先别关」「不要暂停」）、转述引用、歧义或目标不在列表中，请不要调用任何工具，直接用简短单行中文回复或澄清，不要声称已执行操作。
             """
         } else {
             systemPrompt = """
-            你是中文家庭助手，当前仅用于普通中文对话与问答，没有任何可用工具，不能控制设备、媒体或电脑。
-            请直接用简短、清晰、单行的中文自然回答；如果用户要求执行控制动作，请简短说明当前仅支持对话，不要假装已执行。
+            你是中文家庭助手，当前仅支持中文对话和低风险本地媒体/系统音量控制（\(Self.mediaToolName)），没有任何家庭设备查询、家庭写操作或电脑桌面控制工具。
+            仅当用户明确要求媒体播放或系统音量控制时，才可调用一次 \(Self.mediaToolName)；如果句子中先否定了其他操作再要求媒体控制（例如「先别关，暂停电影」），请只调用 \(Self.mediaToolName)（action 为 "pause"）。
+            如果用户要求打开/关闭/调暗灯光或家庭设备、运行场景、控制电脑应用，或者表达取消（如「算了」「别动」「什么都别做」）、纯否定、转述引用或提到未知设备，请不要调用任何工具，直接用简短单行中文回复或澄清，不要声称已执行操作。
             """
         }
 
@@ -100,32 +215,58 @@ extension CompatibleBrain: TextPlanner {
             ]
         ]
 
-        if let fixtures {
-            let parameters: [String: Any] = [
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["names"],
-                "properties": [
-                    "names": [
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": Self.maxQueryTargets,
-                        "items": [
-                            "type": "string",
-                            "enum": fixtures
+        if allowTools {
+            var tools: [[String: Any]] = []
+            if let fixtures {
+                let statusParameters: [String: Any] = [
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["names"],
+                    "properties": [
+                        "names": [
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": Self.maxQueryTargets,
+                            "items": [
+                                "type": "string",
+                                "enum": fixtures
+                            ]
                         ]
                     ]
                 ]
-            ]
-            let tool: [String: Any] = [
-                "type": "function",
-                "function": [
-                    "name": Self.statusToolName,
-                    "description": "只读查询指定家庭设备的当前状态，不会修改任何设备。",
-                    "parameters": parameters
+                tools.append([
+                    "type": "function",
+                    "function": [
+                        "name": Self.statusToolName,
+                        "description": "只读查询指定家庭设备的当前状态，不会修改任何设备。",
+                        "parameters": statusParameters
+                    ]
+                ])
+            }
+            let mediaParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": Self.mediaActionNames
+                    ],
+                    "value": [
+                        "type": "integer",
+                        "description": "seek 时必填（-3600 到 3600 的非零秒数，正数快进、负数后退）；set_volume 时必填（0 到 100）；adjust_volume 时必填（-100 到 100 的非零变化量）；其他动作省略或填 0。"
+                    ]
                 ]
             ]
-            payload["tools"] = [tool]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.mediaToolName,
+                    "description": "执行低风险本地媒体播放与系统音量控制（暂停、播放、切歌、快进/后退、音量调节、静音），不控制任何家庭设备或桌面应用。",
+                    "parameters": mediaParameters
+                ]
+            ])
+            payload["tools"] = tools
             payload["tool_choice"] = "auto"
         }
 
@@ -142,7 +283,12 @@ extension CompatibleBrain: TextPlanner {
         let names: [String]
     }
 
-    private static func parseResponse(_ data: Data, fixtures: [String]?) throws -> Plan {
+    private struct MediaArguments: Decodable {
+        let action: String
+        let value: Int?
+    }
+
+    private static func parseResponse(_ data: Data, fixtures: [String]?, allowTools: Bool) throws -> Plan {
         guard !data.isEmpty, data.count < maxResponseBytes,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw Problem.message("兼容模型返回内容无法识别，未执行")
@@ -182,7 +328,7 @@ extension CompatibleBrain: TextPlanner {
         let contentReply = try extractOptionalReply(from: message)
 
         if let toolCalls = rawToolCalls {
-            guard let fixtures else {
+            guard allowTools else {
                 throw Problem.message("纯对话模式不允许调用工具，未执行")
             }
             // OpenAI returns "tool_calls"; Ollama's OpenAI-compatible endpoint may report "stop".
@@ -190,11 +336,10 @@ extension CompatibleBrain: TextPlanner {
                 throw Problem.message("兼容模型工具调用未正常完成，未执行")
             }
             guard toolCalls.count == 1 else {
-                throw Problem.message("兼容模型一次仅允许发起一个只读查询，未执行")
+                throw Problem.message("兼容模型一次仅允许发起一个受限工具调用，未执行")
             }
-            let names = try parseStatusToolCall(toolCalls[0], allowedFixtures: fixtures)
-            let steps = names.map { ToolCall(.homeStatus, text: $0) }
-            let reply = contentReply ?? defaultStatusReply(for: names)
+            let (steps, fallbackReply) = try parseToolCall(toolCalls[0], allowedFixtures: fixtures)
+            let reply = contentReply ?? fallbackReply
             return Plan(reply: reply, steps: steps)
         }
 
@@ -239,18 +384,31 @@ extension CompatibleBrain: TextPlanner {
         return try normalizeReply(text)
     }
 
-    private static func parseStatusToolCall(_ call: [String: Any], allowedFixtures: [String]) throws -> [String] {
+    private static func parseToolCall(_ call: [String: Any], allowedFixtures: [String]?) throws -> ([ToolCall], String) {
         guard call["type"] as? String == "function",
               let function = call["function"] as? [String: Any],
               let name = function["name"] as? String else {
             throw Problem.message("兼容模型返回的工具调用格式无效，未执行")
         }
-        guard name == statusToolName else {
+        guard let argumentsText = function["arguments"] as? String else {
+            throw Problem.message("兼容模型工具参数格式无效，未执行")
+        }
+        switch name {
+        case statusToolName:
+            guard let allowedFixtures else {
+                throw Problem.message("当前没有可查询的家庭设备，未执行")
+            }
+            let names = try parseStatusArguments(argumentsText, allowedFixtures: allowedFixtures)
+            return (names.map { ToolCall(.homeStatus, text: $0) }, defaultStatusReply(for: names))
+        case mediaToolName:
+            let step = try parseMediaArguments(argumentsText)
+            return ([step], defaultMediaReply(for: step))
+        default:
             throw Problem.message("兼容模型尝试调用未授权工具，已拒绝")
         }
-        guard let argumentsText = function["arguments"] as? String else {
-            throw Problem.message("兼容模型查询参数格式无效，未执行")
-        }
+    }
+
+    private static func parseStatusArguments(_ argumentsText: String, allowedFixtures: [String]) throws -> [String] {
         let argumentsData = Data(argumentsText.utf8)
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
               Set(rawObject.keys) == ["names"],
@@ -269,6 +427,71 @@ extension CompatibleBrain: TextPlanner {
             throw Problem.message("兼容模型请求的设备超出允许范围，已拒绝")
         }
         return names
+    }
+
+    private static func parseMediaArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["action"] is String,
+              Set(rawObject.keys).isSubset(of: ["action", "value"]),
+              let decoded = try? JSONDecoder().decode(MediaArguments.self, from: argumentsData) else {
+            throw Problem.message("兼容模型媒体控制参数无效，未执行")
+        }
+
+        let step: ToolCall
+        switch decoded.action {
+        case "pause":
+            guard (decoded.value ?? 0) == 0 else {
+                throw Problem.message("兼容模型媒体控制参数无效，未执行")
+            }
+            step = ToolCall(.pause)
+        case "play":
+            guard (decoded.value ?? 0) == 0 else {
+                throw Problem.message("兼容模型媒体控制参数无效，未执行")
+            }
+            step = ToolCall(.play)
+        case "next":
+            guard (decoded.value ?? 0) == 0 else {
+                throw Problem.message("兼容模型媒体控制参数无效，未执行")
+            }
+            step = ToolCall(.nextTrack)
+        case "previous":
+            guard (decoded.value ?? 0) == 0 else {
+                throw Problem.message("兼容模型媒体控制参数无效，未执行")
+            }
+            step = ToolCall(.previousTrack)
+        case "mute":
+            guard (decoded.value ?? 0) == 0 else {
+                throw Problem.message("兼容模型媒体控制参数无效，未执行")
+            }
+            step = ToolCall(.muteSystem)
+        case "unmute":
+            guard (decoded.value ?? 0) == 0 else {
+                throw Problem.message("兼容模型媒体控制参数无效，未执行")
+            }
+            step = ToolCall(.unmuteSystem)
+        case "seek":
+            guard let seconds = decoded.value, (-3600...3600).contains(seconds), seconds != 0 else {
+                throw Problem.message("兼容模型快进/后退秒数无效，未执行")
+            }
+            step = ToolCall(.seek, value: seconds)
+        case "set_volume":
+            guard let level = decoded.value, (0...100).contains(level) else {
+                throw Problem.message("兼容模型音量参数无效，未执行")
+            }
+            step = ToolCall(.systemVolume, value: level)
+        case "adjust_volume":
+            guard let delta = decoded.value, (-100...100).contains(delta), delta != 0 else {
+                throw Problem.message("兼容模型音量调整参数无效，未执行")
+            }
+            step = ToolCall(.adjustSystemVolume, value: delta)
+        default:
+            throw Problem.message("兼容模型请求了未授权的媒体动作，已拒绝")
+        }
+        guard step.valid, allowedMediaTools.contains(step.action) else {
+            throw Problem.message("兼容模型媒体控制参数无效，未执行")
+        }
+        return step
     }
 
     private static func normalizedFixtures(_ fixtures: [String]?) throws -> [String]? {
@@ -323,5 +546,22 @@ extension CompatibleBrain: TextPlanner {
             return candidate
         }
         return names.count == 1 ? "我查一下这台设备的状态。" : "我查一下这 \(names.count) 台设备的状态。"
+    }
+
+    private static func defaultMediaReply(for step: ToolCall) -> String {
+        switch step.action {
+        case .pause: return "好的，我帮你暂停播放。"
+        case .play: return "好的，我帮你继续播放。"
+        case .nextTrack: return "好的，切到下一首。"
+        case .previousTrack: return "好的，切到上一首。"
+        case .seek:
+            return step.value > 0 ? "好的，快进 \(step.value) 秒。" : "好的，后退 \(abs(step.value)) 秒。"
+        case .systemVolume: return "好的，把音量调到 \(step.value)%。"
+        case .adjustSystemVolume:
+            return step.value > 0 ? "好的，把音量调高 \(step.value)%。" : "好的，把音量调低 \(abs(step.value))%。"
+        case .muteSystem: return "好的，已设为静音。"
+        case .unmuteSystem: return "好的，已取消静音。"
+        default: return "好的。"
+        }
     }
 }

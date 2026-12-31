@@ -120,10 +120,14 @@ private actor Signal {
         #expect(cloudPlan.reply == "好的。")
         #expect(cloudPlan.steps.isEmpty)
 
-        // Default fixtures parameter on CompatibleBrain.plan must be nil.
+        // Default fixtures parameter on CompatibleBrain.plan must be nil:
+        // exposes only restricted media_control (never home_status).
         let directBrain = try makeBrain { request in
             let body = try decodeRequestBody(request)
-            #expect(body["tools"] == nil)
+            let tools = try #require(body["tools"] as? [JSONObject])
+            #expect(tools.count == 1)
+            let fn = try #require(tools[0]["function"] as? JSONObject)
+            #expect(fn["name"] as? String == CompatibleBrain.mediaToolName)
             return (try chatResponse(content: "直接调用正常。"), 200)
         }
         let directPlan = try await directBrain.plan("你好", context: [], state: "", mediaOnly: false)
@@ -132,7 +136,7 @@ private actor Signal {
     }
 
     @Test(arguments: [nil as [String]?, [] as [String]?])
-    func plainChatOmitsToolsAndHomeInventoryAndNeverParsesNaturalLanguageActions(fixtures: [String]?) async throws {
+    func plainChatOmitsHomeToolAndInventoryAndNeverParsesNaturalLanguageActions(fixtures: [String]?) async throws {
         let inventoryState = "全局媒体键，播放状态未知 · 家庭别名 灯「客厅吸顶灯」、开关「主卧墙开」"
         let brain = try makeBrain(model: "qwen3:8b") { request in
             #expect(request.httpMethod == "POST")
@@ -140,13 +144,18 @@ private actor Signal {
             let body = try decodeRequestBody(request)
             #expect(body["model"] as? String == "qwen3:8b")
             #expect(body["stream"] as? Bool == false)
-            #expect(body["tools"] == nil)
-            #expect(body["tool_choice"] == nil)
+            #expect(body["tool_choice"] as? String == "auto")
+
+            let tools = try #require(body["tools"] as? [JSONObject])
+            #expect(tools.count == 1)
+            let fn = try #require(tools[0]["function"] as? JSONObject)
+            #expect(fn["name"] as? String == CompatibleBrain.mediaToolName)
 
             let rawText = String(decoding: try #require(request.httpBody), as: UTF8.self)
             #expect(!rawText.contains("客厅吸顶灯"))
             #expect(!rawText.contains("主卧墙开"))
             #expect(!rawText.contains("家庭别名"))
+            #expect(!rawText.contains(CompatibleBrain.statusToolName))
 
             let messages = try #require(body["messages"] as? [JSONObject])
             #expect(messages.count == 2)
@@ -198,7 +207,7 @@ private actor Signal {
             #expect(body["tool_choice"] as? String == "auto")
 
             let tools = try #require(body["tools"] as? [JSONObject])
-            #expect(tools.count == 1)
+            #expect(tools.count == 2)
             #expect(tools[0]["type"] as? String == "function")
             let function = try #require(tools[0]["function"] as? JSONObject)
             #expect(function["name"] as? String == CompatibleBrain.statusToolName)
@@ -210,6 +219,18 @@ private actor Signal {
             #expect(namesProp["type"] as? String == "array")
             let items = try #require(namesProp["items"] as? JSONObject)
             #expect(items["enum"] as? [String] == ["客厅灯", "厨房灯"])
+
+            let mediaFn = try #require(tools[1]["function"] as? JSONObject)
+            #expect(mediaFn["name"] as? String == CompatibleBrain.mediaToolName)
+            let mediaParams = try #require(mediaFn["parameters"] as? JSONObject)
+            #expect(mediaParams["additionalProperties"] as? Bool == false)
+            #expect(mediaParams["required"] as? [String] == ["action"])
+            let mediaProps = try #require(mediaParams["properties"] as? JSONObject)
+            let actionProp = try #require(mediaProps["action"] as? JSONObject)
+            #expect(actionProp["enum"] as? [String] == [
+                "pause", "play", "next", "previous", "seek",
+                "set_volume", "adjust_volume", "mute", "unmute"
+            ])
 
             // Unlisted fixtures from state must never leak into the request.
             let rawText = String(decoding: try #require(request.httpBody), as: UTF8.self)
@@ -524,5 +545,177 @@ private actor Signal {
             try await urlTask.value
         }
         #expect(await threwURLError.isSignaled)
+    }
+
+    @Test(arguments: ["tool_calls", "stop"])
+    func mediaControlSupportsAllNineSafeActionsAndCompoundNegatedHomeSentences(finishReason: String) async throws {
+        let cases: [(args: String, expected: ToolCall)] = [
+            (#"{"action":"pause"}"#, ToolCall(.pause)),
+            (#"{"action":"pause","value":0}"#, ToolCall(.pause)),
+            (#"{"action":"play"}"#, ToolCall(.play)),
+            (#"{"action":"next"}"#, ToolCall(.nextTrack)),
+            (#"{"action":"previous","value":0}"#, ToolCall(.previousTrack)),
+            (#"{"action":"seek","value":30}"#, ToolCall(.seek, value: 30)),
+            (#"{"action":"seek","value":-10}"#, ToolCall(.seek, value: -10)),
+            (#"{"action":"set_volume","value":0}"#, ToolCall(.systemVolume, value: 0)),
+            (#"{"action":"set_volume","value":65}"#, ToolCall(.systemVolume, value: 65)),
+            (#"{"action":"set_volume","value":100}"#, ToolCall(.systemVolume, value: 100)),
+            (#"{"action":"adjust_volume","value":10}"#, ToolCall(.adjustSystemVolume, value: 10)),
+            (#"{"action":"adjust_volume","value":-15}"#, ToolCall(.adjustSystemVolume, value: -15)),
+            (#"{"action":"mute"}"#, ToolCall(.muteSystem)),
+            (#"{"action":"unmute","value":0}"#, ToolCall(.unmuteSystem))
+        ]
+
+        for entry in cases {
+            let brain = try makeBrain { _ in
+                let call = functionToolCall(name: CompatibleBrain.mediaToolName, arguments: entry.args)
+                return (try chatResponse(content: NSNull(), finishReason: finishReason, toolCalls: [call]), 200)
+            }
+            let plan = try await brain.plan("先别关，暂停电影", context: [], state: "", mediaOnly: false, fixtures: nil)
+            #expect(plan.steps == [entry.expected])
+            #expect(!plan.reply.isEmpty)
+            #expect(plan.reply.count <= 180)
+            _ = try CompatibleBrain.validateCompatiblePlan(plan)
+            _ = try plan.checked(mediaOnly: false, desktop: false)
+        }
+
+        // Compound sentence mentioning a negated home fixture exposes both tools and validates cleanly for pause-only.
+        let compoundBrain = try makeBrain { request in
+            let body = try decodeRequestBody(request)
+            let messages = try #require(body["messages"] as? [JSONObject])
+            let system = try #require(messages[0]["content"] as? String)
+            #expect(system.contains(CompatibleBrain.statusToolName))
+            #expect(system.contains(CompatibleBrain.mediaToolName))
+            #expect(system.contains("先别关灯，暂停电影"))
+            let call = functionToolCall(name: CompatibleBrain.mediaToolName, arguments: #"{"action":"pause"}"#)
+            return (try chatResponse(content: "好的，不关客厅灯，先暂停电影。", finishReason: finishReason, toolCalls: [call]), 200)
+        }
+        let compoundPlan = try await compoundBrain.plan(
+            "先别关客厅灯，暂停电影",
+            context: [],
+            state: "",
+            mediaOnly: false,
+            fixtures: ["客厅灯"]
+        )
+        #expect(compoundPlan.steps == [ToolCall(.pause)])
+        #expect(compoundPlan.reply == "好的，不关客厅灯，先暂停电影。")
+        _ = try CompatibleBrain.validateCompatiblePlan(compoundPlan)
+        _ = try compoundPlan.checked(mediaOnly: false, desktop: false)
+    }
+
+    @Test func mediaControlRejectsInvalidArgumentsExtraFieldsForbiddenToolsAndProbeToolCalls() async throws {
+        let invalidMediaArgs: [Any] = [
+            #"{}"#,
+            #"{"action":""}"#,
+            #"{"action":"home_on"}"#,
+            #"{"action":"open_app"}"#,
+            #"{"action":"stop"}"#,
+            #"{"action":"pause","value":1}"#,
+            #"{"action":"play","value":-1}"#,
+            #"{"action":"next","value":2}"#,
+            #"{"action":"previous","value":1}"#,
+            #"{"action":"mute","value":1}"#,
+            #"{"action":"unmute","value":1}"#,
+            #"{"action":"pause","value":"0"}"#,
+            #"{"action":"pause","value":false}"#,
+            #"{"action":"pause","device":"客厅灯"}"#,
+            #"{"action":"seek"}"#,
+            #"{"action":"seek","value":0}"#,
+            #"{"action":"seek","value":3601}"#,
+            #"{"action":"seek","value":-3601}"#,
+            #"{"action":"seek","value":1.5}"#,
+            #"{"action":"seek","value":"30"}"#,
+            #"{"action":"seek","value":true}"#,
+            #"{"action":"set_volume"}"#,
+            #"{"action":"set_volume","value":-1}"#,
+            #"{"action":"set_volume","value":101}"#,
+            #"{"action":"set_volume","value":false}"#,
+            #"{"action":"adjust_volume"}"#,
+            #"{"action":"adjust_volume","value":0}"#,
+            #"{"action":"adjust_volume","value":101}"#,
+            #"{"action":"adjust_volume","value":-101}"#,
+            #"not-json"#,
+            ["action": "pause"]
+        ]
+
+        for arguments in invalidMediaArgs {
+            let data = try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [
+                functionToolCall(name: CompatibleBrain.mediaToolName, arguments: arguments)
+            ])
+            let brain = try makeBrain { _ in (data, 200) }
+            await #expect(throws: Problem.self) {
+                try await brain.plan("暂停", context: [], state: "", mediaOnly: false, fixtures: ["客厅灯"])
+            }
+        }
+
+        // Mixed home_status + media_control in one turn must be rejected.
+        let mixedToolCalls = try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [
+            functionToolCall(name: CompatibleBrain.statusToolName, arguments: #"{"names":["客厅灯"]}"#, id: "call_1"),
+            functionToolCall(name: CompatibleBrain.mediaToolName, arguments: #"{"action":"pause"}"#, id: "call_2")
+        ])
+        let mixedBrain = try makeBrain { _ in (mixedToolCalls, 200) }
+        await #expect(throws: Problem.self) {
+            try await mixedBrain.plan("查客厅灯并暂停", context: [], state: "", mediaOnly: false, fixtures: ["客厅灯"])
+        }
+
+        // Forbidden hallucinated tools must always be rejected.
+        for badTool in ["home_on", "control_home", "open_app", "home_scene", "mac_action"] {
+            let data = try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [
+                functionToolCall(name: badTool, arguments: #"{"target":"客厅灯"}"#)
+            ])
+            let brain = try makeBrain { _ in (data, 200) }
+            await #expect(throws: Problem.self) {
+                try await brain.plan("打开客厅灯", context: [], state: "", mediaOnly: false, fixtures: ["客厅灯"])
+            }
+        }
+
+        // Probe disables all tools and rejects even media_control.
+        let probeMediaBrain = try makeBrain { request in
+            let body = try decodeRequestBody(request)
+            #expect(body["tools"] == nil)
+            #expect(body["tool_choice"] == nil)
+            let call = functionToolCall(name: CompatibleBrain.mediaToolName, arguments: #"{"action":"pause"}"#)
+            return (try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [call]), 200)
+        }
+        await #expect(throws: Problem.self) {
+            try await probeMediaBrain.probe()
+        }
+    }
+
+    @Test func validateCompatiblePlanEnforcesHardSafetyBoundariesAndConnectivityClassification() throws {
+        // Allowed plans: empty, read-only homeStatus, or low-risk media/volume.
+        _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "好。", steps: []))
+        _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "查灯。", steps: [ToolCall(.homeStatus, text: "客厅灯")]))
+        _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "暂停。", steps: [ToolCall(.pause)]))
+        _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "音量。", steps: [ToolCall(.systemVolume, value: 40)]))
+
+        // Forbidden plans: home writes, desktop actions, systemStatus, duplicate homeStatus, or mixed homeStatus + media.
+        let forbiddenPlans: [Plan] = [
+            Plan(reply: "开灯", steps: [ToolCall(.homeOn, text: "客厅灯")]),
+            Plan(reply: "关灯", steps: [ToolCall(.homeOff, text: "客厅灯")]),
+            Plan(reply: "调光", steps: [ToolCall(.homeBrightness, value: 50, text: "客厅灯")]),
+            Plan(reply: "场景", steps: [ToolCall(.homeScene, text: "观影模式")]),
+            Plan(reply: "打开", steps: [ToolCall(.openApp, text: "计算器")]),
+            Plan(reply: "点击", steps: [ToolCall(.click, text: "播放")]),
+            Plan(reply: "系统状态", steps: [ToolCall(.systemStatus)]),
+            Plan(reply: "重复查询", steps: [ToolCall(.homeStatus, text: "客厅灯"), ToolCall(.homeStatus, text: "客厅灯")]),
+            Plan(reply: "混合", steps: [ToolCall(.homeStatus, text: "客厅灯"), ToolCall(.pause)])
+        ]
+        for plan in forbiddenPlans {
+            #expect(throws: Problem.self) {
+                _ = try CompatibleBrain.validateCompatiblePlan(plan)
+            }
+        }
+
+        // Connectivity error classification distinguishes unreachable servers from cancellation and protocol errors.
+        #expect(CompatibleBrain.isConnectivityError(URLError(.cannotConnectToHost)))
+        #expect(CompatibleBrain.isConnectivityError(URLError(.timedOut)))
+        #expect(CompatibleBrain.isConnectivityError(POSIXError(.ECONNREFUSED)))
+        #expect(CompatibleBrain.isConnectivityError(Problem.message("无法连接兼容服务，请检查地址、服务状态及超时设置")))
+        #expect(CompatibleBrain.isConnectivityError(Problem.message("兼容服务请求失败（HTTP 503），请检查地址、模型名和访问权限")))
+        #expect(!CompatibleBrain.isConnectivityError(CancellationError()))
+        #expect(!CompatibleBrain.isConnectivityError(URLError(.cancelled)))
+        #expect(!CompatibleBrain.isConnectivityError(Problem.message("兼容模型尝试调用未授权工具，已拒绝")))
+        #expect(!CompatibleBrain.isConnectivityError(Problem.message("兼容服务请求失败（HTTP 500），请检查地址、模型名和访问权限")))
     }
 }

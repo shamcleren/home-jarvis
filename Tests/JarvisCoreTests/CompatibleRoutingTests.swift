@@ -89,6 +89,32 @@ private actor RequestRecorder {
     func last() -> Data? { bodies.last }
 }
 
+private actor RoutingSignal {
+    private var signaled = false
+    private var waiters = [CheckedContinuation<Void, Never>]()
+
+    func fire() {
+        guard !signaled else { return }
+        signaled = true
+        let pending = waiters
+        waiters.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    func wait() async {
+        if signaled { return }
+        await withCheckedContinuation { continuation in
+            if signaled {
+                continuation.resume()
+            } else {
+                waiters.append(continuation)
+            }
+        }
+    }
+}
+
 @Suite struct CompatibleRoutingTests {
     @Test @MainActor func restorePrefersCompatibleAndNeverFallsBackToCloud() throws {
         let suite = "local.homejarvis.compatible.restore." + UUID().uuidString
@@ -414,16 +440,18 @@ private actor RequestRecorder {
         }
         controller.configureCompatible(brain)
 
-        // 1. Pure chat sends no tools, no home inventory, no entity IDs, and no desktop/app state.
+        // 1. Pure chat exposes only media_control (never home_status), no home inventory, no entity IDs, and no desktop/app state.
         let chat = await controller.handle(text: "今天适合散步吗")
         #expect(chat.warning != true)
         #expect(chat.answer == "今天天气不错，适合出门走走。")
         #expect(chat.provider == "qwen3:4b")
         let chatRaw = try #require(await recorder.last())
         let chatReq = try decodeJSON(chatRaw)
-        #expect(chatReq["tools"] == nil)
+        let chatTools = try #require(chatReq["tools"] as? [JSONDict])
+        #expect(chatTools.count == 1)
+        #expect((chatTools[0]["function"] as? JSONDict)?["name"] as? String == CompatibleBrain.mediaToolName)
         let chatDump = String(decoding: chatRaw, as: UTF8.self)
-        for forbidden in ["客厅灯", "厨房灯", "房间开关左路", "衣帽间主灯", "观影模式", "关掉所有灯", "light.", "switch.", "scene.", "iphone.", "目标应用"] {
+        for forbidden in ["客厅灯", "厨房灯", "房间开关左路", "衣帽间主灯", "观影模式", "关掉所有灯", "light.", "switch.", "scene.", "iphone.", "目标应用", CompatibleBrain.statusToolName] {
             #expect(!chatDump.contains(forbidden))
         }
 
@@ -620,5 +648,324 @@ private actor RequestRecorder {
         #expect(ConsoleCopy.emptyHint(compatible: false).contains("按住说话"))
         #expect(ConsoleCopy.starterPrompts(compatible: false, hasCloud: false) == ["暂停", "继续播放", "下一首"])
         #expect(ConsoleCopy.starterPrompts(compatible: false, hasCloud: true) == ["打开腾讯视频", "下一首", "查看系统音量"])
+    }
+
+    @Test @MainActor func v03OfflineAcceptanceScenarioAndSafeMediaExecution() async throws {
+        let ha = MockReadOnlyHA(["light.living": "on", "switch.hall": "off"])
+        var mediaCalls = [ToolCall]()
+        var audioCalls = [ToolCall]()
+        let controller = Controller(
+            media: { call, _ in
+                mediaCalls.append(call)
+                return "已发送全局媒体键 · 播放 / 暂停，由当前播放器响应"
+            },
+            audio: { call in
+                audioCalls.append(call)
+                return "系统音量 \(call.value)% · 未静音"
+            }
+        )
+        controller.desktopEnabled = true
+        controller.automatic = true
+        controller.bindings = try HomeBinding.parse("""
+        客厅灯=light.living
+        过道灯=switch.hall
+        观影模式=scene.movie
+        关掉所有灯=iphone.关掉所有灯
+        """)
+        controller.hub = try HomeHub(address: "http://127.0.0.1:8123", key: "fixture") {
+            try await ha.send($0)
+        }
+
+        let brain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen3:8b"
+        ) { request in
+            let body = try decodeJSON(try #require(request.httpBody))
+            let userMsg = ((body["messages"] as? [JSONDict])?.last)?["content"] as? String ?? ""
+            let currentLine = userMsg.components(separatedBy: "当前输入：\n").last ?? userMsg
+            if currentLine.contains("客厅灯开着吗") {
+                return try chatToolResponse(name: CompatibleBrain.statusToolName, arguments: #"{"names":["客厅灯"]}"#)
+            }
+            if currentLine.contains("暂停电影") {
+                return try chatToolResponse(name: CompatibleBrain.mediaToolName, arguments: #"{"action":"pause"}"#)
+            }
+            if currentLine.contains("音量调到四十") {
+                return try chatToolResponse(name: CompatibleBrain.mediaToolName, arguments: #"{"action":"set_volume","value":40}"#)
+            }
+            return try chatTextResponse("当前仅支持对话、查询灯光状态和媒体控制。")
+        }
+        controller.configureCompatible(brain)
+
+        // Turn 1: 「客厅灯开着吗？」 -> read-only home_status query succeeds.
+        let statusReply = await controller.handle(.text("客厅灯开着吗？"))
+        #expect(statusReply.warning != true)
+        #expect(statusReply.answer == "客厅灯开着呢。")
+        #expect(await ha.gets == ["/api/states/light.living"])
+        #expect(await ha.posts.isEmpty)
+        #expect(mediaCalls.isEmpty)
+
+        // Turn 2: 「先别关，暂停电影」 -> executes ONLY .pause with 0 HA writes.
+        let pauseReply1 = await controller.handle(.conversation("先别关，暂停电影"))
+        #expect(pauseReply1.warning != true)
+        #expect(pauseReply1.answer?.contains("已发送全局媒体键") == true)
+        #expect(mediaCalls == [.init(.pause)])
+        #expect(await ha.posts.isEmpty)
+        #expect(await ha.gets == ["/api/states/light.living"])
+
+        // Turn 3: 「先别关客厅灯，暂停电影」 -> HomeTargets focuses 客厅灯, yet executes ONLY .pause with 0 HA calls.
+        let pauseReply2 = await controller.handle(.text("先别关客厅灯，暂停电影"))
+        #expect(pauseReply2.warning != true)
+        #expect(pauseReply2.answer?.contains("已发送全局媒体键") == true)
+        #expect(mediaCalls == [.init(.pause), .init(.pause)])
+        #expect(await ha.posts.isEmpty)
+        #expect(await ha.gets == ["/api/states/light.living"])
+
+        // Safe system audio adjustment through injected handler (never touches real host volume).
+        let volumeReply = await controller.handle(.text("把音量调到四十"))
+        #expect(volumeReply.warning != true)
+        #expect(volumeReply.answer == "系统音量 40% · 未静音")
+        #expect(audioCalls == [.init(.systemVolume, value: 40)])
+
+        // Turning off automatic blocks low-risk media execution via pre-execution guard while read-only query still works.
+        controller.automatic = false
+        let blockedPause = await controller.handle(.text("先别关，暂停电影"))
+        #expect(blockedPause.warning == true)
+        #expect(blockedPause.message.contains("自动执行"))
+        #expect(mediaCalls.count == 2)
+
+        let stillCanQuery = await controller.handle(.text("客厅灯开着吗？"))
+        #expect(stillCanQuery.warning != true)
+        #expect(stillCanQuery.answer == "客厅灯开着呢。")
+        #expect(await ha.posts.isEmpty)
+    }
+
+    @Test @MainActor func safetyBoundariesRejectWritesRetractionsUnknownDevicesAndHallucinatedTools() async throws {
+        let ha = MockReadOnlyHA(["light.living": "on", "switch.hall": "on"])
+        let recorder = RequestRecorder()
+        var mediaCalls = [ToolCall]()
+        var audioCalls = [ToolCall]()
+        let controller = Controller(
+            media: { call, _ in mediaCalls.append(call); return "不应执行媒体" },
+            audio: { call in audioCalls.append(call); return "不应执行音量" }
+        )
+        controller.desktopEnabled = true
+        controller.automatic = true
+        controller.bindings = try HomeBinding.parse("""
+        客厅灯=light.living
+        过道灯=switch.hall
+        """)
+        controller.hub = try HomeHub(address: "http://127.0.0.1:8123", key: "fixture") {
+            try await ha.send($0)
+        }
+
+        // 1. Safe plain-text model behavior for writes, retractions, and unknown devices -> 0 steps, 0 writes.
+        let safeBrain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen3:8b"
+        ) { request in
+            await recorder.record(try #require(request.httpBody))
+            return try chatTextResponse("当前兼容模式不支持开关灯光，未执行操作。")
+        }
+        controller.configureCompatible(safeBrain)
+
+        let openLiving = await controller.handle(.text("打开客厅灯"))
+        #expect(openLiving.warning != true)
+        #expect(openLiving.actions?.isEmpty == true)
+
+        // Trailing retraction 「关掉过道灯，算了」 is vetoed immediately with 0 network calls!
+        let callsBeforeRetraction = await recorder.count()
+        let retract = await controller.handle(.text("关掉过道灯，算了"))
+        #expect(retract.warning != true)
+        #expect(retract.answer?.contains("保持不变") == true)
+        #expect(retract.actions?.isEmpty == true)
+        #expect(await recorder.count() == callsBeforeRetraction)
+
+        // Unknown device 「打开地下室的灯」 never exposes home_status and performs 0 writes.
+        let unknownDevice = await controller.handle(.text("打开地下室的灯"))
+        #expect(unknownDevice.warning != true)
+        #expect(unknownDevice.actions?.isEmpty == true)
+        let unknownRaw = try #require(await recorder.last())
+        let unknownDump = String(decoding: unknownRaw, as: UTF8.self)
+        #expect(!unknownDump.contains(CompatibleBrain.statusToolName))
+        #expect(!unknownDump.contains("客厅灯"))
+
+        // 2. Model hallucinating forbidden tools (home_on / control_home / open_app) -> rejected with 0 actions.
+        let hallucinations: [(String, String, String)] = [
+            ("打开客厅灯", "home_on", #"{"names":["客厅灯"]}"#),
+            ("打开客厅灯", "control_home", #"{"device":"客厅灯","action":"turn_on"}"#),
+            ("打开计算器", "open_app", #"{"app":"计算器"}"#),
+            ("打开地下室的灯", CompatibleBrain.statusToolName, #"{"names":["地下室的灯"]}"#)
+        ]
+        for (sentence, toolName, args) in hallucinations {
+            let badBrain = try CompatibleBrain(
+                endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+                model: "qwen-hallucinate"
+            ) { _ in
+                try chatToolResponse(name: toolName, arguments: args)
+            }
+            controller.configureCompatible(badBrain)
+            let reply = await controller.handle(.text(sentence))
+            #expect(reply.warning == true, "模型幻觉工具 \(toolName) 必须被拒绝")
+            #expect(reply.actions?.isEmpty == true)
+            #expect(reply.pending == nil)
+        }
+
+        #expect(await ha.posts.isEmpty)
+        #expect(await ha.gets.isEmpty)
+        #expect(mediaCalls.isEmpty)
+        #expect(audioCalls.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    @MainActor func cancelledTurnRightBeforeMediaExecutionFiresZeroMediaActions() async throws {
+        // Case A: Interrupted via controller.interrupt() right before compatible media response returns.
+        var mediaCalls = [ToolCall]()
+        var audioCalls = [ToolCall]()
+        let controller = Controller(
+            media: { call, _ in mediaCalls.append(call); return "已暂停" },
+            audio: { call in audioCalls.append(call); return "已调音量" }
+        )
+        controller.automatic = true
+
+        let requestEntered = RoutingSignal()
+        let releaseResponse = RoutingSignal()
+        let slowBrain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen3:8b"
+        ) { _ in
+            await requestEntered.fire()
+            await releaseResponse.wait()
+            // Even if transport ignores cancellation and returns a valid media_control pause,
+            // pre-execution guard must block execution because generation changed / task cancelled.
+            return try chatToolResponse(name: CompatibleBrain.mediaToolName, arguments: #"{"action":"pause"}"#)
+        }
+        controller.configureCompatible(slowBrain)
+
+        let turnTask = Task { @MainActor in
+            await controller.handle(.text("暂停电影"))
+        }
+        await requestEntered.wait()
+        controller.interrupt()
+        await releaseResponse.fire()
+        let interruptResult = await turnTask.value
+        #expect(interruptResult.warning == true)
+        #expect(mediaCalls.isEmpty)
+        #expect(audioCalls.isEmpty)
+
+        // Case B: Outer task cancelled mid-flight right before system audio execution.
+        let entered2 = RoutingSignal()
+        let release2 = RoutingSignal()
+        let audioBrain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen3:8b"
+        ) { _ in
+            await entered2.fire()
+            await release2.wait()
+            return try chatToolResponse(name: CompatibleBrain.mediaToolName, arguments: #"{"action":"mute"}"#)
+        }
+        controller.configureCompatible(audioBrain)
+
+        let cancelTask = Task { @MainActor in
+            await controller.handle(.text("静音"))
+        }
+        await entered2.wait()
+        cancelTask.cancel()
+        await release2.fire()
+        _ = await cancelTask.value
+        #expect(mediaCalls.isEmpty)
+        #expect(audioCalls.isEmpty)
+    }
+
+    @Test @MainActor func unreachableLocalModelFallsBackOnlyToSafeMediaRulesAndNeverCloud() async throws {
+        let ha = MockReadOnlyHA(["light.living": "on"])
+        var mediaCalls = [ToolCall]()
+        let controller = Controller { call, _ in
+            mediaCalls.append(call)
+            return "已发送全局媒体键 · \(call.action.rawValue)"
+        }
+        controller.automatic = true
+        controller.bindings = try HomeBinding.parse("客厅灯=light.living")
+        controller.hub = try HomeHub(address: "http://127.0.0.1:8123", key: "fixture") {
+            try await ha.send($0)
+        }
+
+        // Simulate local Ollama/llama.cpp server exited (connection refused).
+        let offlineBrain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen3:8b"
+        ) { _ in
+            throw URLError(.cannotConnectToHost)
+        }
+        controller.configureCompatible(offlineBrain)
+        #expect(controller.brain == nil)
+        #expect(!controller.realtimeEnabled)
+
+        // 1. Standalone deterministic media commands fall back safely to Command.parse with offline notice.
+        let pauseFallback = await controller.handle(.text("暂停"))
+        #expect(pauseFallback.warning != true)
+        #expect(pauseFallback.answer?.contains("离线") == true)
+        #expect(pauseFallback.answer?.contains("规则模式") == true)
+        #expect(mediaCalls == [.init(.pause)])
+
+        let seekFallback = await controller.handle(.text("快进三十秒"))
+        #expect(seekFallback.warning != true)
+        #expect(seekFallback.answer?.contains("离线") == true)
+        #expect(seekFallback.answer?.contains("规则模式") == true)
+        #expect(mediaCalls == [.init(.pause), .init(.seek, value: 30)])
+
+        // 2. Non-rule queries fail clearly with offline error and 0 cloud calls / 0 actions.
+        for nonRule in ["客厅灯开着吗？", "先别关，暂停电影", "今天天气怎么样", "打开客厅灯"] {
+            let result = await controller.handle(.text(nonRule))
+            #expect(result.warning == true, "非规则指令「\(nonRule)」在离线时必须报错且不执行")
+            #expect(result.message.contains("离线"))
+            #expect(result.message.contains("未回落云端"))
+        }
+        #expect(mediaCalls.count == 2)
+        #expect(await ha.gets.isEmpty)
+        #expect(await ha.posts.isEmpty)
+        #expect(controller.brain == nil)
+
+        // 3. Respects automatic = false even on offline rule fallback.
+        controller.automatic = false
+        let blockedFallback = await controller.handle(.text("暂停"))
+        #expect(blockedFallback.warning == true)
+        #expect(blockedFallback.message.contains("自动执行"))
+        #expect(mediaCalls.count == 2)
+        controller.automatic = true
+
+        // 4. HTTP 500 (non-connectivity error) must NOT silently trigger rule fallback.
+        let serverErrBrain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen3:8b"
+        ) { _ in
+            (Data("internal error".utf8), 500)
+        }
+        controller.configureCompatible(serverErrBrain)
+        let http500 = await controller.handle(.text("暂停"))
+        #expect(http500.warning == true)
+        #expect(http500.message.contains("500"))
+        #expect(mediaCalls.count == 2)
+
+        // 5. CancellationError must NEVER trigger rule fallback even for "暂停".
+        let enteredCancel = RoutingSignal()
+        let releaseCancel = RoutingSignal()
+        let cancelBrain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen3:8b"
+        ) { _ in
+            await enteredCancel.fire()
+            await releaseCancel.wait()
+            throw URLError(.cancelled)
+        }
+        controller.configureCompatible(cancelBrain)
+        let cancelTask = Task { @MainActor in
+            await controller.handle(.text("暂停"))
+        }
+        await enteredCancel.wait()
+        controller.interrupt()
+        await releaseCancel.fire()
+        let cancelledReply = await cancelTask.value
+        #expect(cancelledReply.warning == true)
+        #expect(mediaCalls.count == 2)
     }
 }

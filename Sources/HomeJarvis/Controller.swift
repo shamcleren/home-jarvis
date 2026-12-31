@@ -90,9 +90,17 @@ final class Controller {
         settingsVisible = true
     }
     var lastPhoneContact: Date?
+    typealias AudioHandler = @MainActor (ToolCall) throws -> String
     private let media: Media.Handler
+    private let audio: AudioHandler
 
-    init(media: @escaping Media.Handler = Media.perform) { self.media = media }
+    init(
+        media: @escaping Media.Handler = Media.perform,
+        audio: @escaping AudioHandler = SystemAudio.perform
+    ) {
+        self.media = media
+        self.audio = audio
+    }
 
     func clearHistory() {
         history = Timeline()
@@ -534,7 +542,11 @@ final class Controller {
         }
         job = task
         defer { job = nil; activeTurn = nil }
-        return await task.value
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func process(_ request: Request?,text: String,shortcut: Bool,progress: Remote.Progress?,input:Remote.Voice?) async -> Feedback {
@@ -781,27 +793,87 @@ final class Controller {
                     let fixtures = targets.allowedNames
                     let state: String
                     if let fixtures, !fixtures.isEmpty {
-                        state = "仅支持对话与只读状态查询，可查询目标：" + fixtures.map { "「\($0)」" }.joined(separator: "、")
+                        state = "仅支持对话、只读状态查询与低风险媒体控制，可查询目标：" + fixtures.map { "「\($0)」" }.joined(separator: "、")
                     } else {
-                        state = "仅支持纯文字对话"
+                        state = "仅支持对话与低风险媒体控制"
                     }
-                    let proposal = try await planText(using: compatibleBrain, text: targets.current,
-                        context: previous, state: state, mediaOnly: false, fixtures: fixtures)
+                    let proposal: Plan
+                    do {
+                        proposal = try await planText(using: compatibleBrain, text: targets.current,
+                            context: previous, state: state, mediaOnly: false, fixtures: fixtures)
+                    } catch {
+                        if error is CancellationError { throw error }
+                        try Task.checkCancellation()
+                        guard generation == session else { return Feedback("已停止", warning: true) }
+                        if CompatibleBrain.isConnectivityError(error) {
+                            if let command = Command.parse(sentence) {
+                                let verified = try verifyCompatibleExecution(
+                                    [command.call],
+                                    sentence: sentence,
+                                    session: session,
+                                    readOnlyBindings: readOnlyBindings,
+                                    allowedFixtures: nil
+                                )
+                                if case .media(let mediaSteps) = verified {
+                                    let outputs = try await executeCompatibleMedia(mediaSteps, sentence: sentence, session: session)
+                                    guard generation == session else { return Feedback("已停止", warning: true) }
+                                    let prefix = compatibleBrain.endpoint.isLoopback ? "本地模型离线" : "兼容模型离线"
+                                    let detail = outputs.last ?? "已执行媒体操作"
+                                    let notice = "\(prefix)，已由规则模式处理：\(detail)"
+                                    remember(sentence + " → " + notice, channel: channel)
+                                    return reply(notice)
+                                }
+                            }
+                            let offlineMessage = compatibleBrain.endpoint.isLoopback
+                                ? "本地兼容模型离线或无法连接，未回落云端，请检查本地模型服务状态"
+                                : "兼容模型服务离线或无法连接，未回落云端，请检查服务地址和网络状态"
+                            throw Problem.message(offlineMessage)
+                        }
+                        throw error
+                    }
+                    try Task.checkCancellation()
                     guard generation == session else { return Feedback("已停止", warning: true) }
-                    let plan = try targets.resolve(proposal).checked(mediaOnly: false, desktop: false)
-                    if plan.steps.isEmpty {
-                        remember(sentence + " → " + plan.reply, channel: channel)
-                        return reply(plan.reply)
+                    let validatedProposal = try CompatibleBrain.validateCompatiblePlan(proposal)
+                    if validatedProposal.steps.isEmpty {
+                        let plain = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        remember(sentence + " → " + plain.reply, channel: channel)
+                        return reply(plain.reply)
                     }
-                    guard let allowed = fixtures, !allowed.isEmpty,
-                          plan.steps.allSatisfy({ $0.action == .homeStatus }) else {
-                        throw Problem.message("当前兼容模型仅支持纯对话和明确设备的只读状态查询，未执行操作")
+                    // Only resolve home aliases for homeStatus steps; compound sentences like
+                    // 「先别关客厅灯，暂停电影」 focus a fixture in HomeTargets while executing only `.pause`.
+                    let resolvedPlan: Plan
+                    if validatedProposal.steps.allSatisfy({ $0.action == .homeStatus }) {
+                        resolvedPlan = try CompatibleBrain.validateCompatiblePlan(
+                            targets.resolve(validatedProposal)
+                        ).checked(mediaOnly: false, desktop: false)
+                    } else {
+                        resolvedPlan = try validatedProposal.checked(mediaOnly: false, desktop: false)
                     }
-                    let items = try plan.steps.map { try HomeOperation($0, bindings: readOnlyBindings) }
-                    guard items.allSatisfy({ !$0.device.isScene && $0.device.phoneName == nil }) else {
-                        throw Problem.message("当前兼容模型仅支持只读状态查询，不支持场景或快捷指令")
+                    switch try verifyCompatibleExecution(
+                        resolvedPlan.steps,
+                        sentence: sentence,
+                        session: session,
+                        readOnlyBindings: readOnlyBindings,
+                        allowedFixtures: fixtures
+                    ) {
+                    case .homeStatus(let items):
+                        return try await readHomeStatuses(items, targets: targets, sentence: sentence)
+                    case .media(let mediaSteps):
+                        let outputs = try await executeCompatibleMedia(mediaSteps, sentence: sentence, session: session)
+                        guard generation == session else { return Feedback("已停止", warning: true) }
+                        let memory = sentence + " → " + (outputs.isEmpty ? resolvedPlan.reply : outputs.joined(separator: "，"))
+                        remember(memory, channel: channel)
+                        if let action = mediaSteps.last?.action, let observed = outputs.last {
+                            switch action {
+                            case .play, .pause, .seek, .nextTrack, .previousTrack:
+                                if action == .play || observed.hasPrefix("已") { return reply(observed) }
+                            case .systemVolume, .adjustSystemVolume, .muteSystem, .unmuteSystem:
+                                return reply(observed)
+                            default: break
+                            }
+                        }
+                        return reply(resolvedPlan.reply)
                     }
-                    return try await readHomeStatuses(items, targets: targets, sentence: sentence)
                 }
                 if let brain {
                     guard !Self.veto(sentence) else {
@@ -943,11 +1015,15 @@ final class Controller {
                 }
                 if shortcut {
                     guard let command = Command.parse(sentence) else { return reply("未匹配媒体口令，保持不变") }
+                    try Task.checkCancellation()
+                    guard generation == session, shortSession == shortcutID else { return Feedback("已停止",warning:true) }
                     let output = try await media(command.call,target)
                     reportStep(output,true)
                     return reply(output)
                 }
                 guard let intent = Intent.parse(sentence) else { throw Problem.message("未匹配口令，保持不变") }
+                try Task.checkCancellation()
+                guard generation == session else { return Feedback("已停止",warning:true) }
                 try await run(intent)
             }
             if session != generation { pending = nil; return Feedback("已停止",warning:true) }
@@ -974,16 +1050,103 @@ final class Controller {
         try await planner.plan(text, context: context, state: state, mediaOnly: mediaOnly, fixtures: fixtures)
     }
 
-    // Unambiguous vetoes are immediate and never require a cloud round trip.
-    private static func veto(_ raw: String) -> Bool {
+    private enum CompatibleExecutionKind {
+        case homeStatus([HomeOperation])
+        case media([ToolCall])
+    }
+
+    /// Unified pre-execution guard for compatible-model and local-fallback actions:
+    /// checks turn generation, task cancellation, explicit negation veto, automatic-execution
+    /// permission, and strict tool allowlist right before any side effect fires.
+    private func verifyCompatibleExecution(
+        _ steps: [ToolCall],
+        sentence: String,
+        session: UUID,
+        readOnlyBindings: [HomeBinding],
+        allowedFixtures: [String]?
+    ) throws -> CompatibleExecutionKind {
+        try Task.checkCancellation()
+        guard generation == session else { throw CancellationError() }
+        guard !Self.veto(sentence) else {
+            throw Problem.message("已取消，未执行操作")
+        }
+        guard !steps.isEmpty else {
+            throw Problem.message("没有可执行的操作")
+        }
+        // Hard safety boundary: compatible mode can NEVER run home writes or desktop GUI actions.
+        if steps.contains(where: { $0.action.desktop || ($0.action.household && $0.action != .homeStatus) }) {
+            throw Problem.message("兼容模式禁止执行家居写操作或桌面控制，已拒绝")
+        }
+        guard steps.allSatisfy(CompatibleBrain.isValidCompatibleStep) else {
+            throw Problem.message("兼容模式仅允许只读设备查询和低风险媒体控制，已拒绝")
+        }
+        if steps.allSatisfy({ $0.action == .homeStatus }) {
+            guard let allowed = allowedFixtures, !allowed.isEmpty else {
+                throw Problem.message("当前兼容模型仅支持纯对话、明确设备的只读状态查询和低风险媒体控制，未执行操作")
+            }
+            let items = try steps.map { try HomeOperation($0, bindings: readOnlyBindings) }
+            guard items.allSatisfy({ !$0.device.isScene && $0.device.phoneName == nil }) else {
+                throw Problem.message("当前兼容模型仅支持只读状态查询，不支持场景或快捷指令")
+            }
+            return .homeStatus(items)
+        }
+        guard steps.allSatisfy({ CompatibleBrain.allowedMediaTools.contains($0.action) }) else {
+            throw Problem.message("兼容模式不允许混合家居查询与媒体控制，已拒绝")
+        }
+        guard automatic else {
+            throw Problem.message("已关闭自动执行，未执行媒体控制")
+        }
+        return .media(steps)
+    }
+
+    private func executeCompatibleMedia(
+        _ steps: [ToolCall],
+        sentence: String,
+        session: UUID
+    ) async throws -> [String] {
+        var outputs = [String]()
+        for step in steps {
+            try Task.checkCancellation()
+            guard generation == session else { throw CancellationError() }
+            guard !Self.veto(sentence) else { throw Problem.message("已取消，未执行操作") }
+            guard automatic else { throw Problem.message("已关闭自动执行，未执行媒体控制") }
+            guard CompatibleBrain.allowedMediaTools.contains(step.action),
+                  CompatibleBrain.isValidCompatibleStep(step) else {
+                throw Problem.message("兼容模式禁止执行该动作，已拒绝")
+            }
+            let output: String
+            if step.action.media {
+                output = try await media(step, target)
+            } else {
+                output = try audio(step)
+            }
+            try Task.checkCancellation()
+            guard generation == session else { throw CancellationError() }
+            if !output.isEmpty {
+                outputs.append(output)
+                reportStep(output, true)
+            }
+        }
+        return outputs
+    }
+
+    // Unambiguous vetoes are immediate and never require a model round trip.
+    static func veto(_ raw: String) -> Bool {
         let s = raw.filter { !$0.isWhitespace && !$0.isPunctuation }
-        return ["不要暂停","别暂停","先别暂停","不用暂停","先不要暂停","别动","算了","算了别动",
-                "取消","取消操作","什么也别做","什么都别做","停止操作"].contains(s)
+        if ["不要暂停","别暂停","先别暂停","不用暂停","先不要暂停","别动","算了","算了别动",
+            "取消","取消操作","什么也别做","什么都别做","停止操作","算了吧","还是算了"].contains(s) {
+            return true
+        }
+        // Trailing retraction cancels the entire utterance (e.g. 「关掉过道灯，算了」),
+        // without mistakenly vetoing compound commands such as 「先别关，暂停电影」.
+        let trailingCancels = ["算了","算了吧","还是算了","什么都别做","什么也别做","取消操作"]
+        let quoted = ["说","「","“","\"","翻译"].contains(where: raw.contains)
+        return !quoted && trailingCancels.contains(where: s.hasSuffix)
     }
 
     private func execute(_ step: ToolCall, brain: CloudBrain) async throws -> String {
         if step.action.media { return try await media(step,target) }
-        guard step.action.desktop else { return try SystemAudio.perform(step) }
+        guard step.action.desktop else { return try audio(step) }
         guard desktopEnabled else { throw Problem.message("请先打开桌面控制") }
         switch step.action {
         case .openApp: try await run(.open(step.text))
@@ -1179,10 +1342,11 @@ final class Controller {
     }
 
     func performMediaTool(_ call: ToolCall) async throws -> String {
+        try Task.checkCancellation()
         if call.action.media {
             return try await media(call, target)
         }
-        return try SystemAudio.perform(call)
+        return try audio(call)
     }
 
     func performMacTool(action: String, app: String?) async throws -> String {
