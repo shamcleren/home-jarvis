@@ -64,4 +64,4 @@ Scripts/phone.sh
 
 ## 开源许可
 
-项目使用 [Apache License 2.0](LICENSE)。悬浮条、快捷键和部分交互组件来自 [MiniSkydive](ThirdParty/MiniSkydive.md)，保留[上游许可](ThirdParty/MiniSkydiveKit/LICENSE)和[署名](NOTICE)。
+项目使用 [Apache License 2.0](LICENSE)，Mac 端与 iPhone 端全部采用原生 Swift 自研，无第三方源码或包依赖。

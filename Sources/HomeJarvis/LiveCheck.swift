@@ -117,6 +117,18 @@ import JarvisLink
                 .first(where:{ $0.processIdentifier != getpid() && $0.bundleURL == Bundle.main.bundleURL })
         else { report("unavailable"); return }
         let original = Pairing(host:host,port:8788,key:key)
+        if CommandLine.arguments.contains("--benchmark") {
+            func argValue(_ flag: String) -> String? {
+                guard let idx = CommandLine.arguments.firstIndex(of: flag),
+                      idx + 1 < CommandLine.arguments.count else { return nil }
+                return CommandLine.arguments[idx + 1]
+            }
+            let pcmChat = argValue("--pcm-chat").flatMap { try? Data(contentsOf: URL(filePath: $0)) }
+            let pcmHome = argValue("--pcm-home").flatMap { try? Data(contentsOf: URL(filePath: $0)) }
+            let outPath = argValue("--benchmark-out")
+            await JarvisBenchmark.run(pairing: original, pcmChat: pcmChat, pcmHome: pcmHome, outputPath: outPath, report: report)
+            return
+        }
         if CommandLine.arguments.contains("--realtime-voice-check") {
             guard let pcm = try? FileHandle.standardInput.read(upToCount: 480000), pcm.count >= 4800 else {
                 report("invalid-24k-pcm")

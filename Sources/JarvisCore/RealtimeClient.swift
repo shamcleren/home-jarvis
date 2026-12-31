@@ -90,10 +90,12 @@ public struct RealtimeFunctionCall: Equatable, Sendable {
 }
 
 public struct RealtimeTurnSummary: Equatable, Sendable {
-    public let user: String
-    public let assistant: String
+    public let turnID: UUID?
+    public var user: String
+    public var assistant: String
 
-    public init(user: String, assistant: String) {
+    public init(turnID: UUID? = nil, user: String, assistant: String) {
+        self.turnID = turnID
         self.user = user
         self.assistant = assistant
     }
@@ -102,6 +104,7 @@ public struct RealtimeTurnSummary: Equatable, Sendable {
 public enum RealtimeEvent: Equatable, Sendable {
     case sessionCreated(sessionID: String)
     case sessionUpdated
+    case responseCreated(responseID: String)
     case inputAudioTranscriptionDelta(itemID: String, delta: String)
     case inputAudioTranscriptionCompleted(itemID: String, transcript: String)
     case outputAudioDelta(responseID: String, pcm: Data)
@@ -304,6 +307,10 @@ public enum RealtimeWire {
         case "session.updated":
             return .sessionUpdated
 
+        case "response.created":
+            let response = root["response"] as? [String: Any]
+            return .responseCreated(responseID: response?["id"] as? String ?? "")
+
         case "conversation.item.input_audio_transcription.delta":
             let itemID = root["item_id"] as? String ?? ""
             let delta = root["delta"] as? String ?? ""
@@ -385,6 +392,9 @@ public final class RealtimeSession {
     private var receiveTask: Task<Void, Never>?
     private var idleTask: Task<Void, Never>?
     private var responseStartedAt: ContinuousClock.Instant?
+    private var activeResponseID: String?
+    private var cancelledResponseIDs = Set<String>()
+    private var discardNextCreatedCount = 0
     private var pendingCallsByResponse = [String: [RealtimeFunctionCall]]()
     private var unkeyedPendingCalls = [RealtimeFunctionCall]()
 
@@ -494,6 +504,14 @@ public final class RealtimeSession {
     }
 
     public func cancelResponse() async throws {
+        if let activeID = activeResponseID, !activeID.isEmpty {
+            cancelledResponseIDs.insert(activeID)
+            activeResponseID = nil
+        } else if responseStartedAt != nil {
+            // `response.cancel` fired before `response.created` arrived from server.
+            discardNextCreatedCount += 1
+        }
+        unkeyedPendingCalls.removeAll()
         guard isConnected, let ws = transport else { return }
         try await ws.send(text: RealtimeWire.cancelResponseJSON())
     }
@@ -524,14 +542,25 @@ public final class RealtimeSession {
         }
     }
 
-    public func recordSummary(user: String, assistant: String) {
+    public func recordSummary(turnID: UUID? = nil, user: String, assistant: String) {
         let u = String(user.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
         let a = String(assistant.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
         guard !u.isEmpty || !a.isEmpty else { return }
-        recentSummaries.append(RealtimeTurnSummary(user: u, assistant: a))
+        if let turnID, let idx = recentSummaries.firstIndex(where: { $0.turnID == turnID }) {
+            if !u.isEmpty { recentSummaries[idx].user = u }
+            if !a.isEmpty { recentSummaries[idx].assistant = a }
+            return
+        }
+        recentSummaries.append(RealtimeTurnSummary(turnID: turnID, user: u, assistant: a))
         if recentSummaries.count > 4 {
             recentSummaries.removeFirst(recentSummaries.count - 4)
         }
+    }
+
+    public func updateSummaryUser(turnID: UUID, user: String) {
+        let u = String(user.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+        guard !u.isEmpty, let idx = recentSummaries.firstIndex(where: { $0.turnID == turnID }) else { return }
+        recentSummaries[idx].user = u
     }
 
     public func clearSummaries() {
@@ -606,15 +635,53 @@ public final class RealtimeSession {
 
     private func handleParsedEvent(_ event: RealtimeEvent) {
         switch event {
+        case .responseCreated(let responseID):
+            if discardNextCreatedCount > 0 {
+                discardNextCreatedCount -= 1
+                if !responseID.isEmpty { cancelledResponseIDs.insert(responseID) }
+                return
+            }
+            if !responseID.isEmpty { activeResponseID = responseID }
+            onEvent?(event)
+
+        case .outputAudioDelta(let responseID, _),
+             .outputAudioDone(let responseID),
+             .outputAudioTranscriptDelta(let responseID, _),
+             .outputAudioTranscriptDone(let responseID, _):
+            if !responseID.isEmpty, cancelledResponseIDs.contains(responseID) {
+                return
+            }
+            if discardNextCreatedCount > 0 {
+                if !responseID.isEmpty { cancelledResponseIDs.insert(responseID) }
+                return
+            }
+            if activeResponseID == nil && !responseID.isEmpty {
+                activeResponseID = responseID
+            }
+            onEvent?(event)
+
         case .functionCallArgumentsDone(let call):
+            if discardNextCreatedCount > 0 { return }
             unkeyedPendingCalls.append(call)
             onEvent?(event)
 
         case .responseDone(let responseID, let status, let parsedCalls, let usage):
             let elapsed = responseStartedAt.map { $0.duration(to: .now) } ?? .zero
-            responseStartedAt = nil
+            let wasCancelled = (!responseID.isEmpty && cancelledResponseIDs.remove(responseID) != nil) || status == "cancelled"
+            if !responseID.isEmpty && activeResponseID == responseID {
+                activeResponseID = nil
+            }
+            if !wasCancelled {
+                responseStartedAt = nil
+            }
             if metered, usage != nil {
                 usageMeter.record(model, elapsed: elapsed, report: usage)
+            }
+            if wasCancelled {
+                pendingCallsByResponse.removeValue(forKey: responseID)
+                unkeyedPendingCalls.removeAll()
+                onEvent?(.responseDone(responseID: responseID, status: "cancelled", functionCalls: [], usage: usage))
+                return
             }
             // Merge streamed function_call_arguments.done calls with response.done output calls, preserving order and deduplicating by call_id.
             var merged = [RealtimeFunctionCall]()
@@ -662,6 +729,9 @@ public final class RealtimeSession {
         isDormant = dormant
         pendingCallsByResponse.removeAll()
         unkeyedPendingCalls.removeAll()
+        cancelledResponseIDs.removeAll()
+        activeResponseID = nil
+        discardNextCreatedCount = 0
         responseStartedAt = nil
         // Explicitly cancel the WebSocket before/with task cancellation so receive() unblocks immediately.
         oldTransport?.close()

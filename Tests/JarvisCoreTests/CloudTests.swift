@@ -305,7 +305,7 @@ func credentialIsolation(_ daily: CloudModel) async throws {
         }
         return try respond([.init(.previousTrack)])
     },vision:false)
-    let bar = MiniSkydiveViewModel(controller)
+    let bar = FloatingBarModel(controller)
     _ = await controller.handle(.text("上一首"))
     #expect(bar.bubble?.text.contains("上一首") == true)
     #expect(bar.bubble?.text.contains("previousTrack") == true)

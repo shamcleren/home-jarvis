@@ -76,7 +76,7 @@ import JarvisLink
         completed = true
         return "不应执行"
     }
-    let bar = MiniSkydiveViewModel(controller)
+    let bar = FloatingBarModel(controller)
     controller.start("127.0.0.1")
     defer { controller.stop() }
     for _ in 0..<60 where controller.pairing == nil { try await Task.sleep(for:.milliseconds(50)) }
@@ -115,4 +115,29 @@ import JarvisLink
     #expect(controller.history.turns.count == 2)
     #expect(controller.history.turns.first?.warning == true)
     #expect(controller.history.turns.last?.request == "下一首")
+}
+
+@Test func barPlacementAcrossDisplays() {
+    let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let secondary = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+    let size = CGSize(width: 576, height: 82)
+
+    let fallback = BarPlacement.origin(for: nil, size: size, primary: primary, displays: [primary, secondary])
+    #expect(fallback == CGPoint(x: 432, y: 18))
+
+    let clamped = BarPlacement.origin(
+        for: CGPoint(x: 3200, y: 1050),
+        size: size,
+        primary: primary,
+        displays: [primary, secondary]
+    )
+    #expect(clamped == CGPoint(x: 1440 + 1920 - 576, y: 1080 - 82))
+
+    let disconnected = BarPlacement.origin(
+        for: CGPoint(x: 2000, y: 200),
+        size: size,
+        primary: primary,
+        displays: [primary]
+    )
+    #expect(disconnected == CGPoint(x: 432, y: 18))
 }

@@ -20,11 +20,11 @@ for size in 16 32 128 256 512; do
     done
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/AppIcon.icns"
-# Remove the retired preview asset from incremental builds and upgrades.
-rm -f "$app/Contents/Resources/sample.mp4"
+# Remove retired assets from incremental builds and upgrades.
+rm -f "$app/Contents/Resources/sample.mp4" \
+      "$app/Contents/Resources/MiniSkydive-LICENSE.txt" \
+      "$app/Contents/Resources/MiniSkydive.md"
 cp "$(swift build -c release --show-bin-path)/HomeJarvis" "$app/Contents/MacOS/HomeJarvis"
-cp ThirdParty/MiniSkydiveKit/LICENSE "$app/Contents/Resources/MiniSkydive-LICENSE.txt"
-cp ThirdParty/MiniSkydive.md "$app/Contents/Resources/MiniSkydive.md"
 cp MacInfo.plist "$app/Contents/Info.plist"
 cp LICENSE NOTICE "$app/Contents/Resources/"
 identity="${JARVIS_SIGN_IDENTITY:-}"
@@ -50,7 +50,9 @@ if [[ "${1:-}" != "--build-only" ]]; then
         exit 1
     fi
     ditto "$app" "$installed"
-    rm -f "$installed/Contents/Resources/sample.mp4"
+    rm -f "$installed/Contents/Resources/sample.mp4" \
+          "$installed/Contents/Resources/MiniSkydive-LICENSE.txt" \
+          "$installed/Contents/Resources/MiniSkydive.md"
     codesign --verify --strict "$installed"
     app="$installed"
     touch "$app"

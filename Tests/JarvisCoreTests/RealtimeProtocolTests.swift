@@ -415,3 +415,73 @@ private final class StateBox: @unchecked Sendable {
     #expect((slowJSON["error"] as? String)?.contains("桌面控制") == true)
 }
 
+@MainActor @Test(.timeLimit(.minutes(1))) func realtimeCancelDropsStaleResponseAudioAndTranscript() async throws {
+    let mock = MockRealtimeTransport()
+    let session = RealtimeSession(
+        model: .mini,
+        voice: .marin,
+        apiKey: "sk-test-cancel-isolation",
+        instructions: "你是 Jarvis",
+        tools: [],
+        metered: false,
+        transportFactory: { mock }
+    )
+
+    var receivedAudio = [String]()
+    var receivedTranscripts = [String]()
+    var completedIDs = [String]()
+    session.onEvent = { event in
+        switch event {
+        case .outputAudioDelta(let rid, _): receivedAudio.append(rid)
+        case .outputAudioTranscriptDelta(let rid, let d): receivedTranscripts.append("\(rid):\(d)")
+        case .responseDone(let rid, let status, _, _):
+            if status == "completed" { completedIDs.append(rid) }
+        default: break
+        }
+    }
+
+    try await session.ensureConnected()
+    try await session.sendUserText("讲八大行星", createResponse: true)
+    mock.push(#"{"type":"response.created","response":{"id":"resp_old"}}"#)
+    mock.push(#"{"type":"response.output_audio.delta","response_id":"resp_old","delta":"AAAA"}"#)
+    for _ in 0..<50 where receivedAudio.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+
+    // Interrupt immediately and start a new turn while stale packets from resp_old are still in flight.
+    try await session.cancelResponse()
+    try await session.sendUserText("地球是第几颗", createResponse: true)
+
+    mock.push(#"{"type":"response.output_audio.delta","response_id":"resp_old","delta":"BBBB"}"#)
+    mock.push(#"{"type":"response.output_audio_transcript.delta","response_id":"resp_old","delta":"水星最靠近太阳"}"#)
+    mock.push(#"{"type":"response.done","response":{"id":"resp_old","status":"cancelled","output":[]}}"#)
+    mock.push(#"{"type":"response.created","response":{"id":"resp_new"}}"#)
+    mock.push(#"{"type":"response.output_audio.delta","response_id":"resp_new","delta":"CCCC"}"#)
+    mock.push(#"{"type":"response.output_audio_transcript.delta","response_id":"resp_new","delta":"第三颗。"}"#)
+    mock.push(#"{"type":"response.done","response":{"id":"resp_new","status":"completed","output":[]}}"#)
+
+    for _ in 0..<50 where completedIDs.isEmpty { try await Task.sleep(for: .milliseconds(15)) }
+
+    // Only the very first pre-cancel packet from resp_old should have been delivered; all post-cancel packets must be dropped.
+    #expect(receivedAudio == ["resp_old", "resp_new"])
+    #expect(receivedTranscripts == ["resp_new:第三颗。"])
+    #expect(completedIDs == ["resp_new"])
+    session.disconnect()
+}
+
+@MainActor @Test func realtimeSummaryBackfillsLateUserTranscript() {
+    let session = RealtimeSession(
+        model: .mini,
+        voice: .marin,
+        apiKey: "sk-test-summary",
+        instructions: "你是 Jarvis",
+        metered: false
+    )
+    let id = UUID()
+    session.recordSummary(turnID: id, user: "语音指令", assistant: "观影暗号已改为银河。")
+    #expect(session.recentSummaries.last?.user == "语音指令")
+
+    session.updateSummaryUser(turnID: id, user: "把观影暗号改成银河")
+    #expect(session.recentSummaries.count == 1)
+    #expect(session.recentSummaries.last?.user == "把观影暗号改成银河")
+    #expect(session.recentSummaries.last?.assistant == "观影暗号已改为银河。")
+}
+

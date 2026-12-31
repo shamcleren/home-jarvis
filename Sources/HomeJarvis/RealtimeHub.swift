@@ -25,6 +25,9 @@ final class RealtimeHub {
     private var turnUsage = [UUID: [RealtimeTokenUsage]]()
     private var audioBuffered = false
     private var responseInFlight = false
+    private var pendingAudioFrames = [Data]()
+    private var prewarmTask: Task<Void, Never>?
+    private var completedTurnOrder = [UUID]()
     private var slowTask: Task<Void, Never>?
     private var slowTaskToken = UUID()
 
@@ -90,8 +93,11 @@ final class RealtimeHub {
     }
 
     func stopAll() {
+        prewarmTask?.cancel()
+        prewarmTask = nil
         slowTask?.cancel()
         slowTask = nil
+        pendingAudioFrames.removeAll()
         session?.disconnect()
         session = nil
         for link in links.values { link.close() }
@@ -107,6 +113,7 @@ final class RealtimeHub {
         controller?.lastPhoneContact = Date()
         let label = isRealtimeReady ? model.label : (controller?.brain?.model.label ?? "本地模式")
         link.send(.ready(model: label, realtimeEnabled: isRealtimeReady))
+        triggerBackgroundPrewarm()
 
         for await frame in link.incoming {
             controller?.lastPhoneContact = Date()
@@ -134,46 +141,51 @@ final class RealtimeHub {
         guard let controller else {
             return "你是中文家庭管家 Jarvis。回复自然、简短、口语化，不念技术实体 ID。"
         }
-        let bindingLines: [String] = controller.bindings.map { item in
-            if item.phoneName != nil {
-                return "「\(item.name)」（手机快捷指令场景）"
-            } else if item.isScene {
-                return "「\(item.name)」（家庭场景）"
-            } else if item.isSwitch {
-                return "「\(item.name)」（开关，仅支持查询/开/关，不支持调光）"
-            } else {
-                return "「\(item.name)」（灯具，支持查询/开/关/调光）"
-            }
+        var lights = [String]()
+        var switches = [String]()
+        var scenes = [String]()
+        var shortcuts = [String]()
+        for item in controller.bindings {
+            if item.phoneName != nil { shortcuts.append(item.name) }
+            else if item.isScene { scenes.append(item.name) }
+            else if item.isSwitch { switches.append(item.name) }
+            else { lights.append(item.name) }
         }
+        var deviceGroups = [String]()
+        if !lights.isEmpty { deviceGroups.append("灯具(可查/开关/调光)：" + lights.joined(separator: "、")) }
+        if !switches.isEmpty { deviceGroups.append("开关(可查/开关，不可调光)：" + switches.joined(separator: "、")) }
+        if !scenes.isEmpty { deviceGroups.append("场景：" + scenes.joined(separator: "、")) }
+        if !shortcuts.isEmpty { deviceGroups.append("手机快捷指令：" + shortcuts.joined(separator: "、")) }
+
         var roomLines = [String]()
         for room in RoomLighting.allCases {
             if let entityID = controller.rooms[room], !entityID.isEmpty,
                let target = controller.bindings.first(where: { $0.entity == entityID }) {
-                roomLines.append("\(room.label) 默认对应「\(target.name)」")
+                roomLines.append("\(room.label)→\(target.name)")
             }
         }
 
         var parts = [
-            "你是住在家里的中文语音管家 Jarvis，运行在用户的 Mac 上，通过 iPhone 实时对话。",
-            "说话风格：自然、简短、口语化，像贴心家人一样直接回答，每次尽量 1 到 2 句话；绝不念出 light.xxx、switch.xxx、scene.xxx 等技术实体 ID，也不要机械复述工具 JSON。",
-            "支持自然闲聊、生活问答与多轮追问（结合上下文理解「那厨房呢」「把它关了」「调暗一点」）。",
-            "安全与诚实原则：只操作用户明确要求的设备；如果用户提到的设备不在下面清单里，诚实告知未找到并给出相近候选设备名请用户确认，绝不猜测或擅自代换其他设备；否定或取消（如「算了」「别关」）时绝对不要调用控制工具。",
-            "家庭米家设备清单：" + (bindingLines.isEmpty ? "当前未绑定任何米家设备（如用户询问请提醒在 Mac「米家」面板同步）。" : bindingLines.joined(separator: "、"))
+            "你是住在家里的中文语音管家 Jarvis，运行在用户的 Mac 上，通过 iPhone 实时语音对话。",
+            "风格：自然、简短、口语化，每次 1 到 2 句话直接给结论；绝不念出 light.xxx/switch.xxx/scene.xxx 等实体 ID。",
+            "对话工作记忆：主动记住用户在当前对话中交代的临时信息、暗号、偏好、约定和后续修改；若用户更新旧规则，以最新修改为准，被问到时直接准确回答，不要拒绝记住会话内信息。",
+            "家居安全：只操作用户明确要求的已绑定设备；未在清单中的设备须诚实告知未找到并给候选名澄清，绝不猜测代换；否定或取消（如「先别关」「算了」）时绝对不要调用控制动作。",
+            "执行节奏：调用 control_home、media_control、mac_control 等快工具时直接调用工具，不要先说「好的稍等我来查一下」等过渡废话，拿到结果后再一次性简洁回复；只有调用慢任务 desktop_task 返回 started 后，才先用一句简短自然的话告知已开始处理。",
+            "米家清单：" + (deviceGroups.isEmpty ? "未绑定设备（可提醒在 Mac「米家」面板同步）" : deviceGroups.joined(separator: "；"))
         ]
         if !roomLines.isEmpty {
-            parts.append("房间别称映射：" + roomLines.joined(separator: "；") + "。用户说卧室/主卧/房间灯或小房间/衣帽间灯时，请使用对应的标准别名调用 control_home。")
+            parts.append("房间映射：" + roomLines.joined(separator: "，") + "（说卧室/主卧/房间或小房间/衣帽间时用对应标准别名调 control_home）。")
         }
-        parts.append("查询或控制米家设备必须调用 control_home 工具，可在 operations 数组中一次组合多个查询或控制动作（例如同时查询客厅灯并打开主卧灯）。")
-        parts.append("播放控制与系统音量使用 media_control。")
+        parts.append("查询/控制米家调用 control_home（operations 可一次组合多设备查/控）；媒体和音量调用 media_control。")
         if controller.desktopEnabled {
-            parts.append("打开应用和窗口布局/翻页/切标签使用 mac_control。")
+            parts.append("打开应用和窗口操作调用 mac_control。")
             if controller.cloudVision {
-                parts.append("腾讯视频搜片与播放、解读当前屏幕、点击界面元素、给 Orca 发消息属于较慢的视觉/自动化任务，请调用 desktop_task；该工具会立即返回 started，你先用一句自然的话告诉用户已开始处理，等后台完成后系统会把结果发给你再播报。")
+                parts.append("腾讯视频搜播、解读屏幕、界面点击、Orca 发消息调用异步慢工具 desktop_task。")
             } else {
-                parts.append("当前未开启云端视觉，若用户需要看屏幕或搜播视频，请提示在 Mac 大脑设置中开启「允许云端识别所选应用窗口」。")
+                parts.append("未开启云端视觉，若需看屏或搜播请提示在 Mac 大脑设置开启云端窗口识别。")
             }
         } else {
-            parts.append("当前未开启桌面控制，若用户要求控制 Mac 应用或窗口，请提示在 Mac 控制台开启「桌面控制」。")
+            parts.append("未开启桌面控制，若需控 Mac 请提示在 Mac 控制台开启「桌面控制」。")
         }
         return parts.joined(separator: "\n")
     }
@@ -312,15 +324,49 @@ final class RealtimeHub {
         return created
     }
 
+    private func triggerBackgroundPrewarm() {
+        guard isRealtimeReady else { return }
+        if session?.isConnected == true { return }
+        prewarmTask?.cancel()
+        prewarmTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = try? await self.ensureSession()
+            await self.flushPendingAudioIfConnected()
+        }
+    }
+
+    private func flushPendingAudioIfConnected() async {
+        guard let session, session.isConnected, !pendingAudioFrames.isEmpty else { return }
+        let queued = pendingAudioFrames
+        pendingAudioFrames.removeAll()
+        for chunk in queued {
+            audioBuffered = true
+            try? await session.appendAudio(chunk)
+        }
+    }
+
     private func handleAudioUp(_ pcm: Data, from link: RealtimeLink) async {
         guard !pcm.isEmpty, activeTurnID != nil else { return }
         guard isRealtimeReady else { return }
-        do {
-            let s = try await ensureSession()
-            audioBuffered = true
-            try await s.appendAudio(pcm)
-        } catch {
-            link.send(.error(message: error.localizedDescription))
+        if let session, session.isConnected {
+            if !pendingAudioFrames.isEmpty {
+                await flushPendingAudioIfConnected()
+            }
+            do {
+                audioBuffered = true
+                try await session.appendAudio(pcm)
+            } catch {
+                link.send(.error(message: error.localizedDescription))
+            }
+        } else {
+            // Buffer frames locally without stalling the incoming frame loop while WS handshake completes.
+            if pendingAudioFrames.count < 400 {
+                pendingAudioFrames.append(pcm)
+                audioBuffered = true
+            }
+            if prewarmTask == nil {
+                triggerBackgroundPrewarm()
+            }
         }
     }
 
@@ -337,18 +383,15 @@ final class RealtimeHub {
             activeTurnSourceLink = link.id
             lastAudioTurnID = turnID
             audioBuffered = false
+            pendingAudioFrames.removeAll()
             turnUserTranscript[turnID] = ""
             turnAssistantTranscript[turnID] = ""
             turnActions[turnID] = []
             turnUsage[turnID] = []
             controller?.beginRealtimeTurn(id: turnID, request: "正在听…")
             if isRealtimeReady {
-                do {
-                    _ = try await ensureSession()
-                } catch {
-                    let msg = error.localizedDescription
-                    link.send(.error(message: msg))
-                    finishTurnWithError(turnID: turnID, message: msg, to: link)
+                if session?.isConnected != true {
+                    triggerBackgroundPrewarm()
                 }
             } else {
                 let msg = "请在 Mac 大脑设置中启用实时语音并配置 OpenAI Key"
@@ -362,7 +405,7 @@ final class RealtimeHub {
                 finishTurnWithError(turnID: turnID, message: "实时语音未启用", to: link)
                 return
             }
-            guard audioBuffered else {
+            guard audioBuffered || !pendingAudioFrames.isEmpty else {
                 finishTurnWithError(turnID: turnID, message: "没有收到有效语音，请按住后再说话", to: link)
                 return
             }
@@ -372,9 +415,17 @@ final class RealtimeHub {
             link.send(.toolStatus(turnID: turnID, label: "我想想…", activity: .thinking, completed: false, observing: nil))
             do {
                 let s = try await ensureSession()
+                if !pendingAudioFrames.isEmpty {
+                    let queued = pendingAudioFrames
+                    pendingAudioFrames.removeAll()
+                    for chunk in queued {
+                        try await s.appendAudio(chunk)
+                    }
+                }
                 try await s.commitAudioAndCreateResponse()
             } catch {
                 responseInFlight = false
+                pendingAudioFrames.removeAll()
                 link.send(.error(message: error.localizedDescription))
                 finishTurnWithError(turnID: turnID, message: error.localizedDescription, to: link)
             }
@@ -382,6 +433,7 @@ final class RealtimeHub {
         case .cancelTalk(let turnID):
             guard activeTurnID == turnID else { return }
             audioBuffered = false
+            pendingAudioFrames.removeAll()
             activeTurnID = nil
             try? await session?.clearAudioBuffer()
             let feedback = Feedback("已取消收音", warning: true)
@@ -466,6 +518,7 @@ final class RealtimeHub {
         slowTaskToken = UUID()
         slowTask?.cancel()
         slowTask = nil
+        pendingAudioFrames.removeAll()
         if audioBuffered {
             audioBuffered = false
             try? await session?.clearAudioBuffer()
@@ -490,7 +543,7 @@ final class RealtimeHub {
 
     private func handleRealtimeEvent(_ event: RealtimeEvent) {
         switch event {
-        case .sessionCreated, .sessionUpdated:
+        case .sessionCreated, .sessionUpdated, .responseCreated:
             break
 
         case .inputAudioTranscriptionDelta(_, let delta):
@@ -503,27 +556,28 @@ final class RealtimeHub {
         case .inputAudioTranscriptionCompleted(_, let transcript):
             guard let turnID = lastAudioTurnID ?? activeTurnID, !transcript.isEmpty else { return }
             turnUserTranscript[turnID] = transcript
+            session?.updateSummaryUser(turnID: turnID, user: transcript)
             controller?.updateRealtimeUserTranscript(id: turnID, text: transcript)
             broadcast(.userTranscript(turnID: turnID, text: transcript, isFinal: true))
 
         case .outputAudioDelta(_, let pcm):
-            guard activeTurnID != nil else { return }
+            guard activeTurnID != nil, responseInFlight else { return }
             for link in links.values {
                 link.sendAudioDown(pcm)
             }
 
         case .outputAudioDone:
-            guard let turnID = activeTurnID else { return }
+            guard let turnID = activeTurnID, responseInFlight else { return }
             broadcast(.assistantAudioDone(turnID: turnID))
 
         case .outputAudioTranscriptDelta(_, let delta):
-            guard let turnID = activeTurnID, !delta.isEmpty else { return }
+            guard let turnID = activeTurnID, responseInFlight, !delta.isEmpty else { return }
             turnAssistantTranscript[turnID, default: ""] += delta
             controller?.appendRealtimeAssistantDelta(id: turnID, delta: delta)
             broadcast(.assistantTranscriptDelta(turnID: turnID, delta: delta))
 
         case .outputAudioTranscriptDone(_, let transcript):
-            guard let turnID = activeTurnID, !transcript.isEmpty else { return }
+            guard let turnID = activeTurnID, responseInFlight, !transcript.isEmpty else { return }
             if (turnAssistantTranscript[turnID] ?? "").isEmpty {
                 turnAssistantTranscript[turnID] = transcript
                 controller?.appendRealtimeAssistantDelta(id: turnID, delta: transcript)
@@ -534,16 +588,16 @@ final class RealtimeHub {
             break
 
         case .responseDone(_, let status, let calls, let usage):
+            if status == "cancelled" {
+                // Cancelled events belong to an interrupted response — never clobber a newly started turn.
+                return
+            }
             guard let turnID = activeTurnID else {
                 responseInFlight = false
                 return
             }
             if let usage {
                 turnUsage[turnID, default: []].append(usage)
-            }
-            if status == "cancelled" {
-                responseInFlight = false
-                return
             }
             if !calls.isEmpty {
                 Task { @MainActor [weak self] in
@@ -585,14 +639,15 @@ final class RealtimeHub {
             let inTok = usages.reduce(0) { $0 + $1.inputTokens }
             let outTok = usages.reduce(0) { $0 + $1.outputTokens }
             let inAudio = usages.reduce(0) { $0 + $1.inputAudioTokens }
+            let inCached = usages.reduce(0) { $0 + $1.inputCachedTokens }
             let outAudio = usages.reduce(0) { $0 + $1.outputAudioTokens }
             let dollars = usages.reduce(0.0) { $0 + $1.dollars }
-            return String(format: "%@ · %d 入(%d音) / %d 出(%d音) · 约 $%.4f",
-                          model.label, inTok, inAudio, outTok, outAudio, dollars)
+            return String(format: "%@ · %d 入(%d音/%d缓存) / %d 出(%d音) · 约 $%.4f",
+                          model.label, inTok, inAudio, inCached, outTok, outAudio, dollars)
         }()
 
         if !userText.isEmpty || !answerText.isEmpty {
-            session?.recordSummary(user: userText.isEmpty ? "语音指令" : userText, assistant: answerText)
+            session?.recordSummary(turnID: turnID, user: userText.isEmpty ? "语音指令" : userText, assistant: answerText)
         }
 
         let finalMessage = answerText.isEmpty ? (actions.last ?? "已完成") : answerText
@@ -607,6 +662,19 @@ final class RealtimeHub {
         controller?.finishRealtimeTurn(id: turnID, feedback: feedback, fromPhone: true)
         broadcast(.turnDone(turnID: turnID, feedback: feedback))
         activeTurnID = nil
+        pruneTurnCache(keepingLatest: turnID)
+    }
+
+    private func pruneTurnCache(keepingLatest turnID: UUID) {
+        completedTurnOrder.append(turnID)
+        while completedTurnOrder.count > 6 {
+            let stale = completedTurnOrder.removeFirst()
+            if stale == activeTurnID || stale == lastAudioTurnID { continue }
+            turnUserTranscript.removeValue(forKey: stale)
+            turnAssistantTranscript.removeValue(forKey: stale)
+            turnActions.removeValue(forKey: stale)
+            turnUsage.removeValue(forKey: stale)
+        }
     }
 
     private func finishTurnWithError(turnID: UUID, message: String, to link: RealtimeLink) {
@@ -786,13 +854,48 @@ final class RealtimeHub {
             }
         }
 
-        for entry in parsed {
+        // Run read-only status queries in parallel to eliminate N*RTT latency on multi-device queries,
+        // while keeping state-mutating operations strictly ordered for safety.
+        let statusEntries = parsed.enumerated().filter { $0.element.op == "status" }
+        var statusResults = [Int: (ok: Bool, detail: String)]()
+        if statusEntries.count > 1 {
+            let names = statusEntries.map(\.element.device.name).joined(separator: "、")
+            emitToolStatus(turnID: turnID, label: "并发查询 \(names)…", activity: .looking, completed: false)
+            await withTaskGroup(of: (Int, Bool, String).self) { group in
+                for (index, entry) in statusEntries {
+                    let device = entry.device
+                    group.addTask {
+                        do {
+                            let state = try await hub.check(device)
+                            return (index, true, state)
+                        } catch {
+                            return (index, false, error.localizedDescription)
+                        }
+                    }
+                }
+                for await (index, ok, detail) in group {
+                    statusResults[index] = (ok, detail)
+                }
+            }
+        }
+
+        for (index, entry) in parsed.enumerated() {
             do {
                 if entry.op == "status" {
-                    emitToolStatus(turnID: turnID, label: "查询\(entry.device.name)…", activity: .looking, completed: false)
-                    let state = try await hub.check(entry.device)
-                    emitToolStatus(turnID: turnID, label: state, activity: .looking, completed: true)
-                    results.append(["device": entry.device.name, "op": "status", "ok": true, "detail": state])
+                    if let precomputed = statusResults[index] {
+                        if precomputed.ok {
+                            emitToolStatus(turnID: turnID, label: precomputed.detail, activity: .looking, completed: true)
+                            results.append(["device": entry.device.name, "op": "status", "ok": true, "detail": precomputed.detail])
+                        } else {
+                            emitToolStatus(turnID: turnID, label: "\(entry.device.name)：\(precomputed.detail)", activity: .looking, completed: true)
+                            results.append(["device": entry.device.name, "op": "status", "ok": false, "error": precomputed.detail])
+                        }
+                    } else {
+                        emitToolStatus(turnID: turnID, label: "查询\(entry.device.name)…", activity: .looking, completed: false)
+                        let state = try await hub.check(entry.device)
+                        emitToolStatus(turnID: turnID, label: state, activity: .looking, completed: true)
+                        results.append(["device": entry.device.name, "op": "status", "ok": true, "detail": state])
+                    }
                 } else {
                     let desc = try entry.device.describe(entry.call)
                     emitToolStatus(turnID: turnID, label: desc + "…", activity: .acting, completed: false)
