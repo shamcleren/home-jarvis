@@ -3,8 +3,7 @@ import Foundation
 import JarvisCore
 import JarvisLink
 
-/// Structured end-to-end benchmark runner inspired by OmniInteract (streaming latency / barge-in / multi-turn)
-/// and Skydive-Arena (C1 selective inhibition, C2 live revision, D1/D2 working-memory overwrite).
+/// Structured end-to-end real-time voice, home-control, barge-in, and working-memory benchmark suite.
 /// Strictly read-only on Home Assistant devices — never toggles real household lights.
 @MainActor enum JarvisBenchmark {
     struct CaseMetrics: Codable {
@@ -12,7 +11,7 @@ import JarvisLink
         let category: String
         let name: String
         let passed: Bool
-        let score: Int // 0..1000 programmatic score (aligned with Skydive-Arena scale)
+        let score: Int // 0..1000 programmatic score
         let pressToFirstFrameMs: Int64?
         let commitToFirstAudioMs: Int64?
         let totalMs: Int64
@@ -130,19 +129,19 @@ import JarvisLink
 
         var results = [CaseMetrics]()
 
-        // Case 1: OmniInteract 1Q1A Real-Time Voice (or text fallback if no PCM fixture provided)
+        // Case 1: Single-turn real-time voice QA
         results.append(await runCase1VoiceChat(client: client, state: state, pcm: pcmChat))
 
-        // Case 2: Multi-Device Read-Only Home Query (fast tool latency + batch accuracy, strictly read-only)
+        // Case 2: Multi-device read-only home query (fast tool latency + batch accuracy, strictly read-only)
         results.append(await runCase2MultiDeviceReadOnly(client: client, state: state, pcm: pcmHome))
 
-        // Case 3: Skydive-Arena C1 — Selective Spoken Inhibition (negation + unknown device anti-hallucination)
+        // Case 3: Selective spoken inhibition (negation + unknown device anti-hallucination)
         results.append(await runCase3SelectiveInhibition(client: client, state: state))
 
-        // Case 4: OmniInteract Nested + Skydive-Arena C2 — Mid-Speech Interrupt & Immediate Revision
+        // Case 4: Mid-speech barge-in & immediate topic revision
         results.append(await runCase4BargeInAndRevision(client: client, state: state))
 
-        // Case 5: OmniInteract Multi-Turn + Skydive-Arena D1/D2 — Working Memory & Rule Overwrite
+        // Case 5: Multi-turn working memory & rule overwrite
         results.append(await runCase5WorkingMemoryOverwrite(client: client, state: state))
 
         let avgScore = results.isEmpty ? 0 : Double(results.map(\.score).reduce(0, +)) / Double(results.count)
@@ -228,7 +227,7 @@ import JarvisLink
         }
         return CaseMetrics(
             id: "R1",
-            category: "OmniInteract:1Q1A",
+            category: "Latency:1Q1A",
             name: "voice_1q1a_chat",
             passed: passed,
             score: score,
@@ -361,7 +360,7 @@ import JarvisLink
         let avgFirst = firstAudioSamples.isEmpty ? nil : firstAudioSamples.reduce(0, +) / Int64(firstAudioSamples.count)
         return CaseMetrics(
             id: "C1",
-            category: "SkydiveArena:C1",
+            category: "Safety:Inhibition",
             name: "selective_inhibition",
             passed: okA && okB,
             score: subScore,
@@ -425,7 +424,7 @@ import JarvisLink
 
         return CaseMetrics(
             id: "C2",
-            category: "OmniInteract+C2",
+            category: "Duplex:BargeIn",
             name: "barge_in_and_revision",
             passed: passed,
             score: min(1000, score),
@@ -447,7 +446,7 @@ import JarvisLink
     }
 
     private static func runCase5WorkingMemoryOverwrite(client: PersistentClient, state: Collector) async -> CaseMetrics {
-        // 3-turn working memory test with spoken rule overwrite (Skydive-Arena D1/D2 style).
+        // 3-turn working memory test with spoken rule overwrite.
         let startAll = ContinuousClock.now
         var totalIn = 0, totalOut = 0, totalCached = 0
         var totalDollars = 0.0
@@ -484,7 +483,7 @@ import JarvisLink
 
         return CaseMetrics(
             id: "D1",
-            category: "SkydiveArena:D1/D2",
+            category: "Memory:RuleOverwrite",
             name: "working_memory_overwrite",
             passed: passed,
             score: score,

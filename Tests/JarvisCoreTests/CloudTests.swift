@@ -305,10 +305,10 @@ func credentialIsolation(_ daily: CloudModel) async throws {
         }
         return try respond([.init(.previousTrack)])
     },vision:false)
-    let bar = FloatingBarModel(controller)
+    let bar = QuickPaletteModel(controller)
     _ = await controller.handle(.text("上一首"))
-    #expect(bar.bubble?.text.contains("上一首") == true)
-    #expect(bar.bubble?.text.contains("previousTrack") == true)
+    #expect(bar.notice?.text.contains("上一首") == true)
+    #expect(bar.notice?.text.contains("previousTrack") == true)
     bar.draftText = "再来一次"
     bar.submitDraft()
     for _ in 0..<100 where controller.history.turns.count < 2 || controller.busy {
@@ -316,8 +316,8 @@ func credentialIsolation(_ daily: CloudModel) async throws {
     }
     #expect(controller.history.turns.count == 2)
     #expect(controller.history.turns.last?.actions == ["previousTrack"])
-    #expect(bar.bubble?.text.contains("再来一次") == true)
-    #expect(bar.bubble?.isFinal == true)
+    #expect(bar.notice?.text.contains("再来一次") == true)
+    #expect(bar.notice?.isFinal == true)
 }
 
 @Test @MainActor func shortConversationAndCancellation() async throws {

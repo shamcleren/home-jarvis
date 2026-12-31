@@ -1,6 +1,6 @@
 # Home Jarvis · 家庭助手
 
-在 Mac 菜单栏、悬浮条和 iPhone 上用中文交谈，控制桌面、媒体和接入 Home Assistant 的灯光。控制台保留最近 30 轮的原文、执行进度、结果和用量。项目处于 V0.1 开发阶段，尚未发布安装包。
+在 Mac 菜单栏、按需呼出的零遮挡指令条和 iPhone 上用中文交谈，控制桌面、媒体和接入 Home Assistant 的灯光。控制台保留最近 30 轮的原文、执行进度、结果和用量。项目处于 V0.1 开发阶段，尚未发布安装包。
 
 ## 从 Mac 开始
 
@@ -14,7 +14,7 @@ open /Applications/HomeJarvis.app
 构建会安装或更新应用程序目录中的 HomeJarvis.app。只编译可用 `Scripts/build.sh --build-only`。脚本优先选择 Apple Development 证书，也可用 `JARVIS_SIGN_IDENTITY` 指定。临时签名的构建更新后可能需要重新授权。
 
 1. 通过菜单栏打开「首次设置」，检查麦克风和 Apple 设备端普通话模型。点麦克风开口，再点一下发送。按 Esc 或录满 12 秒会取消。
-2. 先在播放器中播放一段视频，输入「暂停」。本地模式可以处理常用媒体命令。⌥ 空格显示或隐藏悬浮条。
+2. 先在播放器中播放一段视频，输入「暂停」。本地模式可以处理常用媒体命令。日常零遮挡驻留菜单栏，按 ⌥ 空格在顶部居中呼出快捷指令条（发送或失焦自动隐藏，也可在菜单栏开启右上角微缩停靠；回复提示条支持鼠标点击穿透且对录屏/视觉截屏隐身）。
 3. 多轮对话和工具规划需要在「大脑」中配置自己的云端密钥。日常和视觉模型可分别选择 GPT-6 Luna、GPT-6.1 Terra、GPT-6.3 Astra、Gemini 4 Helium 或 Gemini 4 Neon，实际可用性以本人账号试连为准。可按厂商设置每日 Token 预算，0 表示不限。预算依据已返回的用量判断，费用为估算值。
 4. 按需允许辅助功能与屏幕录制。可关闭自动执行或云端视觉。若录屏权限刚调整，退出应用再重新打开。点击「停止」或按 Esc 可停止后续动作，已经完成的动作不会自动撤销。
 
@@ -58,9 +58,10 @@ Scripts/phone.sh
 
 语音测试使用 macOS 的 Tingting 语音、ffmpeg 和设备端普通话模型。可选的 `JARVIS_VISION=1` 和 `JARVIS_TENCENT=1` 测试需要本机 Ollama、`qwen3-vl:4b-instruct` 和可用的本地视觉服务端口 12453。后者还需要腾讯视频已打开并允许读取窗口。家居自动化测试使用模拟设备。
 
-## 架构演进设计
+## 架构演进与基准报告
 
-下一阶段（Build 14）将把语音链路升级为「OpenAI Realtime API 原生实时语音 + Mac 本地执行中枢」混合架构，重点解决手机按下延迟、语音识别准确度与交互自然度，详见 [Realtime 实时语音与混合中枢架构设计](Docs/RealtimeArchitecture.md)。
+- **Realtime 实时语音架构**：详见 [Realtime 实时语音与混合中枢架构设计](Docs/RealtimeArchitecture.md)。
+- **端到端 Benchmark 与行业基线对照**：运行 `Scripts/benchmark.sh` 可复现全自动只读语音基准，完整优化前后实测数据与公开基线对照见 [Benchmark 评测报告](Docs/BenchmarkReport.md)。
 
 ## 开源许可
 

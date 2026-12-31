@@ -76,7 +76,7 @@ import JarvisLink
         completed = true
         return "不应执行"
     }
-    let bar = FloatingBarModel(controller)
+    let bar = QuickPaletteModel(controller)
     controller.start("127.0.0.1")
     defer { controller.stop() }
     for _ in 0..<60 where controller.pairing == nil { try await Task.sleep(for:.milliseconds(50)) }
@@ -87,7 +87,7 @@ import JarvisLink
         client.send(.text("暂停一下"),to:pair) { update in
             if !requested {
                 #expect(update.inProgress == true)
-                #expect(bar.bubble?.isFinal == false)
+                #expect(bar.notice?.isFinal == false)
                 requested = true
                 stop.send(.stop,to:pair) { _ in }
             }
@@ -95,7 +95,7 @@ import JarvisLink
     }
     #expect(requested && !completed)
     #expect(result?.message.contains("已停止") == true)
-    #expect(bar.bubble?.text.contains("已停止") == true)
+    #expect(bar.notice?.text.contains("已停止") == true)
     #expect(!controller.busy)
 }
 
@@ -117,27 +117,31 @@ import JarvisLink
     #expect(controller.history.turns.last?.request == "下一首")
 }
 
-@Test func barPlacementAcrossDisplays() {
+@Test func palettePlacementAcrossDisplays() {
     let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
     let secondary = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
-    let size = CGSize(width: 576, height: 82)
+    let paletteSize = CGSize(width: 520, height: 64)
+    let pillSize = CGSize(width: 108, height: 34)
 
-    let fallback = BarPlacement.origin(for: nil, size: size, primary: primary, displays: [primary, secondary])
-    #expect(fallback == CGPoint(x: 432, y: 18))
+    let topCenter = PalettePlacement.topCenterOrigin(size: paletteSize, in: primary)
+    #expect(topCenter == CGPoint(x: 460, y: 900 - 64 - 14))
 
-    let clamped = BarPlacement.origin(
-        for: CGPoint(x: 3200, y: 1050),
-        size: size,
+    let topRight = PalettePlacement.topRightOrigin(size: pillSize, in: primary)
+    #expect(topRight == CGPoint(x: 1440 - 108 - 14, y: 900 - 34 - 14))
+
+    let clamped = PalettePlacement.clampedOrigin(
+        for: CGPoint(x: 3350, y: 1060),
+        size: pillSize,
         primary: primary,
         displays: [primary, secondary]
     )
-    #expect(clamped == CGPoint(x: 1440 + 1920 - 576, y: 1080 - 82))
+    #expect(clamped == CGPoint(x: 1440 + 1920 - 108 - 8, y: 1080 - 34 - 8))
 
-    let disconnected = BarPlacement.origin(
+    let disconnected = PalettePlacement.clampedOrigin(
         for: CGPoint(x: 2000, y: 200),
-        size: size,
+        size: pillSize,
         primary: primary,
         displays: [primary]
     )
-    #expect(disconnected == CGPoint(x: 432, y: 18))
+    #expect(disconnected == topRight)
 }

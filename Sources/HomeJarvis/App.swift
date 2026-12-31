@@ -57,7 +57,7 @@ import JarvisLink
         model.showConsole = { [weak self] in self?.present() }
         companion = Companion(model)
         let args = CommandLine.arguments
-        if !args.contains("--background"), UserDefaults.standard.object(forKey:"jarvis.bar") as? Bool ?? true {
+        if !args.contains("--background"), UserDefaults.standard.bool(forKey:"jarvis.palettePinned") {
             companion?.show(focus:false)
         }
         if args.contains("--shortcut-demo"), let host = Controller.addresses().first {
@@ -103,7 +103,11 @@ import JarvisLink
     var body: some Scene {
         MenuBarExtra("家庭助手", systemImage:"waveform.circle", isInserted:$inMenu) {
             Text(delegate.model.connectionStatus)
-            Button("显示 / 隐藏快捷栏    ⌥空格") { delegate.companion?.toggle() }
+            Button("呼出快捷指令条    ⌥空格") { delegate.companion?.toggle() }
+            Toggle("右上角微缩停靠", isOn: Binding(
+                get: { UserDefaults.standard.bool(forKey: "jarvis.palettePinned") },
+                set: { delegate.companion?.setPinned($0) }
+            ))
             if delegate.model.busy { Button("停止当前任务") { delegate.model.interrupt() } }
             Button("显示 / 隐藏控制台") { delegate.toggleConsole() }.keyboardShortcut("o")
             Button("首次设置") {

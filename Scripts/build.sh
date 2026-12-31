@@ -21,9 +21,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/AppIcon.icns"
 # Remove retired assets from incremental builds and upgrades.
-rm -f "$app/Contents/Resources/sample.mp4" \
-      "$app/Contents/Resources/MiniSkydive-LICENSE.txt" \
-      "$app/Contents/Resources/MiniSkydive.md"
+rm -f "$app/Contents/Resources/sample.mp4"
 cp "$(swift build -c release --show-bin-path)/HomeJarvis" "$app/Contents/MacOS/HomeJarvis"
 cp MacInfo.plist "$app/Contents/Info.plist"
 cp LICENSE NOTICE "$app/Contents/Resources/"
@@ -50,9 +48,7 @@ if [[ "${1:-}" != "--build-only" ]]; then
         exit 1
     fi
     ditto "$app" "$installed"
-    rm -f "$installed/Contents/Resources/sample.mp4" \
-          "$installed/Contents/Resources/MiniSkydive-LICENSE.txt" \
-          "$installed/Contents/Resources/MiniSkydive.md"
+    rm -f "$installed/Contents/Resources/sample.mp4"
     codesign --verify --strict "$installed"
     app="$installed"
     touch "$app"
