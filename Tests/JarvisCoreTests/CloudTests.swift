@@ -416,3 +416,13 @@ private actor SwitchHouse {
     #expect(partial.warning == true && partial.actions?.count == 1)
     #expect(partial.answer?.contains("部分动作已完成") == true)
 }
+
+@Test func redactedProviderErrors() {
+    let region = Data(#"{"error":{"message":"User location is not supported. private"}} "#.utf8)
+    #expect(CloudBrain.badRequest(region).contains("地区"))
+    let key = Data(#"{"error":{"details":[{"reason":"API_KEY_INVALID"}],"message":"private"}} "#.utf8)
+    #expect(CloudBrain.badRequest(key).contains("密钥"))
+    for body in [region,key,Data("private".utf8)] {
+        #expect(!CloudBrain.badRequest(body).contains("private"))
+    }
+}

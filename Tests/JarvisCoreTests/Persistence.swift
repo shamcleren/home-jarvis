@@ -48,11 +48,14 @@ import JarvisLink
     controller.configure(CloudBrain(model:.astra,key:"fixture"),vision:true)
     #expect(controller.desktopEnabled && controller.automatic && controller.cloudVision)
     controller.desktopEnabled = false
+    #expect(controller.movieFullScreen)
+    controller.movieFullScreen = false
     controller.automatic = false
     controller.setCloudVision(false)
     let next = Controller()
     next.restoreBrain(defaults:defaults)
     #expect(!next.desktopEnabled && !next.automatic)
+    #expect(!next.movieFullScreen)
     #expect(defaults.object(forKey:"jarvis.cloudVision") as? Bool == false)
 }
 

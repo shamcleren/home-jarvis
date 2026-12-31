@@ -64,8 +64,27 @@ public enum MacAction:String,CaseIterable,Sendable {
         case .minimize, .fullScreen, .exitFullScreen:
             let key = self == .minimize ? kAXMinimizedAttribute : "AXFullScreen"
             let value = self != .exitFullScreen
+            if self != .minimize, attribute(window,key) as? Bool == value {
+                return (name + (value ? "已在全屏模式" : "已在窗口模式"),app)
+            }
+            try Task.checkCancellation()
             try set(window,key,value ? kCFBooleanTrue : kCFBooleanFalse)
-            try await verify { attribute(window,key) as? Bool == value }
+            if self == .minimize {
+                try await verify { attribute(window,key) as? Bool == value }
+            } else {
+                // A Space transition can replace the AX window. Re-read the
+                // focused window after animation rather than trusting the old one.
+                try await Task.sleep(for:.milliseconds(450))
+                var samples = 0
+                for _ in 0..<18 {
+                    try await Task.sleep(for:.milliseconds(100))
+                    guard app.isActive else { throw Problem.message("已切换应用，无法核实全屏状态") }
+                    let matches = Media.fullScreen(app) == value && Desktop.frontWindow(app) != nil
+                    samples = matches ? samples + 1 : 0
+                    if samples == 3 { break }
+                }
+                guard samples == 3 else { throw Problem.message("已请求调整，未能核实全屏状态") }
+            }
             return ((self == .minimize ? "已最小化 " : value ? "已进入全屏 " : "已退出全屏 ") + name,app)
         case .center, .leftHalf, .rightHalf, .maximize:
             func frame() -> CGRect? {

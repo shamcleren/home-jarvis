@@ -7,12 +7,23 @@ import VisionKit
     func toggleTalk() async {
         if talk.enabled { talk.stop(); return }
         guard pairing != nil, !held, !sending, !stopping, pending == nil, scene == nil else { return }
-        await talk.start { [weak self] line in
-            guard let self, self.pairing != nil, !self.sending, !self.held, !self.stopping,
-                  self.pending == nil, self.scene == nil else { self?.talk.stop(); return }
-            self.send(.conversation(line))
+        await talk.start { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .draft(let id,let line):
+                if !sending {
+                    guard pairing != nil, !held, !stopping, pending == nil, scene == nil else { talk.stop(); return }
+                    dictationID = id
+                    send(.dictation(id))
+                }
+                if dictationID == id { client.appendTranscript(line) }
+            case .commit(let id): if dictationID == id { client.endVoice(cancel:false) }
+            case .discard(let id): if dictationID == id { client.endVoice(cancel:true) }
+            case .interrupt(let id): if dictationID == id { stop() }
+            }
         }
     }
+    private var dictationID:UUID?
     var pairing: Pairing?
     var pending: UUID?
     var feedback: Feedback?
@@ -69,7 +80,7 @@ import VisionKit
         guard sending, !stopping, let pairing else { return }
         stopping = true
         stopFailed = false
-        interruptClient.send(.stop,to:pairing) { [weak self] response in
+        interruptClient.send(dictationID.map(Request.interrupt) ?? .stop,to:pairing) { [weak self] response in
             guard let self else { return }
             self.stopping = false
             self.stopFailed = response == nil
@@ -201,10 +212,10 @@ import VisionKit
         pending = nil
         switch request {
         case .text(let text), .conversation(let text): history.begin(text)
-        case .live, .audio: history.begin("语音指令")
+        case .live, .audio, .dictation: history.begin("语音指令")
         case .confirm: history.begin("确认这一步")
         case .cancel: history.begin("取消这一步")
-        case .ping,.stop: break
+        case .ping,.stop,.interrupt: break
         }
         status = "正在连接 Mac…"
         client.send(request, to:pairing) { [weak self] update in
@@ -223,7 +234,10 @@ import VisionKit
             self.history.update(reply ?? Feedback(self.status,warning:true))
             self.pending = reply?.pending
             self.scene = reply?.phoneScene
-            if case .conversation = request { self.talk.replied(reply) }
+            if case .dictation(let id) = request {
+                self.dictationID = nil
+                self.talk.replied(reply,for:id)
+            }
             if self.recording { self.status = "实时收音 · 松开确认，上滑取消" }
             self.resumeAfterStop()
             self.streamIfReady()

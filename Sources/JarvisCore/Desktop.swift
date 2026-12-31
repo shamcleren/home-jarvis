@@ -100,8 +100,22 @@ public enum Desktop {
 
     static func frontWindow(_ app:NSRunningApplication) -> CGWindowID? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],0) as? [[String:Any]] else { return nil }
-        return list.first(where:{ ($0[kCGWindowLayer as String] as? Int) == 0 &&
-            ($0[kCGWindowOwnerPID as String] as? pid_t) == app.processIdentifier })?[kCGWindowNumber as String] as? CGWindowID
+        return frontWindowID(list,pid:app.processIdentifier)
+    }
+
+    // Full-screen QQLive puts a separate, often offscreen title strip before
+    // the player in z-order. Apply the same size limits as capture().
+    static func frontWindowID(_ list:[[String:Any]],pid:pid_t) -> CGWindowID? {
+        for entry in list {
+            guard entry[kCGWindowLayer as String] as? Int == 0,
+                  entry[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  let raw = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation:raw),
+                  bounds.width > 100, bounds.height > 100,
+                  let id = entry[kCGWindowNumber as String] as? CGWindowID else { continue }
+            return id
+        }
+        return nil
     }
 
     public static func capture(_ app: NSRunningApplication, id: CGWindowID? = nil, front:Bool = false) async throws -> Frame {

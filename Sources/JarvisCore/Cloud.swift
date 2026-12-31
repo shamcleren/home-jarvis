@@ -230,6 +230,8 @@ public struct CloudBrain: Sendable {
         try Task.checkCancellation()
         switch code {
         case 200: break
+        case 400:
+            throw Problem.message(selected.label + " " + Self.badRequest(data) + "（HTTP 400）")
         case 401, 403: throw Problem.message("云端拒绝访问，请核对 Key 和项目权限（HTTP \(code)）")
         case 429: throw Problem.message("\(selected.label) 限流或额度不足（HTTP 429）")
         default: throw Problem.message("\(selected.label) 请求失败（HTTP \(code)），请检查模型和服务状态")
@@ -239,6 +241,25 @@ public struct CloudBrain: Sendable {
             throw Problem.message("模型未返回完整、唯一的工具调用，保持不变")
         }
         return decoded
+    }
+
+    // Never forward a provider response. It may echo request content or credentials.
+    static func badRequest(_ data:Data) -> String {
+        let body = try? JSONSerialization.jsonObject(with:data) as? Object
+        let error = body?["error"] as? Object
+        let message = (error?["message"] as? String ?? "").lowercased()
+        let reasons = (error?["details"] as? [Object] ?? []).compactMap { $0["reason"] as? String }
+        if message.contains("location") || message.contains("region") || message.contains("country") {
+            return "服务当前不支持请求所在地区"
+        }
+        if reasons.contains("API_KEY_INVALID") || message.contains("api key") || message.contains("api_key") {
+            return "服务拒绝了密钥，请在大脑设置中检查密钥及项目权限"
+        }
+        if message.contains("billing") || message.contains("tier") { return "请检查所选模型的项目访问条件" }
+        if message.contains("thinking") { return "该模型不支持当前思考参数" }
+        if message.contains("tool") || message.contains("function") { return "所选模型不接受当前工具参数" }
+        if message.contains("token") || message.contains("too large") { return "请求超出模型的输入限制" }
+        return "请求未被接受，请检查模型和服务状态"
     }
 
     public func plan(_ text: String, context: [String], state: String, mediaOnly: Bool) async throws -> Plan {
@@ -257,7 +278,7 @@ public struct CloudBrain: Sendable {
         播放暂停是切换键。seek 整数秒后退为负，仅发一次方向键。系统音量0到100，小一点默认-10。systemStatus 查音量。看进度用 inspect 不猜。
         家电只用家庭工具，text 必须是已配置的别名。可一次查询多盏灯和开关 homeStatus，也可一次控制多盏 homeOn、homeOff、homeBrightness（仅调光灯，1到100）。查询与控制分开。已有场景 homeScene 必须单独调用。组和组内左右键不要重复操作。问哪些灯亮着时查询已配置的灯和照明开关。只执行明确要求的范围，纠正口误后每个目标最多一次，否定的动作不要调用。缺少范围时先追问，未配置的设备提示到「米家」添加，禁止代换、桌面操作或声称已执行。
         通用窗口和导航用 macAction，text 只填以下一个英文操作名：\(MacAction.names)。操作指定应用时先 openApp；还原最小化用 restore，最大化用 maximize。切回上一个应用只用 previousApp。用户纠正窗口位置时只用 leftHalf 或 rightHalf，不重复打开应用。切换标签是 nextTab 或 previousTab，翻页用 pageDown 或 pageUp。读前台应用用 frontApp。不要用键盘输入模拟快捷键。
-        openApp 写应用名。窗口操作放最后，inspect 写问题，click 写控件，type 写原文，enter 必须最后。发送、提交、删除需用户确认。orcaMessage 仅填消息。腾讯视频搜片或播放只用一个 tencentSearch 或 tencentPlay，text 仅片名，默认原版正片，不付费。
+        openApp 写应用名。窗口操作放最后，inspect 写问题，click 写控件，type 写原文，enter 必须最后。发送、提交、删除需用户确认。orcaMessage 仅填消息。腾讯视频搜片或播放只用一个 tencentSearch 或 tencentPlay，text 仅片名，默认原版正片，不付费。播放后全屏由本机处理，别追加步骤。单独要求全屏或退出全屏用 macAction 的 fullScreen 或 exitFullScreen。
         """
         let input = try JSONSerialization.data(withJSONObject: ["current":text,"history":context,"state":state] as [String:Any])
         return try await invoke(Plan.self, name:"home_plan", instructions:prompt,

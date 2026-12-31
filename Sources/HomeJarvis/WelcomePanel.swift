@@ -33,7 +33,7 @@ struct WelcomePanel: View {
             }
             if !message.isEmpty { Text(message).font(.caption).foregroundStyle(.orange) }
             Text("点麦克风开始，第二次点按发送。按 Esc 或超时取消。也可以安装 iPhone 遥控器，在菜单栏选择「配对 iPhone」。").font(.callout).foregroundStyle(.secondary)
-            Text("点「免按键」后说「贾维斯」，听到「我在」再提问。回答后 8 秒内可以直接追问。说「结束对话」退出，或关闭控制台。免按键需要设备支持离线中文听写。")
+            Text("点「免按键」后说「贾维斯」，听到「我在」再提问。回答后 8 秒内可以直接追问。执行或播报时说「贾维斯，停一下」可以打断。说「结束对话」退出，或关闭控制台。免按键需要设备支持离线中文听写。")
                 .font(.callout).foregroundStyle(.secondary)
             Divider()
             Text("按需开启").font(.headline)

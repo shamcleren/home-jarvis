@@ -2,6 +2,7 @@
 // HomeJarvis modifications: native iPhone session, local permissions and Chinese controls.
 import AppKit
 import Combine
+import JarvisCore
 import MiniSkydiveKit
 import SwiftUI
 
@@ -35,6 +36,7 @@ final class FloatingBarPanel: NSPanel {
     private var floatingPanel: FloatingBarPanel?
     private var floatingBarOrigin: NSPoint?
     private let hotkeys = GlobalHotkeyMonitor()
+    private var movie:Task<Void,Never>?
     private var cancellables = Set<AnyCancellable>()
 
     init(_ controller: Controller) {
@@ -56,10 +58,25 @@ final class FloatingBarPanel: NSPanel {
                 vm.overlay.setDrawMode(false)
                 vm.overlay.clearInk()
             }
-            if double || vm.controller.busy || vm.controller.pending != nil { vm.stopCurrentTask() }
+            if double || vm.controller.busy || vm.controller.pending != nil || vm.isSpeaking || vm.controller.talk.speaking { vm.stopCurrentTask() }
             else { vm.dismissBubble() }
         }
+        controller.onMovieFullScreen = { [weak self] app in self?.hideForMovie(app) }
         hotkeys.start()
+    }
+
+    // Respect a manually hidden bar. Explicitly showing it cancels auto-restoration.
+    private func hideForMovie(_ app:NSRunningApplication) {
+        guard floatingPanel?.isVisible == true, !vm.overlay.model.drawModeActive else { return }
+        movie?.cancel()
+        floatingPanel?.orderOut(nil)
+        movie = Task { [weak self] in
+            repeat {
+                do { try await Task.sleep(for:.milliseconds(800)) } catch { return }
+            } while !app.isTerminated && app.isActive && Media.fullScreen(app) == true
+            guard !Task.isCancelled else { return }
+            self?.showFloatingPanel()
+        }
     }
 
     func show(focus:Bool) { showFloatingPanel(focus:focus) }
@@ -67,7 +84,7 @@ final class FloatingBarPanel: NSPanel {
         toggleFloatingPanel(focus:true)
         UserDefaults.standard.set(floatingPanel?.isVisible == true,forKey:"jarvis.bar")
     }
-    func stop() { hotkeys.stop(); vm.stopCurrentTask() }
+    func stop() { movie?.cancel(); hotkeys.stop(); vm.stopCurrentTask() }
     private func setupFloatingPanel() {
         let size = Self.collapsedBarSize
         let saved = UserDefaults.standard.string(forKey: Self.floatingBarOriginKey).map(NSPointFromString)
@@ -134,6 +151,8 @@ final class FloatingBarPanel: NSPanel {
     }
 
     func showFloatingPanel(focus: Bool = false) {
+        movie?.cancel()
+        movie = nil
         guard let panel = floatingPanel else { return }
         panel.orderFrontRegardless()
         if focus {

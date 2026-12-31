@@ -72,7 +72,7 @@ enum CloudSetup {
     }
     static func deviceStatus(_ controller: Controller) {
         report("app=\(Bundle.main.bundlePath) pid=\(getpid()) icon=\(NSApp.applicationIconImage != nil)")
-        report("desktop=\(controller.desktopEnabled) vision=\(controller.cloudVision) automatic=\(controller.automatic)")
+        report("desktop=\(controller.desktopEnabled) vision=\(controller.cloudVision) automatic=\(controller.automatic) movie=\(controller.movieFullScreen)")
         report("screen=\(CGPreflightScreenCaptureAccess()) accessibility=\(AXIsProcessTrusted())")
         report("intent=\(controller.brain?.model.rawValue ?? "local") visual=\(controller.brain?.visualModel.rawValue ?? "local")")
         Task {

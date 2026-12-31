@@ -92,6 +92,8 @@ public enum Request: Codable, Sendable {
     case ping
     case stop
     case live
+    case dictation(UUID)
+    case interrupt(UUID)
     case audio(Data)
     case text(String)
     case conversation(String)
@@ -132,20 +134,24 @@ public struct Feedback: Codable, Sendable {
 public final class Remote {
     public typealias Voice = AsyncThrowingStream<Data, Error>
     public var live: (@MainActor (Voice, @escaping Progress) async -> Feedback)?
+    public var dictation: (@MainActor (UUID, Voice, @escaping Progress) async -> Feedback)?
     private var streams = [ObjectIdentifier: Voice.Continuation]()
 
     // The authenticated connection carries raw 16 kHz PCM in even-sized frames.
     // Only an explicit single zero commits. A disconnect or timeout discards it.
-    private func readVoice(_ link:NWConnection, count:Int = 0) {
+    private func readVoice(_ link:NWConnection, text:Bool, count:Int = 0) {
         let id = ObjectIdentifier(link)
         Packet.receive(on:link,limit:32768) { [weak self] bytes in
             Task { @MainActor in
                 guard let self, let input = self.streams[id] else { return }
-                if bytes == Data([0]), count >= 8000 {
+                if bytes == Data([0]), count >= (text ? 1 : 8000) {
                     self.streams.removeValue(forKey:id)?.finish()
-                } else if bytes.count.isMultiple(of:2), count + bytes.count <= 384000 {
+                } else if text && count < 128 && Self.transcript(bytes) != nil {
                     input.yield(bytes)
-                    self.readVoice(link,count:count + bytes.count)
+                    self.readVoice(link,text:true,count:count + 1)
+                } else if !text, bytes.count.isMultiple(of:2), count + bytes.count <= 384000 {
+                    input.yield(bytes)
+                    self.readVoice(link,text:false,count:count + bytes.count)
                 } else {
                     self.streams.removeValue(forKey:id)?.finish(throwing:CancellationError())
                 }
@@ -153,18 +159,31 @@ public final class Remote {
         }
     }
 
-    private func receiveVoice(_ link:NWConnection,_ progress:@escaping Progress) async -> Feedback {
-        guard let live else { return Feedback("实时语音不可用",warning:true) }
+    // A dictation frame replaces the entire provisional transcript. Like PCM it
+    // needs an explicit commit. A failed connection can never submit partial text.
+    public static func transcript(_ bytes:Data) -> String? {
+        guard bytes.count <= 4096, let line = String(data:bytes,encoding:.utf8),
+              (1...240).contains(line.count), !line.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains)
+        else { return nil }
+        return line
+    }
+
+    private func receiveVoice(_ link:NWConnection,_ progress:@escaping Progress,turn:UUID? = nil) async -> Feedback {
         let id = ObjectIdentifier(link)
         let (stream, input) = Voice.makeStream()
         streams[id] = input
         defer { streams.removeValue(forKey:id)?.finish(throwing:CancellationError()) }
-        readVoice(link)
+        readVoice(link,text:turn != nil)
         let deadline = Task { @MainActor in
             try? await Task.sleep(for:.seconds(16))
             if !Task.isCancelled { streams.removeValue(forKey:id)?.finish(throwing:CancellationError()) }
         }
         defer { deadline.cancel() }
+        if let turn {
+            guard let dictation else { return Feedback("免按键不可用",warning:true) }
+            return await dictation(turn,stream,progress)
+        }
+        guard let live else { return Feedback("实时语音不可用",warning:true) }
         return await live(stream,progress)
     }
 
@@ -246,6 +265,7 @@ public final class Remote {
                         }
                         let reply: Feedback
                         if case .live = request { reply = await self.receiveVoice(link,progress) }
+                        else if case .dictation(let id) = request { reply = await self.receiveVoice(link,progress,turn:id) }
                         else { reply = await handle(request, progress) }
                         guard self.listener === server, self.connections[id] === link else { return }
                         if let body = try? JSONEncoder().encode(reply) {
@@ -263,12 +283,19 @@ public final class Remote {
 public final class Client {
     private var voiceQueue: [Data]?
     private var capturing = false
+    private var dictating = false
+    public func appendTranscript(_ text:String) {
+        guard capturing, dictating else { return }
+        let bytes = Data(text.utf8)
+        guard Remote.transcript(bytes) != nil else { endVoice(cancel:true); return }
+        write(bytes)
+    }
     private func write(_ bytes:Data) {
         if voiceQueue != nil { voiceQueue?.append(bytes) }
         else if let link { Packet.send(bytes,on:link) {} }
     }
     public func appendVoice(_ bytes:Data) {
-        guard capturing, !bytes.isEmpty else { return }
+        guard capturing, !dictating, !bytes.isEmpty else { return }
         guard bytes.count.isMultiple(of:2) else { endVoice(cancel:true); return }
         for i in stride(from:0,to:bytes.count,by:16384) {
             write(bytes.subdata(in:i..<min(i+16384,bytes.count)))
@@ -296,8 +323,11 @@ public final class Client {
         }
         deadline?.cancel()
         link?.cancel()
-        if case .live = request { voiceQueue = []; capturing = true }
-        else { voiceQueue = nil; capturing = false }
+        switch request {
+        case .live: voiceQueue = []; capturing = true; dictating = false
+        case .dictation: voiceQueue = []; capturing = true; dictating = true
+        default: voiceQueue = nil; capturing = false; dictating = false
+        }
         let connection = NWConnection(host:.init(pair.host), port:port, using:Pairing.parameters(key:pair.key))
         link = connection
         let complete: RemoteCompletion = { [weak self, weak connection] reply, error in

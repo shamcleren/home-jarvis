@@ -155,6 +155,8 @@ private struct Console: View {
                 Spacer()
                 Button { model.homeSettingsVisible = true } label: { Label("米家",systemImage:"house") }
                     .disabled(model.pending != nil)
+                Toggle("观影全屏",isOn:$model.movieFullScreen)
+                    .help("自动执行时，确认独立视频窗口画面变化后进入全屏。也可说「这次用小窗播放」。")
                 Toggle("桌面控制",isOn:$model.desktopEnabled)
                 if model.brain != nil {
                     Toggle("云端视觉",isOn:Binding(get:{model.cloudVision},set:{model.setCloudVision($0)}))

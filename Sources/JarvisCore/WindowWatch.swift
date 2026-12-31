@@ -25,12 +25,15 @@ import Observation
         pid = nil
     }
 
+    public static func allowed(_ app:NSRunningApplication) -> Bool {
+        app.processIdentifier != getpid() && !app.isTerminated && app.activationPolicy == .regular &&
+        !["password","keychain","wallet","terminal","iterm","systempreferences"].contains(where:(app.bundleIdentifier ?? "").lowercased().contains)
+    }
+
     public func follow(_ app:NSRunningApplication) {
         guard pid != app.processIdentifier else { return }
         stop()
-        guard CGPreflightScreenCaptureAccess(), app.processIdentifier != getpid(),
-              app.activationPolicy == .regular,
-              !["password","keychain","wallet","terminal","iterm","systempreferences"].contains(where:(app.bundleIdentifier ?? "").lowercased().contains) else { return }
+        guard CGPreflightScreenCaptureAccess(), Self.allowed(app) else { return }
         frames = 0
         changes = 0
         pid = app.processIdentifier
@@ -55,8 +58,8 @@ import Observation
         }
     }
 
-    public func recent(_ app:NSRunningApplication) -> Desktop.Frame? {
-        guard pid == app.processIdentifier, app.isActive, updated.duration(to:.now) < .milliseconds(325),
+    public func recent(_ app:NSRunningApplication,maxAge:Duration = .milliseconds(325)) -> Desktop.Frame? {
+        guard pid == app.processIdentifier, app.isActive, updated.duration(to:.now) < maxAge,
               let latest, Desktop.frontWindow(app) == latest.window.windowID else { return nil }
         return latest
     }

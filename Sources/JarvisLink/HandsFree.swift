@@ -23,6 +23,17 @@ struct ConversationGate {
         if text.isEmpty || ["在吗","在不在"].contains(text) { return .awake }
         return command(text,String(compact.dropFirst(wake.count)))
     }
+    // During output only a local interruption may be accepted. Never forward
+    // a fragment of the assistant's own speech as the user's next request.
+    static func interrupts(_ raw:String, speaking:Bool) -> Bool {
+        let line = raw.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation }
+        let stops = ["停","停下","停一下","停下来","别说了","先停一下","打住","等一下","等等","取消","取消操作","算了","停止","停止操作","别动","先别动"]
+        if !speaking, stops.contains(line) { return true }
+        return ["贾维斯","贾维思","贾维丝","jarvis"].contains { wake in
+            guard let match = line.range(of:wake,options:.backwards) else { return false }
+            return stops.contains(String(line[match.upperBound...]))
+        }
+    }
     private static func command(_ text:String,_ compact:String) -> Decision {
         if ["关闭免按键","停止监听","退出对话","结束对话"].contains(compact) { return .stop }
         if ["休息吧","谢谢","好了","取消","算了","别动","不用了"].contains(compact) { return .sleep }
@@ -56,11 +67,22 @@ private final class SpeechTap: @unchecked Sendable {
     private var generation = UUID()
     private var previous = ""
     private var followingUtterance = false
-    private var submit: ((String)->Void)?
+    public enum Event {
+        case draft(UUID,String), commit(UUID), discard(UUID), interrupt(UUID)
+    }
+    private var submit: ((Event)->Void)?
+    private var turn:UUID?
+    private var interrupted = false
+    private var playback:Task<Void,Never>?
+    public private(set) var speaking = false
+    private var lastDraft = ""
+    private func discardDraft() {
+        if let turn, !waiting { submit?(.discard(turn)); self.turn = nil; lastDraft = "" }
+    }
     private var active: Bool { followUntil.map { $0 > .now } ?? false }
     public init() {}
 
-    public func start(submit:@escaping (String)->Void) async {
+    public func start(submit:@escaping (Event)->Void) async {
         guard !enabled else { return }
         enabled = true
         self.submit = submit
@@ -93,6 +115,12 @@ private final class SpeechTap: @unchecked Sendable {
     public func stop(_ reason:String = "") {
         guard enabled else { hint = reason; return }
         enabled = false
+        discardDraft()
+        turn = nil
+        interrupted = false
+        speaking = false
+        lastDraft = ""
+        playback?.cancel()
         speaker.stopSpeaking(at:.immediate)
         waiting = false
         submit = nil
@@ -113,12 +141,12 @@ private final class SpeechTap: @unchecked Sendable {
         previous = ""
         followingUtterance = false
         #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
+        if !enabled { try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation) }
         #endif
     }
 
     private func listen() {
-        guard enabled, let service = recognizer, !waiting, engine == nil else { return }
+        guard enabled, let service = recognizer, engine == nil else { return }
         guard service.isAvailable && service.supportsOnDeviceRecognition else {
             stop("本地识别暂不可用，免按键已关闭"); return
         }
@@ -132,10 +160,12 @@ private final class SpeechTap: @unchecked Sendable {
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record,mode:.measurement)
+            try session.setCategory(.playAndRecord,mode:.voiceChat,options:[.defaultToSpeaker,.allowBluetoothHFP])
             try session.setActive(true)
             #endif
             let node = engine.inputNode
+            // Use the platform echo canceller where the input route supports it.
+            try? node.setVoiceProcessingEnabled(true)
             let format = node.outputFormat(forBus:0)
             guard format.channelCount > 0, format.sampleRate > 0 else { throw CocoaError(.coderInvalidValue) }
             tap.install(node,format:format)
@@ -157,7 +187,8 @@ private final class SpeechTap: @unchecked Sendable {
                 self.receive(line,final:final,id:id)
             }
         }
-        hint = active ? "正在听 · 8 秒内可直接追问" : "本机待唤醒 · 请说「贾维斯」"
+        if waiting { hint = interrupted ? "正在停止…" : "正在执行 · 说「贾维斯，停一下」打断" }
+        else if !speaking { hint = active ? "正在听 · 8 秒内可直接追问" : "本机待唤醒 · 请说「贾维斯」" }
         let limit = active ? (followUntil ?? .now) : started + .seconds(45)
         rotation = Task { [weak self] in
             do { try await Task.sleep(until:limit,clock:.continuous) } catch { return }
@@ -174,14 +205,36 @@ private final class SpeechTap: @unchecked Sendable {
     private func receive(_ line:String,final:Bool,id:UUID) {
         guard final || line != previous else { return }
         previous = line
+        if waiting || speaking {
+            if !interrupted, ConversationGate.interrupts(line,speaking:speaking) {
+                if speaking {
+                    playback?.cancel()
+                    speaker.stopSpeaking(at:.immediate)
+                    speaking = false
+                    follow()
+                } else if let turn {
+                    interrupted = true
+                    hint = "正在停止…"
+                    submit?(.interrupt(turn))
+                }
+            } else if final { cycle() }
+            return
+        }
         if active, !line.isEmpty { followingUtterance = true }
         let decision = ConversationGate.decide(line,following:followingUtterance)
         silence?.cancel()
-        if case .send(let text) = decision { hint = "正在听 · " + String(text.prefix(64)) }
-        if decision == .awake { hint = "我在，请说" }
+        if case .send(let text) = decision {
+            hint = "正在听 · " + String(text.prefix(64))
+            let key = turn ?? UUID()
+            turn = key
+            if lastDraft != text {
+                lastDraft = text
+                submit?(.draft(key,text))
+            }
+        } else if decision == .awake { hint = "我在，请说" }
         silence = Task { [weak self] in
             if !final {
-                do { try await Task.sleep(for:.milliseconds(1150)) } catch { return }
+                do { try await Task.sleep(for:.milliseconds(850)) } catch { return }
             }
             guard let self, self.generation == id else { return }
             switch decision {
@@ -189,19 +242,22 @@ private final class SpeechTap: @unchecked Sendable {
             case .sleep: self.followUntil = nil; self.cycle()
             case .stop: self.stop()
             case .awake:
-                self.releaseInput()
+                self.discardDraft()
                 self.respond("我在")
-            case .send(let text):
-                self.releaseInput()
+            case .send:
+                guard let turn = self.turn else { self.cycle(); return }
                 self.waiting = true
+                self.interrupted = false
                 self.followUntil = nil
-                self.hint = "正在处理 · 已暂停收音"
-                self.submit?(text)
+                self.hint = "正在处理 · 说「贾维斯，停一下」打断"
+                self.submit?(.commit(turn))
+                self.cycle()
             }
         }
     }
 
     private func cycle() {
+        discardDraft()
         releaseInput()
         let id = generation
         restart = Task { [weak self] in
@@ -211,34 +267,39 @@ private final class SpeechTap: @unchecked Sendable {
         }
     }
 
-    public func replied(_ result:Feedback?) {
-        guard enabled, waiting else { return }
+    public func replied(_ result:Feedback?,for key:UUID) {
+        guard enabled, turn == key else { return }
+        turn = nil
+        lastDraft = ""
+        guard waiting else { stop(result?.message ?? "连接中断，免按键已关闭"); return }
         waiting = false
-        guard let result, result.warning != true, result.pending == nil, result.phoneScene == nil else {
+        let stopped = interrupted
+        interrupted = false
+        guard let result, result.pending == nil, result.phoneScene == nil else {
             stop("操作待确认或已中断，免按键已关闭"); return
         }
+        if stopped { follow(); return }
+        guard result.warning != true else { stop("任务未完成，免按键已关闭"); return }
         respond(result.answer)
     }
 
     private func respond(_ answer:String?) {
         guard speak, let answer, !answer.isEmpty else { follow(); return }
-        #if os(iOS)
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.ambient,mode:.default)
-            try AVAudioSession.sharedInstance().setActive(true)
-        } catch { follow(); return }
-        #endif
+        followUntil = nil
+        speaking = true
+        // Keep the interruption listener alive when going from planning to speech.
+        if listener == nil || !previous.isEmpty { cycle() }
         let sentence = AVSpeechUtterance(string:String(answer.prefix(96)))
         sentence.voice = AVSpeechSynthesisVoice(language:"zh-CN")
-        hint = answer == "我在" ? "我在，请说" : "正在回答 · 已暂停收音"
-        let id = generation
+        hint = answer == "我在" ? "我在，请说" : "正在回答 · 说「贾维斯，停一下」打断"
         speaker.speak(sentence)
-        restart = Task { [weak self] in
+        playback = Task { [weak self] in
             do {
                 try await Task.sleep(for:.milliseconds(450))
                 guard let self else { return }
                 while self.speaker.isSpeaking { try await Task.sleep(for:.milliseconds(120)) }
-                guard self.generation == id, self.enabled else { return }
+                guard self.enabled, self.speaking, !Task.isCancelled else { return }
+                self.speaking = false
                 self.follow()
             } catch { return }
         }

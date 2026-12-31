@@ -5,6 +5,38 @@ import JarvisLink
 /// Opt-in tests run as a second signed process. Pairing bytes never leave memory.
 @MainActor enum LiveCheck {
     static func pair(_ report: @escaping (String) -> Void) async {
+        if CommandLine.arguments.contains("--player-state") {
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier:"com.tencent.tenvideo").first else { return }
+            func attr(_ node:AXUIElement,_ key:String) -> CFTypeRef? {
+                var raw:CFTypeRef?
+                _ = AXUIElementCopyAttributeValue(node,key as CFString,&raw)
+                return raw
+            }
+            let owner = AXUIElementCreateApplication(app.processIdentifier)
+            let windows = attr(owner,kAXWindowsAttribute) as? [AXUIElement] ?? []
+            report("player active=\(app.isActive) windows=\(windows.count)")
+            for w in windows {
+                var can:DarwinBoolean = false
+                let code = AXUIElementIsAttributeSettable(w,"AXFullScreen" as CFString,&can)
+                let main = attr(w,"AXMain") as? Bool ?? false
+                let full = attr(w,"AXFullScreen") as? Bool
+                var nodes = [w], i = 0
+                var count = [String:Int]()
+                while i < nodes.count && i < 160 {
+                    let node = nodes[i]; i += 1
+                    let role = attr(node,"AXRole") as? String ?? "-"
+                    count[role,default:0] += 1
+                    for key in ["AXTitle","AXDescription","AXHelp"] {
+                        if let label = attr(node,key) as? String, ["全屏","退出全屏","进入全屏","播放","暂停"].contains(label) {
+                            report("player \(role) \(key) \(label)")
+                        }
+                    }
+                    nodes += attr(node,"AXChildren") as? [AXUIElement] ?? []
+                }
+                report("player main=\(main) full=\(String(describing:full)) writable=\(code.rawValue)/\(can.boolValue) \(count)")
+            }
+            return
+        }
         if CommandLine.arguments.contains("--home-check") {
             do {
                 try await HomeHub.probe(HomeSettings.address)
@@ -71,6 +103,67 @@ import JarvisLink
                     guard await send(.cancel(id),"cancel") else { return }
                 }
             }
+            return
+        }
+        if CommandLine.arguments.contains("--movie-transition-check") {
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier:"com.tencent.tenvideo").first,
+                  Media.isMovieWindow(app), let full = Media.fullScreen(app) else { report("no-player"); return }
+            do {
+                for op:MacAction in [full ? .exitFullScreen : .fullScreen, full ? .fullScreen : .exitFullScreen] {
+                    guard Media.isMovieWindow(app) else { report("player-changed"); return }
+                    let (message,_) = try await op.perform(target:app,foreground:app,automatic:true)
+                    report("player " + message + " full=" + String(describing:Media.fullScreen(app)))
+                    if op == .fullScreen {
+                        let repeatOp = try await op.perform(target:app,foreground:app,automatic:true)
+                        report("player repeated " + repeatOp.0)
+                    }
+                }
+            } catch { report("player " + error.localizedDescription) }
+            return
+        }
+        if CommandLine.arguments.contains("--movie-state-check") {
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier:"com.tencent.tenvideo").first,
+                  app.isActive else { report("player inactive"); return }
+            report("player full=\(String(describing:Media.fullScreen(app))) movie=\(Media.isMovieWindow(app))")
+            if let status = try? await Media.checkPlayback(app) { report("player " + status.message) }
+            return
+        }
+        if CommandLine.arguments.contains("--movie-window-check") {
+            _ = await send(.conversation("退出全屏"),"window")
+            return
+        }
+        if CommandLine.arguments.contains("--realtime-check") || CommandLine.arguments.contains("--movie-check") {
+            let movie = CommandLine.arguments.contains("--movie-check")
+            let id = UUID(), start = ContinuousClock.now
+            let interrupt = Client()
+            var sent = false
+            var watched = false
+            let result:Feedback? = await withCheckedContinuation { done in
+                client.send(.dictation(id),to:original) { update in
+                    if update.message.contains("正在看"), !watched {
+                        watched = true
+                        report("watch \(start.duration(to:.now))")
+                    }
+                    if update.message.hasPrefix("边听边做") && !update.message.contains("正在看") {
+                        report("preview \(start.duration(to:.now)) \(update.message)")
+                    }
+                    if !movie && !sent && update.message.contains("正在理解意图") {
+                        sent = true
+                        report("stop \(start.duration(to:.now))")
+                        interrupt.send(.interrupt(id),to:original) { _ in }
+                    }
+                } done: { done.resume(returning:$0) }
+                Task {
+                    client.appendTranscript(movie ? "打开腾讯视频" : "打开计算器")
+                    try? await Task.sleep(for:.milliseconds(750))
+                    client.appendTranscript(movie ? "打开腾讯视频搜索三体" : "打开计算器，然后打开文本编辑")
+                    try? await Task.sleep(for:.milliseconds(950))
+                    client.appendTranscript(movie ? "打开腾讯视频搜索三体并播放正片" : "打开计算器，然后打开文本编辑，放到右半屏")
+                    report("commit \(start.duration(to:.now))")
+                    client.endVoice(cancel:false)
+                }
+            }
+            report("result \(start.duration(to:.now)) \(result?.answer ?? result?.message ?? "offline") \(result?.actions ?? [])")
             return
         }
         if CommandLine.arguments.contains("--dialogue-check") {

@@ -69,17 +69,62 @@ extension Command {
 
     /// Verify the focused player, not an animated poster on the search page.
     /// Samples stay in memory. Motion cannot establish which episode is playing.
-    public static func checkTencentPlayback(_ app: NSRunningApplication) async throws -> String {
-        for _ in 0..<5 {
-            try await Task.sleep(for:.milliseconds(350))
-            if app.isActive && videoFocused(app) { break }
+    public struct Playback {
+        public let message:String
+        public let movingWindow:CGWindowID?
+        init(_ message:String, id:CGWindowID? = nil) { self.message = message; movingWindow = id }
+    }
+
+    public static func shouldExpand(_ raw:String,enabled:Bool) -> Bool {
+        let text = raw.filter { !$0.isWhitespace && !$0.isPunctuation }
+        if ["别全屏","不全屏","不要全屏","不用全屏","不需要全屏","无需全屏","退出全屏","取消全屏",
+            "不要自动全屏","别自动全屏","窗口播放","窗口模式","窗口看","小窗","画中画","半屏","非全屏"].contains(where:text.contains) { return false }
+        if text.range(of:"(别|不要|不用|无需|不想|不必|不需要|不希望).{0,6}全屏",options:.regularExpression) != nil { return false }
+        return enabled || text.contains("全屏")
+    }
+
+    public static func isMovieWindow(_ app:NSRunningApplication) -> Bool {
+        guard app.isActive, AXIsProcessTrusted(), let bundle = app.bundleIdentifier else { return false }
+        if bundle == "com.tencent.tenvideo" { return videoFocused(app) }
+        // A visible player name alone cannot distinguish its library, settings or an audio file.
+        guard ["com.apple.QuickTimePlayerX","com.colliderli.iina","org.videolan.vlc","com.firecore.infuse","com.firecore.infuse-mac"].contains(bundle),
+              let window = focusedWindow(app) else { return false }
+        var raw:CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window,kAXDocumentAttribute as CFString,&raw) == .success,
+              let document = raw as? String, let url = URL(string:document), url.isFileURL else { return false }
+        return ["mp4","m4v","mov","mkv","avi","webm","mpg","mpeg","m2ts"].contains(url.pathExtension.lowercased())
+    }
+
+    private static func focusedWindow(_ app:NSRunningApplication) -> AXUIElement? {
+        var raw:CFTypeRef?
+        let owner = AXUIElementCreateApplication(app.processIdentifier)
+        guard AXUIElementCopyAttributeValue(owner,kAXFocusedWindowAttribute as CFString,&raw) == .success,
+              let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        return (raw as! AXUIElement)
+    }
+
+    public static func fullScreen(_ app:NSRunningApplication) -> Bool? {
+        guard let window = focusedWindow(app) else { return nil }
+        var raw:CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(window,"AXFullScreen" as CFString,&raw)
+        return raw as? Bool
+    }
+
+    public static func checkPlayback(_ app: NSRunningApplication, watch:WindowWatch? = nil) async throws -> Playback {
+        let name = app.localizedName ?? "视频"
+        for _ in 0..<7 {
+            if isMovieWindow(app) { break }
+            try await Task.sleep(for:.milliseconds(300))
         }
-        let unknown = "已点击播放入口，还没能确认视频是否在播放。"
-        guard app.isActive, videoFocused(app),
-              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements], 0) as? [[String:Any]],
-              let id = windows.first(where:{ ($0[kCGWindowLayer as String] as? Int) == 0 &&
-                  ($0[kCGWindowOwnerPID as String] as? pid_t) == app.processIdentifier })?[kCGWindowNumber as String] as? CGWindowID,
-              let first = try? await Desktop.capture(app,id:id) else { return unknown }
+        let unknown = Playback("已发出播放操作，暂时无法确认播放窗口。")
+        guard isMovieWindow(app), let id = Desktop.frontWindow(app) else { return unknown }
+        func sample() async throws -> Desktop.Frame? {
+            try Task.checkCancellation()
+            guard isMovieWindow(app), Desktop.frontWindow(app) == id else { return nil }
+            if let frame = watch?.recent(app,maxAge:.milliseconds(175)) { return frame }
+            return try? await Desktop.capture(app,id:id)
+        }
+        guard let first = try await sample() else { return unknown }
         func videoRegion(_ image:CGImage) -> CGImage? {
             let rect = CGRect(x:0,y:0,width:image.width,height:image.height)
             return image.cropping(to:rect.insetBy(dx:rect.width * 0.15,dy:rect.height * 0.2))
@@ -88,15 +133,23 @@ extension Command {
         var changed = 0
         for interval in [300,320,460,700,900] {
             try await Task.sleep(for:.milliseconds(interval))
-            guard app.isActive, videoFocused(app),
-                  let frame = try? await Desktop.capture(app,id:id),
+            guard let frame = try await sample(),
                   let current = videoRegion(frame.image),
                   let delta = Desktop.frameChange(previous,current) else { return unknown }
             previous = current
             if delta > 1.25 { changed += 1 }
-            if changed >= 2 { return "腾讯视频播放窗口已打开，画面正在变化。" }
+            if changed >= 2 { return Playback(name + "播放窗口已打开，画面正在变化。",id:id) }
         }
-        return "腾讯视频播放窗口已打开，暂未检测到连续画面变化。"
+        return Playback(name + "播放窗口已打开，暂未检测到连续画面变化。")
+    }
+
+    public static func expandMovie(_ app:NSRunningApplication,window:CGWindowID) async throws -> String {
+        try Task.checkCancellation()
+        guard isMovieWindow(app), Desktop.frontWindow(app) == window, let full = fullScreen(app) else {
+            throw Problem.message("播放窗口已切换或无法确认全屏状态")
+        }
+        if full { return "已在全屏播放窗口" }
+        return try await MacAction.fullScreen.perform(target:app,foreground:app,automatic:true).0
     }
 
     private static func videoFocused(_ app: NSRunningApplication) -> Bool {

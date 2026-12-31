@@ -11,15 +11,35 @@ final class Controller {
     let talk = HandsFree()
     var handsFreeTurn = false
 
+    private var localTurn:UUID?
+    private var localInput: Remote.Voice.Continuation?
+    private var activeTurn:UUID?
+
     func toggleTalk() async {
         if talk.enabled { talk.stop(); return }
         guard !busy, pending == nil, !microphone.preparing else { return }
-        await talk.start { [weak self] sentence in
-            guard let self, !self.busy, self.pending == nil else { self?.talk.stop(); return }
-            Task {
-                guard self.talk.enabled, self.talk.waiting else { return }
-                let answer = await self.handle(.conversation(sentence))
-                self.talk.replied(answer)
+        await talk.start { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .draft(let id,let line):
+                if localTurn == nil {
+                    guard !busy, pending == nil else { talk.stop(); return }
+                    let (stream, input) = Remote.Voice.makeStream()
+                    localTurn = id
+                    localInput = input
+                    Task {
+                        let answer = await self.handle(.dictation(id),input:stream)
+                        if self.localTurn == id {
+                            self.localTurn = nil
+                            self.localInput = nil
+                        }
+                        self.talk.replied(answer,for:id)
+                    }
+                }
+                if localTurn == id { localInput?.yield(Data(line.utf8)) }
+            case .commit(let id): if localTurn == id { localInput?.finish() }
+            case .discard(let id): if localTurn == id { localInput?.finish(throwing:CancellationError()) }
+            case .interrupt(let id): if activeTurn == id { interrupt(keepListening:true) }
             }
         }
     }
@@ -95,6 +115,11 @@ final class Controller {
     var screenAuthorized = false
     var accessibilityAuthorized = false
     var permissionHint = ""
+    var onMovieFullScreen: ((NSRunningApplication)->Void)?
+    var movieFullScreen = true {
+        didSet { userDefaults?.set(movieFullScreen,forKey:"jarvis.movieFullScreen") }
+    }
+    private var expandThisTurn = false
     var automatic = true {
         didSet { userDefaults?.set(automatic, forKey:"jarvis.autoDesktop") }
     }
@@ -152,6 +177,7 @@ final class Controller {
         guard !restored else { return }
         restored = true
         userDefaults = defaults
+        movieFullScreen = defaults.object(forKey:"jarvis.movieFullScreen") as? Bool ?? true
         automatic = defaults.object(forKey:"jarvis.autoDesktop") as? Bool ?? true
         let selection = BrainSettings.selection(defaults)
         desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? (selection != nil)
@@ -233,6 +259,12 @@ final class Controller {
             let port: UInt16 = (1024...65535).contains(configured) && configured != 8787 ? UInt16(configured) : 8788
             connectionStatus = "正在连接"
             revealNextCode = revealNextCode || show
+            remote.dictation = { [weak self] id,input,progress in
+                guard let self else { return Feedback("已停止",warning:true) }
+                self.showCode = false
+                self.lastPhoneContact = Date()
+                return await self.handle(.dictation(id),progress:progress,input:input)
+            }
             remote.live = { [weak self] input,progress in
                 guard let self else { return Feedback("已停止",warning:true) }
                 self.showCode = false
@@ -302,9 +334,9 @@ final class Controller {
 
     private var activeChannel: Channel?
 
-    func interrupt() {
+    func interrupt(keepListening:Bool = false) {
         microphone.cancel()
-        talk.stop()
+        if !keepListening { talk.stop() }
         guard job != nil || pending != nil else { return }
         generation = UUID()
         pending = nil
@@ -319,17 +351,26 @@ final class Controller {
     }
 
     func handle(_ request: Request? = nil, text: String = "", shortcut: Bool = false, progress: Remote.Progress? = nil, input:Remote.Voice? = nil) async -> Feedback {
+        if case .interrupt(let id) = request {
+            guard activeTurn == id else { return Feedback("原任务已结束",warning:true) }
+            interrupt(keepListening:true)
+            return Feedback("已停止后续操作",warning:true)
+        }
         if case .stop = request {
             interrupt()
             return Feedback("已停止后续操作",warning:true)
         }
         guard job == nil else { return Feedback("正在处理上一条指令",warning:true) }
+        if case .dictation(let id) = request {
+            guard pending == nil else { return Feedback("请先处理待确认的操作",warning:true) }
+            activeTurn = id
+        }
         let task = Task { @MainActor in
             guard !Task.isCancelled else { return Feedback("已停止",warning:true) }
             return await self.process(request,text:text,shortcut:shortcut,progress:progress,input:input)
         }
         job = task
-        defer { job = nil }
+        defer { job = nil; activeTurn = nil }
         return await task.value
     }
 
@@ -338,11 +379,12 @@ final class Controller {
             return Feedback((shortcut ? Self.received(text) : "") + "正在处理上一条指令")
         }
         if case .conversation = request { handsFreeTurn = true }
-        if talk.enabled && !talk.waiting { talk.stop() }
+        if case .dictation = request { handsFreeTurn = true }
+        if talk.enabled && (activeTurn == nil || localTurn != activeTurn) { talk.stop() }
         defer { handsFreeTurn = false }
         switch request {
-        case .ping, .stop: return Feedback("已连接")
-        case .audio, .live: history.begin("语音指令")
+        case .ping, .stop, .interrupt: return Feedback("已连接")
+        case .audio, .live, .dictation: history.begin("语音指令")
         case .text(let original), .conversation(let original): history.begin(String(original.prefix(240)))
         case .confirm: history.begin("确认这一步")
         case .cancel: history.begin("取消这一步")
@@ -354,6 +396,7 @@ final class Controller {
             if CommandLine.arguments.contains("--device-status") {
                 CloudSetup.metrics(frames:watch.frames,changes:watch.changes)
             }
+            expandThisTurn = false
             focusedEarly = false
             watch.stop()
             busy = false
@@ -382,8 +425,10 @@ final class Controller {
         var confidence: String?
         var actions = [String]()
         let provider = brain?.model.label ?? "本地模式"
+        var stage = ""
         reportStep = { [weak self] message, executed in
             guard let self, self.generation == session else { return }
+            stage = message
             if executed { actions.append(message) }
             self.status = message
             let event = Feedback(message,transcript:transcript,confidence:confidence,answer:message,
@@ -392,6 +437,23 @@ final class Controller {
             self.onFeedback?(event)
             progress?(event)
         }
+        // Progress carries only a local sample count, never pixels. The phone
+        // continues to show which window is actually being observed between steps.
+        let pulse = Task { @MainActor [weak self] in
+            var seen = 0
+            while !Task.isCancelled {
+                do { try await Task.sleep(for:.milliseconds(650)) } catch { return }
+                guard let self, self.generation == session else { return }
+                guard let name = self.watch.name, self.watch.frames != seen else { continue }
+                seen = self.watch.frames
+                let message = stage + " · 正在看 " + name + "（" + String(seen) + " 帧）"
+                let event = Feedback(message,transcript:transcript,answer:message,actions:actions,provider:provider,inProgress:true)
+                self.history.update(event)
+                self.onFeedback?(event)
+                progress?(event)
+            }
+        }
+        defer { pulse.cancel() }
         reportStep?("Mac 已收到，正在处理…",false)
         func reply(_ answer: String, warning: Bool = false) -> Feedback {
             let details = ([answer] + actions).joined(separator: "\n")
@@ -405,7 +467,7 @@ final class Controller {
         }
         do {
             switch request {
-            case .ping, .stop: return Feedback("已连接")
+            case .ping, .stop, .interrupt: return Feedback("已连接")
             case .cancel(let id):
                 guard id == pending?.id else { throw Problem.message("确认已失效") }
                 pending = nil
@@ -442,21 +504,21 @@ final class Controller {
                     guard generation == session else { return Feedback("已停止",warning:true) }
                     try await prepare(action.remaining)
                 }
-            case .audio, .live, .text, .conversation, nil:
+            case .audio, .live, .dictation, .text, .conversation, nil:
                 pending = nil
                 var sentence = text
                 let utterance: Utterance?
                 switch request {
-                case .live:
+                case .live, .dictation:
                     guard let input else { return reply("缺少音频流",warning:true) }
                     reportStep?("正在实时听写…",false)
                     if desktopEnabled, cloudVision, let app = foreground?.processIdentifier == getpid() ? target : foreground {
                         watch.follow(app)
                     }
-                    utterance = try await Mandarin.hear(input) { [weak self] line in
+                    let partial: Mandarin.Partial = { [weak self] line in
                         guard let self, self.generation == session, !Task.isCancelled else { return }
                         transcript = String(line.prefix(240))
-                        self.reportStep?(self.watch.name.map { "正在听 · 实时观察" + $0 } ?? "正在听…",false)
+                        self.reportStep?("正在听…",false)
                         guard self.automatic, self.desktopEnabled, self.brain != nil else { return }
                         live.observe(line) { [weak self] app in
                             guard let self, self.generation == session else { live.restore(); return }
@@ -469,11 +531,21 @@ final class Controller {
                         }
                         if live.attempted && live.opened == nil && self.target != prior { self.target = prior }
                     }
+                    if case .dictation = request {
+                        utterance = nil
+                        var last:String?
+                        for try await frame in input {
+                            try Task.checkCancellation()
+                            guard let line = Remote.transcript(frame) else { throw CancellationError() }
+                            last = line
+                            await partial(line)
+                        }
+                        try Task.checkCancellation()
+                        guard let last else { throw CancellationError() }
+                        sentence = last
+                    } else { utterance = try await Mandarin.hear(input,partial:partial) }
+                    try Task.checkCancellation()
                     await live.seal()
-                    if live.opened == nil, let foreground, watch.recent(foreground) != nil,
-                       let utterance, LiveSpeech.refersToScreen(utterance.text) {
-                        target = foreground
-                    }
                 case .audio(let data):
                     reportStep?("正在本机识别…",false)
                     receipt = "Mac 未收到可识别的原文 · "
@@ -497,6 +569,14 @@ final class Controller {
                     return reply("没有听清，请重说")
                 }
                 guard sentence.count <= 240 else { return reply("请用 240 字以内的短句") }
+                expandThisTurn = !shortcut && desktopEnabled && automatic && Media.shouldExpand(sentence,enabled:movieFullScreen)
+                if !shortcut, desktopEnabled, cloudVision, live.opened == nil, LiveSpeech.refersToScreen(sentence),
+                   let foreground, foreground.processIdentifier != getpid() {
+                    guard foreground.isActive, WindowWatch.allowed(foreground) else {
+                        throw Problem.message("当前窗口已切换或受保护，请重新选择窗口")
+                    }
+                    target = foreground
+                }
                 if let brain {
                     reportStep?("正在理解意图（" + provider + "）…",false)
                     let previous = recent(channel)
@@ -586,7 +666,10 @@ final class Controller {
                                 try await Desktop.activate(destination)
                             }
                             let (message,app) = try await op.perform(target:destination,foreground:current ?? foreground,automatic:automatic)
-                            if let app { selected(app); target = app }
+                            if let app {
+                                selected(app); target = app
+                                if op == .fullScreen, Media.isMovieWindow(app) { onMovieFullScreen?(app) }
+                            }
                             reportStep?(message,true)
                             continue
                         }
@@ -602,6 +685,10 @@ final class Controller {
                         let output = try await execute(step, brain:brain)
                         if [.openApp,.tencentSearch,.tencentPlay,.orcaMessage].contains(step.action) { selected(target) }
                         if !output.isEmpty && output != actions.last { reportStep?(output,true) }
+                        if step.action == .play, index == plan.steps.count - 1, expandThisTurn,
+                           let player = NSWorkspace.shared.frontmostApplication, Media.isMovieWindow(player) {
+                            try await checkMovie(player)
+                        }
                     }
                     guard generation == session, !shortcut || shortSession == shortcutID else { return Feedback("已停止",warning:true) }
                     let memory = sentence + " → " + (actions.isEmpty ? plan.reply : actions.joined(separator:"，"))
@@ -611,7 +698,7 @@ final class Controller {
                     if let action = plan.steps.last?.action, let observed = actions.last {
                         switch action {
                         case .play, .pause, .seek, .nextTrack, .previousTrack:
-                            if observed.hasPrefix("已") { return reply(observed) }
+                            if action == .play || observed.hasPrefix("已") { return reply(observed) }
                         case .macAction, .systemStatus, .inspect, .tencentPlay, .openApp:
                             return reply(String(observed.dropFirst(observed.hasPrefix("窗口解读 · ") ? "窗口解读 · ".count : 0)))
                         default: break
@@ -660,6 +747,7 @@ final class Controller {
         case .orcaMessage: try await run(.orca(step.text))
         case .inspect:
             guard cloudVision, let target else { throw Problem.message("请先说「打开」加应用名来选定窗口，并在大脑设置中允许云端识别") }
+            guard WindowWatch.allowed(target) else { throw Problem.message("此应用受保护，无法上传窗口") }
             let frame: Desktop.Frame
             if let recent = watch.recent(target) { frame = recent }
             else { frame = try await Desktop.capture(target,front:true) }
@@ -673,6 +761,8 @@ final class Controller {
         if case .media(let command) = intent {
             status = try await media(command.call,target)
             reportStep?(status,true)
+            if command == .resume, expandThisTurn, let player = NSWorkspace.shared.frontmostApplication,
+               Media.isMovieWindow(player) { try await checkMovie(player) }
             return
         }
         guard desktopEnabled else { throw Problem.message("请先在 Mac 开启桌面控制") }
@@ -691,6 +781,14 @@ final class Controller {
             }
             if let target, cloudVision { watch.follow(target) }
             if target?.isActive != true { try await Task.sleep(for:.milliseconds(240)) }
+            // QQLive moves the search window to another Space during full screen.
+            // Leave the player only after a committed search, never while dictating.
+            if automatic, let target, Media.isMovieWindow(target), Media.fullScreen(target) == true {
+                reportStep?("正在返回腾讯视频搜索窗口…",false)
+                let result = try await MacAction.exitFullScreen.perform(target:target,foreground:target,automatic:true)
+                reportStep?(result.0,true)
+            }
+            try Task.checkCancellation()
             var steps = DesktopRoutine.tencent(title,play:play)
             reportStep?("正在定位搜索框…",false)
             try Task.checkCancellation()
@@ -702,11 +800,7 @@ final class Controller {
             }
             try await prepare(steps,searchTitle:title)
             if play, pending == nil, let target {
-                reportStep?("正在核对腾讯视频播放窗口…",false)
-                let result = try await Media.checkTencentPlayback(target)
-                try Task.checkCancellation()
-                status = result
-                reportStep?(result,true)
+                try await checkMovie(target)
             }
         case .orca(let message):
             target = try await Desktop.open("Orca")
@@ -714,6 +808,23 @@ final class Controller {
             try await Task.sleep(for: .milliseconds(500))
             try await prepare([.click("当前会话底部的消息输入框"), .type(message), .enter])
         }
+    }
+
+    private func checkMovie(_ player:NSRunningApplication) async throws {
+        reportStep?("正在核对播放窗口和画面变化…",false)
+        let observed = try await Media.checkPlayback(player,watch:watch)
+        try Task.checkCancellation()
+        reportStep?(observed.message,true)
+        guard expandThisTurn, automatic, desktopEnabled, let window = observed.movingWindow else { return }
+        reportStep?("正在切换到全屏…",false)
+        do {
+            let message = try await Media.expandMovie(player,window:window)
+            try Task.checkCancellation()
+            target = player
+            onMovieFullScreen?(player)
+            reportStep?(message,true)
+        } catch is CancellationError { throw CancellationError() }
+        catch { reportStep?("画面正在变化，全屏未确认。" + error.localizedDescription,true) }
     }
 
     private func prepare(_ steps: [Step], searchTitle: String? = nil) async throws {
@@ -739,6 +850,7 @@ final class Controller {
             if case .click = step {
                 if brain != nil {
                     guard cloudVision else { throw Problem.message("云端窗口识别未启用") }
+                    guard WindowWatch.allowed(target) else { throw Problem.message("此应用受保护，无法上传窗口") }
                 } else { try await server.start() }
             }
             let proposal = try await Desktop.propose(remaining,in:target,cloud:brain,watch:watch)

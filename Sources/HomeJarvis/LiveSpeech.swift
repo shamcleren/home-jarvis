@@ -2,7 +2,7 @@ import AppKit
 import JarvisCore
 import JarvisLink
 
-/// Provisional changes are limited to foregrounding a named player and
+/// Provisional changes are limited to foregrounding an explicitly named app and
 /// focusing its search box. A partial transcript never authorizes typing,
 /// submission, playback, messages or cloud uploads.
 @MainActor final class LiveSpeech {
@@ -16,24 +16,24 @@ import JarvisLink
     private var interim: Task<Void,Never>?
     private var focus: Task<Void,Never>?
 
-    static func mediaApp(_ text:String) -> String? {
+    static func previewApp(_ text:String) -> String? {
         let line = text.filter { !$0.isWhitespace && !$0.isPunctuation }
         if ["不","没","别","等等","算了","取消","停止","如果","假如","先等","等下","改成","换成","吗"].contains(where:line.contains) { return nil }
         let prefixes = ["打开","先打开","帮我打开","请打开","请帮我打开","切到","切换到","帮我切到","帮我切换到"]
-        for name in ["腾讯视频","爱奇艺","优酷","哔哩哔哩","Infuse","IINA"] {
+        for name in ["腾讯视频","爱奇艺","优酷","哔哩哔哩","Infuse","IINA","VLC","计算器","文本编辑","时钟"] {
             if prefixes.contains(where:{ line.lowercased().hasPrefix(($0+name).lowercased()) }) { return name }
         }
         return nil
     }
 
     static func refersToScreen(_ text:String) -> Bool {
-        ["屏幕","当前窗口","当前页面","这个窗口","这个页面","这个界面","当前界面","现在的画面"].contains(where:text.contains)
+        ["屏幕","当前窗口","当前页面","这个窗口","这个页面","这个界面","当前界面","现在的画面","眼前这个","这个画面","这是什么页面","这一页","现在播到","这是什么窗口"].contains(where:text.contains)
     }
 
     func observe(_ text:String, onOpen:@escaping @MainActor (NSRunningApplication) -> Void,
                  onFocus:@escaping @MainActor () -> Void) {
         guard !cancelled, !committed else { return }
-        let next = Self.mediaApp(text)
+        let next = Self.previewApp(text)
         if first != next {
             first = next
             interim?.cancel()
