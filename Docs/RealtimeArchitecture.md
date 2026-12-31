@@ -210,3 +210,62 @@ flowchart LR
   - 运行 `Scripts/build.sh` 更新并重启 `/Applications/HomeJarvis.app`。
   - 运行 `Scripts/install-phone.sh` 通过局域网 Wi-Fi 编译安装 Build 14 到已配对 iPhone 真机，并回读确认 Mac 与 iPhone 双端版本号均为 Build 14。
   - 汇总改动、实测延迟和用量估算，本地提交待真机体验后再推送。
+
+---
+
+## 7. 业界方案对照与后续演进设计（Build 15+）
+
+Build 14 完成后，`home-jarvis` 已跑通「纯 Swift 零依赖 + iPhone 硬件 AEC 24kHz 全双工 + OpenAI Realtime GA + 快慢混合工具执行」。结合业界同类开源方案（`OpenClaw`、`Home Assistant Assist` / `voicepe-realtime` / `ha-openai-realtime`、`xiaozhi-esp32`、`alexberardi/jarvis`、`Pipecat` / `LiveKit Agents`）的实践与验证经验，保留我们**轻量、原生、低延迟、中文米家深适配**的差异化优势，将以下四项经过验证的能力纳入 Build 15+ 演进路线：
+
+| 演进方向 | 业界参考 | 结合本项目的核心定位 |
+|---|---|---|
+| **标准 MCP Client 扩展** | HA 官方 MCP Server、`ha-openai-realtime`、`xiaozhi`、`OpenClaw`、`LiveKit` | 保留现有 `control_home` 中文米家快路径，新增原生零依赖 MCP Client 挂载外部生态工具 |
+| **长期记忆与家庭成员区分** | `voicepe-realtime`、`alexberardi/jarvis`、`OpenClaw` | 从“最近 4 轮休眠摘要”升级为本地分层持久记忆，支持按设备/声纹区分家庭成员偏好 |
+| **离家远程可用（Tailnet）** | `OpenClaw`、`Bruce` | 不引入公网 WebRTC/TURN 媒体服，直接基于现有 TCP 8788 TLS-PSK 协议扩展 Tailscale 备选地址与弱网缓冲 |
+| **客厅常驻硬件卫星麦** | `HA Voice PE`、`xiaozhi-esp32` | 绕开 iOS 后台收音限制，用自带本地唤醒词与 XMOS 降噪的硬件麦接入现有 `RealtimeHub` |
+
+### 7.1 标准 MCP Client 扩展（快路径 + 生态扩展双轨）
+
+- **保留快路径**：不把 Home Assistant 全部几百个实体无差别暴露给 Realtime 模型；高频灯光/开关/房间别名与多路灯聚合继续走现有 `control_home`（更省 token、更低延迟、防中文别名误触）。
+- **新增原生 `MCPClient`（`Sources/JarvisCore/MCPClient.swift`）**：
+  - 基于原生 `URLSession`（Streamable HTTP / SSE）与 `Process`（本地 stdio）实现 JSON-RPC 2.0，维持零第三方依赖。
+  - 支持在 Mac 设置面板配置多个 MCP Server（如 Home Assistant 官方 MCP Server 补充空调/窗帘/传感器等长尾实体，以及日历、提醒、搜索、家庭 NAS 等外部服务）。
+- **按需工具发现与安全控制**：
+  - 避免上百个 MCP 工具 Schema 直接塞入 `session.update` 拖慢首包或浪费输入 token：支持将 MCP 工具按启用清单白名单注册，或通过统一 `mcp_call` / `mcp_search_tools` 元工具按需检索执行。
+  - 所有未标注只读的外部写操作支持走现有 `StreamEvent.pending` 二次确认流程，并在 `UsageMeter` / 日志中记录耗时与状态。
+
+### 7.2 长期记忆与家庭成员画像
+
+- **本地分层持久记忆（`Sources/JarvisCore/MemoryStore.swift`）**：
+  - 存储在 Mac mini 本机（JSONL 或原生 `SQLite3`，不上传无关历史音频），分为 **家庭共享记忆**（设备习惯、家庭作息、常用观影偏好）与 **成员个人记忆**（个人日程习惯、偏好音色/回复风格）。
+  - 向 Realtime 暴露轻量工具 `memory_manage`（`save` / `search` / `forget`），支持语音口头说「记住我晚上十点后客厅只开氛围灯」「忘掉上次那个设置」。
+  - `RealtimeHub` 在建连或休眠重连执行 `session.update` 时，将「最近 4 轮短期摘要 + 命中的精简长期记忆卡片（严格控制 token 上限）」拼入 `instructions`。
+- **家庭成员区分（两阶段演进）**：
+  1. **设备归属绑定（低成本优先）**：为每台配对的 iPhone（`Pairing`）与 Mac 账号绑定成员标签（如“男主人 / 女主人 / 公共设备”），连入 `Remote` 时自动带入成员身份，零延迟、零误判。
+  2. **公共麦声纹识别（按需扩展）**：针对客厅公共卫星麦或多人共用场景，在 Mac 本地用轻量声纹特征提取比对已注册家庭成员（全本地存储，不出内网）。
+
+### 7.3 离家远程可用（Tailscale / 多地址自动切换）
+
+- **协议复用与零公网暴露**：继续沿用现有 TCP 8788 TLS-PSK 加密帧流，不开放家庭路由器公网端口，也不部署额外 WebRTC/TURN 中继服务。
+- **双地址配对与自动切换（`Sources/JarvisLink/Link.swift`）**：
+  - 扩展 `Pairing` 结构，在原有 `host`（家庭局域网 IP / Bonjour）之外增加可选 `remoteHost`（如 Mac mini 的 Tailscale IP 或 MagicDNS 域名）。
+  - `PersistentClient` 建立长连接时优先探测局域网地址（短超时，例如 1.5s），不可达时自动切换至 `remoteHost`，并在网络切换（Wi-Fi ↔ 5G）时触发快速重连，顶部状态栏区分显示「局域网直连 / 远程穿透」。
+- **广域网弱网适配**：
+  - 远程模式下动态调整 `VoiceEngine` 上行分片（如 40ms–60ms）与下行播放抖动缓冲（约 80–120ms），兼顾 5G 抖动下的流畅度与打断响应；远程控制高风险操作（如解锁/离家大功率设备）强制要求 `pending` 确认。
+
+### 7.4 客厅常驻远场语音入口（硬件卫星麦接入）
+
+- **解决痛点**：iOS 在息屏与后台会挂起音频会话，手机适合“拿起来按住说话”；客厅“随时喊一声无需掏手机”的场景由低功耗硬件卫星麦承接。
+- **推荐硬件形态**：
+  - **Home Assistant Voice PE** 或基于 **ESP32-S3**（如小智/ESPHome 生态）的远场麦开发板：在硬件端完成本地离线唤醒词、XMOS 回声消除（AEC）与降噪。
+- **统一中枢协议对接（`Sources/JarvisLink/Link.swift` & `RealtimeHub.swift`）**：
+  - 在 Mac `Remote` 端开放轻量卫星接入适配器（支持局域网 WSS 或复用现有 TLS-PSK 帧流，兼容 16kHz 上行自动重采样至 24kHz、24kHz 下行按需重采样回硬件端）。
+  - 硬件端检测到唤醒词后建立/激活会话流式推送音频，检测到“停一下”或物理按键时发送 `StreamControl.interrupt`；共享 Mac 中枢的米家设备别名、MCP 工具、长期记忆、慢任务异步回注与每日 OpenAI 预算上限。
+
+### 7.5 后续阶段实施 Checklist（Build 15+）
+
+- [ ] **阶段 6 · 离家远程可用**：扩展 `Pairing` 支持 `remoteHost`（Tailnet），实现 `PersistentClient` 局域网/远程自动切换与弱网抖动缓冲，实测 5G 经 Tailscale 控制米家与语音打断延迟。
+- [ ] **阶段 7 · 长期记忆与成员绑定**：实现本地 `MemoryStore` 与 `memory_manage` 工具、设备级成员归属配置，并在 `RealtimeHub` 会话构建时注入精简记忆摘要与 token 上限保护。
+- [ ] **阶段 8 · 原生 MCP Client**：实现零依赖 `MCPClient`（Streamable HTTP + stdio），在设置面板支持添加/开关 MCP Server 与工具白名单，完成接入 Home Assistant 官方 MCP Server 补齐长尾实体控制。
+- [ ] **阶段 9 · 客厅硬件卫星麦接入**：实现卫星端音频重采样与 WSS/TLS 接入适配，完成一台 ESP32-S3 / HA Voice PE 卫星麦免唤醒端到端联调与打断验证。
+
