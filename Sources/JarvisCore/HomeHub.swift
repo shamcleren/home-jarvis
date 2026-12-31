@@ -1,0 +1,223 @@
+import Foundation
+import JarvisLink
+
+/// Friendly names are the only targets visible to the planner. Service names,
+/// network endpoints and entity IDs always come from local configuration.
+public struct HomeBinding: Equatable, Sendable {
+    public let name:String
+    public let entity:String
+    public var phoneName:String? { entity.hasPrefix("iphone.") ? String(entity.dropFirst(7)) : nil }
+    public var isScene:Bool { entity.hasPrefix("scene.") || phoneName != nil }
+    public var isSwitch:Bool { entity.hasPrefix("switch.") }
+    public var plannerLabel:String { (isScene ? "场景 " : isSwitch ? "开关 " : "灯 ") + name }
+    private static let supported = #"^(light|scene|switch)\.[a-z0-9_]{1,128}$"#
+    static func validID(_ id:String) -> Bool {
+        !id.contains(where:\.isNewline) && id.range(of:supported,options:.regularExpression) != nil
+    }
+    public static func parse(_ lines:String) throws -> [Self] {
+        var result = [Self]()
+        for line in lines.split(whereSeparator:\.isNewline) {
+            let pair = line.components(separatedBy:"=").map { $0.trimmingCharacters(in:.whitespaces) }
+            guard result.count < 24, pair.count == 2, (1...32).contains(pair[0].count),
+                  pair[0].allSatisfy({$0.isLetter || $0.isNumber || " -_".contains($0)}),
+                  !result.contains(where:{$0.name == pair[0]}),
+                  validID(pair[1]) ||
+                  (pair[1].hasPrefix("iphone.") && (8...70).contains(pair[1].count) &&
+                    !pair[1].unicodeScalars.contains(where:CharacterSet.controlCharacters.contains)) else {
+                throw Problem.message("设备配置有误。每行使用唯一别名=light.xxx、switch.xxx、scene.xxx 或 iphone.快捷指令名")
+            }
+            result.append(.init(name:pair[0],entity:pair[1]))
+        }
+        return result
+    }
+    public func describe(_ step:ToolCall) throws -> String {
+        guard step.valid, step.text == name else { throw Problem.message("未知的米家设备或动作") }
+        switch step.action {
+        case .homeScene where isScene: return "运行场景「" + name + "」"
+        case .homeOn where !isScene: return "打开" + name
+        case .homeOff where !isScene: return "关闭" + name
+        case .homeBrightness where isSwitch:
+            throw Problem.message(name + "只能开关，不能直接调光")
+        case .homeBrightness where !isScene: return name + "亮度调到 \(step.value)%"
+        case .homeStatus where !isScene: return "查询" + name
+        default: throw Problem.message("此绑定不支持该动作，请检查灯光和场景类型")
+        }
+    }
+}
+
+public struct HomeHub: Sendable {
+    public typealias Transport = @Sendable (URLRequest) async throws -> (Data,Int)
+    let root:URL
+    private let key:String
+    private let transport:Transport
+    private static let session = URLSession(configuration:.ephemeral,delegate:NoCloudRedirect(),delegateQueue:nil)
+    private static func networkError(_ error:Error) -> Problem {
+        if (error as? URLError)?.code == .notConnectedToInternet {
+            return .message("无法连接。请在 Mac「系统设置 → 隐私与安全性 → 本地网络」允许家庭助手，并检查是否连接家庭网络。")
+        }
+        return .message("Home Assistant 连接失败，未确认结果，请核对服务器地址和设备")
+    }
+
+    /// A public manifest permits checking LAN access before entering credentials.
+    public static func probe(_ address:String, transport:Transport? = nil) async throws {
+        let url = try endpoint(address).appendingPathComponent("manifest.json")
+        let request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:5)
+        let data:Data, code:Int
+        do {
+            if let transport { (data,code) = try await transport(request) }
+            else {
+                let (bytes,response) = try await session.data(for:request)
+                data = bytes
+                code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            }
+        } catch { throw networkError(error) }
+        guard code == 200, let doc = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+              doc["name"] as? String == "Home Assistant" else {
+            throw Problem.message("没有检测到 Home Assistant，请核对地址和端口")
+        }
+    }
+
+    public static func endpoint(_ string:String) throws -> URL {
+        guard let url = URL(string:string.trimmingCharacters(in:.whitespacesAndNewlines)),
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil, ["","/"].contains(url.path),
+              url.scheme == "https" || (url.scheme == "http" && (["localhost","127.0.0.1","[::1]"].contains(host) || Pairing.isLAN(host) || host.hasSuffix(".local")))
+              else { throw Problem.message("请输入 Home Assistant 的 HTTPS 或家庭局域网地址") }
+        return url
+    }
+    public init(address:String,key:String,transport:Transport? = nil) throws {
+        root = try Self.endpoint(address)
+        guard !key.isEmpty, !key.contains(where: { $0.isWhitespace }) else { throw Problem.message("请配置 Home Assistant 访问令牌") }
+        self.key = key
+        self.transport = transport ?? { request in
+            let (bytes,response) = try await Self.session.data(for:request)
+            return (bytes,(response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+    }
+    private func request(_ path:String,body:[String:Any]? = nil) async throws -> Data {
+        var request = URLRequest(url:root.appendingPathComponent("api/" + path),timeoutInterval:5)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("Bearer " + key, forHTTPHeaderField:"Authorization")
+        if let body {
+            request.httpMethod = "POST"
+            request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject:body)
+        }
+        try Task.checkCancellation()
+        let data:Data, code:Int
+        do { (data,code) = try await transport(request) }
+        catch { throw Self.networkError(error) }
+        guard code == 200 else { throw Problem.message("Home Assistant 返回 HTTP \(code)，请核对地址、权限和设备") }
+        return data
+    }
+
+    private struct State:Decodable {
+        let entity_id:String
+        let state:String
+        let attributes:Attributes?
+        struct Attributes:Decodable { let brightness:Int?; let entity_id:[String]? }
+        var brightness:Int? {
+            guard let raw = attributes?.brightness, (0...255).contains(raw) else { return nil }
+            return Int((Double(raw)*100/255).rounded())
+        }
+    }
+    private func state(_ device:HomeBinding) async throws -> State {
+        let data = try await request("states/" + device.entity)
+        guard let status = try? JSONDecoder().decode(State.self,from:data),status.entity_id == device.entity,
+              status.state != "unavailable", device.isScene || status.state != "unknown"
+        else { throw Problem.message("该设备不可用或状态未知") }
+        return status
+    }
+    // A switch group normally reports "on" if even one member is on.
+    // Verify each circuit before claiming that the whole group changed.
+    private func groupCounts(_ device:HomeBinding, _ current:State) async throws -> (on:Int,total:Int)? {
+        guard device.isSwitch, let members = current.attributes?.entity_id else { return nil }
+        guard (1...24).contains(members.count), Set(members).count == members.count,
+              members.allSatisfy({ $0.hasPrefix("switch.") && $0 != device.entity && HomeBinding.validID($0) })
+        else { throw Problem.message("无法核对开关组成员") }
+        var on = 0
+        for member in members {
+            let item = try await state(HomeBinding(name:device.name,entity:member))
+            guard item.attributes?.entity_id == nil, ["on","off"].contains(item.state)
+            else { throw Problem.message("开关组内有无法核对的线路") }
+            if item.state == "on" { on += 1 }
+        }
+        return (on,members.count)
+    }
+    /// Resolve groups locally so a group and its members cannot both be written.
+    public func validateBatch(_ devices:[HomeBinding]) async throws {
+        guard devices.count > 1 else { return }
+        var seen = Set<String>()
+        for device in devices {
+            guard !device.isScene else { throw Problem.message("请单独运行场景") }
+            let current = try await state(device)
+            guard ["on","off"].contains(current.state) else { throw Problem.message(device.name + "状态未知") }
+            if let members = current.attributes?.entity_id {
+                guard device.isSwitch else { throw Problem.message("请单独控制灯组") }
+                _ = try await groupCounts(device,current)
+                guard seen.isDisjoint(with:members) else { throw Problem.message("目标线路重复，请勿同时指定整组及单路") }
+                seen.formUnion(members)
+            }
+            guard seen.insert(device.entity).inserted else { throw Problem.message("目标线路重复，请核对设备") }
+        }
+    }
+
+    /// Only expose supported entities to the local picker. A scene that has
+    /// never been activated can have an unknown last-activation timestamp.
+    public func candidates() async throws -> [HomeBinding] {
+        struct Entry:Decodable {
+            let entity_id:String
+            struct Info:Decodable { let friendly_name:String? }
+            let attributes:Info?
+        }
+        let data = try await request("states")
+        guard let states = try? JSONDecoder().decode([Entry].self,from:data) else {
+            throw Problem.message("无法读取 Home Assistant 实体列表")
+        }
+        return states.compactMap { entry -> HomeBinding? in
+            let id = entry.entity_id
+            guard HomeBinding.validID(id) else { return nil }
+            let label = entry.attributes?.friendly_name ?? ""
+            // Many unrelated features (camera settings, alarms, etc.) are
+            // HA switches too. Only suggest named lighting and wall controls.
+            if id.hasPrefix("switch.") {
+                let device = label.components(separatedBy:"  ").first ?? ""
+                guard device.hasSuffix("灯") || device.range(of:#"开关[0-9]*$"#,options:.regularExpression) != nil else { return nil }
+            }
+            let safe = label.filter { $0.isLetter || $0.isNumber || " -_".contains($0) }
+                .trimmingCharacters(in:.whitespaces)
+            return HomeBinding(name:String((safe.isEmpty ? String(id.split(separator:".")[1]) : safe).prefix(32)),entity:id)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+    public func check(_ device:HomeBinding) async throws -> String {
+        guard device.phoneName == nil else { throw Problem.message("手机场景请在 iPhone 快捷指令中检查") }
+        let current = try await state(device)
+        if device.isScene { return "已找到场景「" + device.name + "」" }
+        if let group = try await groupCounts(device,current) {
+            return "\(device.name)共 \(group.total) 路，\(group.on) 路开，\(group.total - group.on) 路关"
+        }
+        guard ["on","off"].contains(current.state) else { throw Problem.message("开关状态未知") }
+        return device.name + (current.state == "on" ? "已开" + (current.brightness.map { "，亮度 \($0)%" } ?? "") : "已关")
+    }
+    public func executeConfirmed(_ step:ToolCall, device:HomeBinding) async throws -> String {
+        let description = try device.describe(step)
+        guard device.phoneName == nil,step.action != .homeStatus else { throw Problem.message("操作未获支持") }
+        var body:[String:Any] = ["entity_id":device.entity]
+        if step.action == .homeBrightness { body["brightness_pct"] = step.value }
+        let domain = device.isScene ? "scene" : device.isSwitch ? "switch" : "light"
+        let service = step.action == .homeOff ? "turn_off" : "turn_on"
+        _ = try await request("services/" + domain + "/" + service,body:body)
+        if device.isScene { return "Home Assistant 已接受「" + device.name + "」，场景中各设备状态未核实" }
+        for delay in [150,400,750] {
+            try await Task.sleep(for:.milliseconds(delay))
+            let actual = try await state(device)
+            if let group = try await groupCounts(device,actual),
+               group.on != (step.action == .homeOff ? 0 : group.total) { continue }
+            if actual.state == (step.action == .homeOff ? "off" : "on"),
+               step.action != .homeBrightness || abs((actual.brightness ?? -10) - step.value) <= 1 {
+                return "已核实 · " + description
+            }
+        }
+        throw Problem.message("已请求「" + description + "」，状态未达到目标，未重复发送")
+    }
+}

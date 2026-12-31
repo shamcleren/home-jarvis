@@ -1,0 +1,806 @@
+@preconcurrency import ApplicationServices
+import AppKit
+import CoreImage
+import JarvisCore
+import JarvisLink
+import Observation
+
+@Observable @MainActor
+final class Controller {
+    let microphone = MacVoice()
+    let talk = HandsFree()
+    var handsFreeTurn = false
+
+    func toggleTalk() async {
+        if talk.enabled { talk.stop(); return }
+        guard !busy, pending == nil, !microphone.preparing else { return }
+        await talk.start { [weak self] sentence in
+            guard let self, !self.busy, self.pending == nil else { self?.talk.stop(); return }
+            Task {
+                guard self.talk.enabled, self.talk.waiting else { return }
+                let answer = await self.handle(.conversation(sentence))
+                self.talk.replied(answer)
+            }
+        }
+    }
+    var welcomeVisible = false
+    private(set) var history = Timeline()
+    var showConsole: (() -> Void)?
+    var settingsVisible = false
+    @ObservationIgnored var onFeedback: ((Feedback) -> Void)?
+    @ObservationIgnored var onClick: ((CGPoint) -> Void)?
+
+    func openSettings() {
+        guard !busy else { return }
+        showConsole?()
+        settingsVisible = true
+    }
+    var lastPhoneContact: Date?
+    private let media: Media.Handler
+
+    init(media: @escaping Media.Handler = Media.perform) { self.media = media }
+
+    func clearHistory() {
+        history = Timeline()
+        conversations.removeAll()
+    }
+
+    let remote = Remote()
+    private let shortcuts = ShortcutServer()
+    var shortcutSession: ShortcutServer.Session?
+    func startShortcut(_ host: String) {
+        shortcutSession = nil
+        do {
+            try shortcuts.start(host: host) { [weak self] session, message in
+                self?.shortcutID = UUID()
+                self?.conversations[.shortcuts] = nil
+                self?.shortcutSession = session
+                self?.status = message
+            } handle: { [weak self] text in
+                guard let self else { return "已停止" }
+                return await self.shortcutCommand(text)
+            }
+        } catch { status = error.localizedDescription }
+    }
+
+    func stopShortcut() {
+        shortcutID = UUID()
+        conversations[.shortcuts] = nil
+        shortcuts.stop()
+        shortcutSession = nil
+        status = "快捷指令已关闭"
+    }
+
+    private(set) var brain: CloudBrain?
+    private(set) var cloudVision = false
+    private var conversations = [Channel: [String]]()
+    private enum Channel { case native, shortcuts }
+    private var lastTurn = [Channel:ContinuousClock.Instant]()
+    private func recent(_ channel:Channel) -> [String] {
+        guard let last = lastTurn[channel], last.duration(to:.now) < .seconds(120) else { return [] }
+        return conversations[channel] ?? []
+    }
+    private func remember(_ memory:String, channel:Channel) {
+        conversations[channel] = Array((recent(channel) + [String(memory.prefix(440))]).suffix(2))
+        lastTurn[channel] = .now
+    }
+    private var shortcutID = UUID()
+    private var restored = false
+    private var userDefaults: UserDefaults?
+    private var listeningEnabled = false
+    private var binding = false
+    private var revealNextCode = false
+    private var retryAt = Date.distantPast
+    var connectionStatus = "正在连接局域网"
+    var screenAuthorized = false
+    var accessibilityAuthorized = false
+    var permissionHint = ""
+    var automatic = true {
+        didSet { userDefaults?.set(automatic, forKey:"jarvis.autoDesktop") }
+    }
+
+    func refreshPermissions() {
+        screenAuthorized = CGPreflightScreenCaptureAccess()
+        accessibilityAuthorized = AXIsProcessTrusted()
+        if screenAuthorized && accessibilityAuthorized { permissionHint = "" }
+    }
+
+    func permissionSettings(screen: Bool) {
+        if screen {
+            _ = CGRequestScreenCaptureAccess()
+        } else {
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([key:true] as CFDictionary)
+        }
+        let pane = screen ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+        let link = URL(string:"x-apple.systempreferences:com.apple.preference.security?" + pane)!
+        let opened = NSWorkspace.shared.open(link)
+        permissionHint = (opened ? "" : "请手动打开系统设置 → 隐私与安全性。") +
+            "如有旧条目，先点减号移除，再点加号选择 /Applications/HomeJarvis.app。授权后退出并重开。"
+        refreshPermissions()
+    }
+
+    func setCloudVision(_ enabled: Bool) {
+        cloudVision = enabled && brain != nil
+        userDefaults?.set(enabled,forKey:"jarvis.cloudVision")
+    }
+
+    func enableListener() {
+        listeningEnabled = true
+        retryAt = .distantPast
+        maintainListener()
+    }
+
+    func maintainListener() {
+        guard listeningEnabled, !binding, Date() >= retryAt else { return }
+        let hosts = Self.addresses()
+        if let pair = pairing {
+            if hosts.contains(pair.host) { return }
+            retireListener()
+        }
+        guard !hosts.isEmpty else { connectionStatus = "等待家庭网络"; return }
+        let last = UserDefaults.standard.string(forKey:"jarvis.listenHost")
+        start(hosts.first(where: { $0 == last }) ?? hosts[0], show:false)
+    }
+
+    func resetPairing() {
+        guard let host = pairing?.host else { return }
+        start(host,show:true,rotate:true)
+    }
+
+    func restoreBrain(defaults: UserDefaults = .standard) {
+        guard !restored else { return }
+        restored = true
+        userDefaults = defaults
+        automatic = defaults.object(forKey:"jarvis.autoDesktop") as? Bool ?? true
+        let selection = BrainSettings.selection(defaults)
+        desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? (selection != nil)
+        guard let (model,visual) = selection else { return }
+        configure(BrainSettings.brain(model:model,visual:visual,key:BrainSettings.load(model) ?? ""),
+                  vision:defaults.object(forKey:"jarvis.cloudVision") as? Bool ?? true)
+    }
+
+    func configure(_ service: CloudBrain?, vision: Bool) {
+        generation = UUID()
+        pending = nil
+        server.stop()
+        conversations.removeAll()
+        brain = service
+        if service != nil {
+            if let userDefaults, userDefaults.object(forKey:"jarvis.desktop") == nil { desktopEnabled = true }
+            setCloudVision(vision)
+        } else { cloudVision = false }
+        status = service.map { "已选择 " + $0.model.label } ?? "本地模式"
+    }
+
+    func shortcutCommand(_ text: String) async -> String {
+        await handle(text: text, shortcut: true).message
+    }
+
+    private static func received(_ text: String) -> String {
+        "Mac 收到「" + (text.isEmpty ? "（空）" : text) + "」 · "
+    }
+    let server = ModelServer()
+    var status = "可以开始了"
+    let watch = WindowWatch()
+    private var focusedEarly = false
+    private var previousTarget:NSRunningApplication?
+    var target: NSRunningApplication? {
+        didSet {
+            if busy, desktopEnabled, cloudVision, let target { watch.follow(target) }
+        }
+    }
+    var homeSettingsVisible = false
+    var bindings = HomeSettings.bindings()
+    var hub:HomeHub? = HomeSettings.load()
+    enum Approval {
+        case desktop(Desktop.Proposal)
+        case home(HomeApproval)
+        var id:UUID {
+            switch self { case .desktop(let item): item.id; case .home(let item): item.id }
+        }
+        var summary:String {
+            switch self { case .desktop(let item): item.summary; case .home(let item): item.summary }
+        }
+    }
+    var pending: Approval?
+    var busy = false
+    var pairing: Pairing?
+    var showCode = false
+    var desktopEnabled = false {
+        didSet {
+            if restored && (brain != nil || desktopEnabled || userDefaults?.object(forKey:"jarvis.desktop") != nil) {
+                userDefaults?.set(desktopEnabled,forKey:"jarvis.desktop")
+            }
+            if !desktopEnabled { pending = nil; target = nil; previousTarget = nil; server.stop() }
+        }
+    }
+    private var generation = UUID()
+
+    func start(_ host: String, show: Bool = true, rotate: Bool = false) {
+        let loopback = host == "127.0.0.1"
+        guard loopback || Self.addresses().contains(host) else { return }
+        do {
+            let stored = loopback ? nil : try PairingStore.load()
+            let fresh = stored == nil || rotate
+            let key = fresh ? Remote.newKey() : stored!
+            guard key.count == 32 else { throw CocoaError(.coderInvalidValue) }
+            if fresh && !loopback { try PairingStore.save(key) }
+            retireListener()
+            binding = true
+            listeningEnabled = !loopback
+            let configured = UserDefaults.standard.integer(forKey:"jarvis.listenPort")
+            let port: UInt16 = (1024...65535).contains(configured) && configured != 8787 ? UInt16(configured) : 8788
+            connectionStatus = "正在连接"
+            revealNextCode = revealNextCode || show
+            remote.live = { [weak self] input,progress in
+                guard let self else { return Feedback("已停止",warning:true) }
+                self.showCode = false
+                self.lastPhoneContact = Date()
+                return await self.handle(.live,progress:progress,input:input)
+            }
+            try remote.start(host:host,port:loopback ? 0 : port,key:key) { [weak self] pair in
+                guard let self else { return }
+                self.binding = false
+                self.pairing = pair
+                self.showCode = self.revealNextCode && pair != nil
+                if let pair {
+                    self.revealNextCode = false
+                    if !loopback { UserDefaults.standard.set(host,forKey:"jarvis.listenHost") }
+                    self.connectionStatus = "在线 · \(host):\(pair.port)"
+                } else {
+                    self.connectionStatus = "监听失败，正在重试"
+                    self.retryAt = Date().addingTimeInterval(5)
+                }
+            } handle: { [weak self] request, progress in
+                guard let self else { return Feedback("已停止",warning:true) }
+                self.showCode = false
+                self.lastPhoneContact = Date()
+                if case .ping = request { return Feedback("已连接") }
+                return await self.handle(request, progress:progress)
+            }
+        } catch {
+            binding = false
+            retryAt = Date().addingTimeInterval(10)
+            connectionStatus = "启动失败，请检查钥匙串与监听端口"
+        }
+    }
+
+    private func retireListener() {
+        generation = UUID()
+        conversations[.native] = nil
+        remote.stop()
+        binding = false
+        pairing = nil
+        lastPhoneContact = nil
+        pending = nil
+        showCode = false
+    }
+
+    func stop() {
+        listeningEnabled = false
+        retireListener()
+        connectionStatus = "已停止"
+    }
+
+    private var reportStep: ((String, Bool) -> Void)?
+
+    @ObservationIgnored private var job: Task<Feedback,Never>?
+
+    // A replacement waits for the old task to release its input focus and tools.
+    func steer(_ text:String) async {
+        guard pending == nil else { return }
+        if let previous = job {
+            interrupt()
+            let token = generation
+            _ = await previous.value
+            while job == previous { await Task.yield() }
+            guard generation == token, job == nil else { return }
+        }
+        _ = await handle(text:text)
+    }
+
+    private var activeChannel: Channel?
+
+    func interrupt() {
+        microphone.cancel()
+        talk.stop()
+        guard job != nil || pending != nil else { return }
+        generation = UUID()
+        pending = nil
+        if activeChannel == .native, let turn = history.turns.last, turn.stage != nil {
+            let memory = turn.request + " → 已中断，不要继续。已做：" + turn.actions.joined(separator:"，")
+            remember(memory,channel:.native)
+        }
+        job?.cancel()
+        status = "已停止后续操作"
+        history.update(Feedback(status,warning:true))
+        onFeedback?(Feedback(status,warning:true))
+    }
+
+    func handle(_ request: Request? = nil, text: String = "", shortcut: Bool = false, progress: Remote.Progress? = nil, input:Remote.Voice? = nil) async -> Feedback {
+        if case .stop = request {
+            interrupt()
+            return Feedback("已停止后续操作",warning:true)
+        }
+        guard job == nil else { return Feedback("正在处理上一条指令",warning:true) }
+        let task = Task { @MainActor in
+            guard !Task.isCancelled else { return Feedback("已停止",warning:true) }
+            return await self.process(request,text:text,shortcut:shortcut,progress:progress,input:input)
+        }
+        job = task
+        defer { job = nil }
+        return await task.value
+    }
+
+    private func process(_ request: Request?,text: String,shortcut: Bool,progress: Remote.Progress?,input:Remote.Voice?) async -> Feedback {
+        guard !busy, !shortcut || pending == nil else {
+            return Feedback((shortcut ? Self.received(text) : "") + "正在处理上一条指令")
+        }
+        if case .conversation = request { handsFreeTurn = true }
+        if talk.enabled && !talk.waiting { talk.stop() }
+        defer { handsFreeTurn = false }
+        switch request {
+        case .ping, .stop: return Feedback("已连接")
+        case .audio, .live: history.begin("语音指令")
+        case .text(let original), .conversation(let original): history.begin(String(original.prefix(240)))
+        case .confirm: history.begin("确认这一步")
+        case .cancel: history.begin("取消这一步")
+        case nil: history.begin(String(text.prefix(240)))
+        }
+        busy = true
+        defer {
+            if history.turns.last?.stage != nil { history.update(Feedback("已停止",warning:true)) }
+            if CommandLine.arguments.contains("--device-status") {
+                CloudSetup.metrics(frames:watch.frames,changes:watch.changes)
+            }
+            focusedEarly = false
+            watch.stop()
+            busy = false
+            reportStep = nil
+        }
+        let usageBefore = UsageMeter.shared.snapshot()
+        let live = LiveSpeech()
+        let prior = target
+        let foreground = NSWorkspace.shared.frontmostApplication
+
+        var keepPreview = false
+        defer {
+            if !keepPreview {
+                if live.attempted { target = prior }
+                live.restore()
+            }
+        }
+        let session = generation
+        let shortSession = shortcutID
+        let channel: Channel = shortcut ? .shortcuts : .native
+        activeChannel = channel
+        defer { activeChannel = nil }
+        var phoneScene:String?
+        var receipt = ""
+        var transcript: String?
+        var confidence: String?
+        var actions = [String]()
+        let provider = brain?.model.label ?? "本地模式"
+        reportStep = { [weak self] message, executed in
+            guard let self, self.generation == session else { return }
+            if executed { actions.append(message) }
+            self.status = message
+            let event = Feedback(message,transcript:transcript,confidence:confidence,answer:message,
+                                 actions:actions,provider:provider,inProgress:true)
+            self.history.update(event)
+            self.onFeedback?(event)
+            progress?(event)
+        }
+        reportStep?("Mac 已收到，正在处理…",false)
+        func reply(_ answer: String, warning: Bool = false) -> Feedback {
+            let details = ([answer] + actions).joined(separator: "\n")
+            status = receipt + details
+            let response = Feedback(status,pending:pending?.id,transcript:transcript,confidence:confidence,
+                                    answer:answer,actions:actions,provider:provider,warning:warning,
+                                    usage:UsageMeter.shared.receipt(since:usageBefore),phoneScene:phoneScene)
+            history.update(response)
+            onFeedback?(response)
+            return response
+        }
+        do {
+            switch request {
+            case .ping, .stop: return Feedback("已连接")
+            case .cancel(let id):
+                guard id == pending?.id else { throw Problem.message("确认已失效") }
+                pending = nil
+                conversations[channel] = nil
+                status = "已取消"
+            case .confirm(let id):
+                if case .home(let home) = pending, home.id == id {
+                    pending = nil
+                    guard ContinuousClock.now < home.expires, let hub,
+                          home.items.allSatisfy({ bindings.contains($0.device) }) else {
+                        throw Problem.message("家居确认已失效")
+                    }
+                    reportStep?("正在核对家居设备…",false)
+                    try await hub.validateBatch(home.items.map(\.device))
+                    for item in home.items {
+                        try Task.checkCancellation()
+                        guard session == generation, bindings.contains(item.device), ContinuousClock.now < home.expires
+                        else { throw Problem.message("家居确认已失效") }
+                        reportStep?("正在" + item.description + "…",false)
+                        let outcome = try await hub.executeConfirmed(item.call,device:item.device)
+                        guard session == generation else { return Feedback("已停止",warning:true) }
+                        reportStep?(outcome,true)
+                    }
+                    remember(home.sentence + " → " + home.summary,channel:channel)
+                    return reply(actions.joined(separator:"，"))
+                }
+                guard desktopEnabled, case .desktop(let action) = pending, id == action.id else { throw Problem.message("确认已失效") }
+                pending = nil
+                try await Desktop.execute(action)
+                reportStep?("已发出 · " + action.summary,true)
+                status = "已发出动作，请核对目标窗口"
+                if !action.remaining.isEmpty {
+                    try await Task.sleep(for: .milliseconds(800))
+                    guard generation == session else { return Feedback("已停止",warning:true) }
+                    try await prepare(action.remaining)
+                }
+            case .audio, .live, .text, .conversation, nil:
+                pending = nil
+                var sentence = text
+                let utterance: Utterance?
+                switch request {
+                case .live:
+                    guard let input else { return reply("缺少音频流",warning:true) }
+                    reportStep?("正在实时听写…",false)
+                    if desktopEnabled, cloudVision, let app = foreground?.processIdentifier == getpid() ? target : foreground {
+                        watch.follow(app)
+                    }
+                    utterance = try await Mandarin.hear(input) { [weak self] line in
+                        guard let self, self.generation == session, !Task.isCancelled else { return }
+                        transcript = String(line.prefix(240))
+                        self.reportStep?(self.watch.name.map { "正在听 · 实时观察" + $0 } ?? "正在听…",false)
+                        guard self.automatic, self.desktopEnabled, self.brain != nil else { return }
+                        live.observe(line) { [weak self] app in
+                            guard let self, self.generation == session else { live.restore(); return }
+                            self.target = app
+                            self.reportStep?("边听边做 · 已打开" + (app.localizedName ?? "播放器"),true)
+                        } onFocus: { [weak self] in
+                            guard let self, self.generation == session else { return }
+                            self.focusedEarly = true
+                            self.reportStep?("边听边做 · 已聚焦腾讯视频搜索框",true)
+                        }
+                        if live.attempted && live.opened == nil && self.target != prior { self.target = prior }
+                    }
+                    await live.seal()
+                    if live.opened == nil, let foreground, watch.recent(foreground) != nil,
+                       let utterance, LiveSpeech.refersToScreen(utterance.text) {
+                        target = foreground
+                    }
+                case .audio(let data):
+                    reportStep?("正在本机识别…",false)
+                    receipt = "Mac 未收到可识别的原文 · "
+                    utterance = try await Mandarin.hear(data)
+                default: utterance = nil
+                }
+                if let result = utterance {
+                    transcript = result.text
+                    confidence = brain == nil ? result.confidenceSummary : result.cloudSummary
+                    receipt = Self.received(result.text) + (confidence ?? "") + " · "
+                    guard brain == nil ? result.clear : result.hasSpeech else { throw Problem.message("没有听清，请重说") }
+                    sentence = result.text
+                } else {
+                    if case .text(let value) = request { sentence = value }
+                    if case .conversation(let value) = request { sentence = value }
+                    transcript = String(sentence.prefix(240))
+                    receipt = Self.received(String(sentence.prefix(240)))
+                }
+                guard session == generation else { return Feedback("已停止",warning:true) }
+                guard !sentence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return reply("没有听清，请重说")
+                }
+                guard sentence.count <= 240 else { return reply("请用 240 字以内的短句") }
+                if let brain {
+                    reportStep?("正在理解意图（" + provider + "）…",false)
+                    let previous = recent(channel)
+                    var state = "全局媒体键，播放状态未知"
+                    if !shortcut && desktopEnabled { state += " · 目标应用 " + (target?.localizedName ?? "未选择") }
+                    if !shortcut {
+                        let names = bindings.map(\.plannerLabel)
+                        state += " · 家庭别名 " + (names.isEmpty ? "未配置" : names.joined(separator:"、"))
+                    }
+                    if let opened = live.opened { state += " · 已提前打开" + (opened.localizedName ?? "播放器") + "，仍需返回完整动作" }
+                    let plan = try await brain.plan(sentence, context:previous, state:state, mediaOnly:shortcut)
+                    guard generation == session, !shortcut || shortSession == shortcutID else { return Feedback("已停止",warning:true) }
+                    guard !Self.veto(sentence) else {
+                        conversations[channel] = nil
+                        return reply("好的，保持不变。")
+                    }
+                    _ = try plan.checked(mediaOnly:shortcut, desktop:desktopEnabled)
+                    // Resolve all named apps before starting a multi-step request.
+                    if plan.steps.count > 1 {
+                        for step in plan.steps where step.action == .openApp {
+                            do { _ = try Desktop.find(step.text) }
+                            catch { throw Problem.message("找不到「" + step.text + "」，未开始执行这组操作") }
+                        }
+                    }
+                    if !cloudVision && plan.steps.contains(where: { [.inspect,.click,.tencentSearch,.tencentPlay,.orcaMessage].contains($0.action) }) {
+                        throw Problem.message("请在大脑设置中允许云端识别所选应用窗口")
+                    }
+                    if let opened = live.opened {
+                        let matches = plan.steps.contains { step in
+                            switch step.action {
+                            case .tencentPlay, .tencentSearch: return opened.bundleIdentifier == "com.tencent.tenvideo"
+                            case .openApp: return (try? Desktop.find(step.text)) == opened.bundleURL
+                            default: return false
+                            }
+                        }
+                        if matches {
+                            keepPreview = true
+                        }
+                        else { live.restore(); target = prior; keepPreview = true; reportStep?("已取消提前切换",true) }
+                    }
+                    if let step = plan.steps.first, step.action.household {
+                        let items = try plan.steps.map { try HomeOperation($0,bindings:bindings) }
+                        guard !shortcut, let first = items.first else { throw Problem.message("请使用原生遥控器") }
+                        if let name = first.device.phoneName {
+                            guard request != nil else { return reply("请从已配对的 iPhone 发起「" + first.device.name + "」，并在手机上确认") }
+                            phoneScene = name
+                            return reply("待手机确认 · " + first.description + "。请核对快捷指令「" + name + "」")
+                        }
+                        guard let hub else { throw Problem.message("请在「米家」中连接 Home Assistant") }
+                        if step.action == .homeStatus {
+                            for item in items {
+                                reportStep?("正在" + item.description + "…",false)
+                                let result = try await hub.check(item.device)
+                                guard session == generation else { return Feedback("已停止",warning:true) }
+                                reportStep?(result,true)
+                            }
+                            // Retain referents only, never HA identifiers, addresses or physical state.
+                            remember(sentence + " → 已查询" + items.map { $0.device.name }.joined(separator:"、"),channel:channel)
+                            return reply(actions.joined(separator:"；"))
+                        }
+                        try await hub.validateBatch(items.map(\.device))
+                        guard session == generation else { return Feedback("已停止",warning:true) }
+                        let approval = HomeApproval(items:items,sentence:sentence)
+                        present(.home(approval))
+                        return reply("请确认是否" + approval.summary)
+                    }
+                    var selectedThisTurn = false
+                    let ownFront = foreground?.processIdentifier == getpid()
+                    var current = ownFront ? prior : foreground
+                    func selected(_ app:NSRunningApplication?) {
+                        guard let app else { return }
+                        if let current, current != app, current.activationPolicy == .regular,
+                           current.processIdentifier != getpid() { previousTarget = current }
+                        current = app
+                        selectedThisTurn = true
+                    }
+                    for (index,step) in plan.steps.enumerated() {
+                        guard generation == session, !shortcut || shortSession == shortcutID else { return Feedback("已停止",warning:true) }
+                        try Task.checkCancellation()
+                        if step.action == .macAction, let op = MacAction(rawValue:step.text) {
+                            let destination = op == .previousApp ? previousTarget : op == .restore ? target : current
+                            if !selectedThisTurn, ownFront, !op.query, op != .restore, op != .previousApp,
+                               automatic, let destination, !destination.isActive {
+                                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() else {
+                                    throw Problem.message("前台应用已改变，已停止操作")
+                                }
+                                try await Desktop.activate(destination)
+                            }
+                            let (message,app) = try await op.perform(target:destination,foreground:current ?? foreground,automatic:automatic)
+                            if let app { selected(app); target = app }
+                            reportStep?(message,true)
+                            continue
+                        }
+                        if step.desktopStep != nil {
+                            try await prepare(plan.steps[index...].compactMap(\.desktopStep))
+                            if let pending { reportStep?("待确认 · " + pending.summary,true) }
+                            break
+                        }
+                        if step.action == .openApp, let app = live.opened, app.isActive,
+                           (try? Desktop.find(step.text)) == app.bundleURL { selected(app); continue }
+                        if step.action == .openApp { reportStep?("正在打开" + step.text + "…",false) }
+                        if step.action == .inspect { reportStep?("正在读取目标窗口…",false) }
+                        let output = try await execute(step, brain:brain)
+                        if [.openApp,.tencentSearch,.tencentPlay,.orcaMessage].contains(step.action) { selected(target) }
+                        if !output.isEmpty && output != actions.last { reportStep?(output,true) }
+                    }
+                    guard generation == session, !shortcut || shortSession == shortcutID else { return Feedback("已停止",warning:true) }
+                    let memory = sentence + " → " + (actions.isEmpty ? plan.reply : actions.joined(separator:"，"))
+                    remember(memory,channel:channel)
+                    if pending != nil { return reply("请核对 Mac 窗口并确认这一步") }
+                    // Read out the actual observation, not the planner's promise to check.
+                    if let action = plan.steps.last?.action, let observed = actions.last {
+                        switch action {
+                        case .play, .pause, .seek, .nextTrack, .previousTrack:
+                            if observed.hasPrefix("已") { return reply(observed) }
+                        case .macAction, .systemStatus, .inspect, .tencentPlay, .openApp:
+                            return reply(String(observed.dropFirst(observed.hasPrefix("窗口解读 · ") ? "窗口解读 · ".count : 0)))
+                        default: break
+                        }
+                    }
+                    return reply(plan.reply)
+                }
+                if shortcut {
+                    guard let command = Command.parse(sentence) else { return reply("未匹配媒体口令，保持不变") }
+                    let output = try await media(command.call,target)
+                    reportStep?(output,true)
+                    return reply(output)
+                }
+                guard let intent = Intent.parse(sentence) else { throw Problem.message("未匹配口令，保持不变") }
+                try await run(intent)
+            }
+            if session != generation { pending = nil; return Feedback("已停止",warning:true) }
+            return reply(status)
+        } catch {
+            if error is CancellationError, generation == session {
+                live.restore()
+                target = prior
+                return reply("已取消收音，未提交指令",warning:true)
+            }
+            if generation != session || (shortcut && shortSession != shortcutID) { return Feedback("已停止",warning:true) }
+            return reply((actions.isEmpty ? "" : "部分动作已完成，后续停止。") + error.localizedDescription,warning:true)
+        }
+    }
+
+    // A final veto for unambiguous cancellations even if a model returns a positive action.
+    private static func veto(_ raw: String) -> Bool {
+        let s = raw.filter { !$0.isWhitespace && !$0.isPunctuation }
+        return ["不要暂停","别暂停","先别暂停","不用暂停","先不要暂停","别动","算了","算了别动",
+                "取消","取消操作","什么也别做","什么都别做","停止操作"].contains(s)
+    }
+
+    private func execute(_ step: ToolCall, brain: CloudBrain) async throws -> String {
+        if step.action.media { return try await media(step,target) }
+        guard step.action.desktop else { return try SystemAudio.perform(step) }
+        guard desktopEnabled else { throw Problem.message("请先打开桌面控制") }
+        switch step.action {
+        case .openApp: try await run(.open(step.text))
+        case .tencentSearch, .tencentPlay:
+            try await run(.search(step.text, play: step.action == .tencentPlay))
+            if pending == nil { return "" }
+        case .orcaMessage: try await run(.orca(step.text))
+        case .inspect:
+            guard cloudVision, let target else { throw Problem.message("请先说「打开」加应用名来选定窗口，并在大脑设置中允许云端识别") }
+            let frame: Desktop.Frame
+            if let recent = watch.recent(target) { frame = recent }
+            else { frame = try await Desktop.capture(target,front:true) }
+            return "窗口解读 · " + (try await brain.inspect(step.text, jpeg:frame.jpeg))
+        default: throw Problem.message("无法执行该工具")
+        }
+        return pending.map { "待确认 · " + $0.summary } ?? status
+    }
+
+    private func run(_ intent: Intent) async throws {
+        if case .media(let command) = intent {
+            status = try await media(command.call,target)
+            reportStep?(status,true)
+            return
+        }
+        guard desktopEnabled else { throw Problem.message("请先在 Mac 开启桌面控制") }
+        switch intent {
+        case .media: break
+        case .open(let name):
+            target = try await Desktop.open(name)
+            status = "已打开 \(target?.localizedName ?? name)"
+        case .click(let label): try await prepare([.click(label)])
+        case .type(let text): try await prepare([.type(text)])
+        case .enter: try await prepare([.enter])
+        case .search(let title, let play):
+            if target?.bundleIdentifier != "com.tencent.tenvideo" || target?.isActive != true {
+                target = try await Desktop.open("腾讯视频")
+                reportStep?("已打开腾讯视频", true)
+            }
+            if let target, cloudVision { watch.follow(target) }
+            if target?.isActive != true { try await Task.sleep(for:.milliseconds(240)) }
+            var steps = DesktopRoutine.tencent(title,play:play)
+            reportStep?("正在定位搜索框…",false)
+            try Task.checkCancellation()
+            if focusedEarly, let target, Desktop.searchFocused(target) {
+                steps.removeFirst()
+            } else if let target, try await Desktop.focusBrowser(target,select:automatic) {
+                reportStep?("已聚焦腾讯视频搜索框",true)
+                steps.removeFirst()
+            }
+            try await prepare(steps,searchTitle:title)
+            if play, pending == nil, let target {
+                reportStep?("正在核对腾讯视频播放窗口…",false)
+                let result = try await Media.checkTencentPlayback(target)
+                try Task.checkCancellation()
+                status = result
+                reportStep?(result,true)
+            }
+        case .orca(let message):
+            target = try await Desktop.open("Orca")
+            reportStep?("已打开 Orca",true)
+            try await Task.sleep(for: .milliseconds(500))
+            try await prepare([.click("当前会话底部的消息输入框"), .type(message), .enter])
+        }
+    }
+
+    private func prepare(_ steps: [Step], searchTitle: String? = nil) async throws {
+        guard desktopEnabled, let target else { throw Problem.message("先说「打开」加应用名称来选择窗口") }
+        refreshPermissions()
+        guard screenAuthorized, accessibilityAuthorized else {
+            throw Problem.message("请在 Mac 顶部检查屏幕录制和辅助功能授权，再重开家庭助手")
+        }
+        let session = generation
+        try await DesktopRoutine.drive(steps,in:target.bundleIdentifier ?? "",automatic:automatic,search:searchTitle != nil) { remaining, review in
+            guard let step = remaining.first, self.generation == session, self.desktopEnabled else {
+                throw Problem.message("操作已取消")
+            }
+            let display: String
+            if searchTitle != nil, case .click(let target) = step {
+                display = target == "顶部搜索框" ? "搜索框" : "《" + (searchTitle ?? "") + "》的正片入口"
+            } else { display = step.label }
+            switch step {
+            case .click: reportStep?("正在定位 · " + display,false)
+            case .type: reportStep?("正在" + display + "…",false)
+            case .enter: reportStep?(searchTitle == nil ? "正在核对提交操作…" : "正在核对片名并搜索…",false)
+            }
+            if case .click = step {
+                if brain != nil {
+                    guard cloudVision else { throw Problem.message("云端窗口识别未启用") }
+                } else { try await server.start() }
+            }
+            let proposal = try await Desktop.propose(remaining,in:target,cloud:brain,watch:watch)
+            guard generation == session, desktopEnabled else { throw Problem.message("操作已取消") }
+            if review { present(.desktop(proposal)); return }
+            try Task.checkCancellation()
+            try await Desktop.execute(proposal,searchTitle:searchTitle)
+            if let point = proposal.point {
+                let frame = proposal.frame.window.frame
+                onClick?(CGPoint(x:frame.minX+frame.width*point.x,y:frame.minY+frame.height*point.y))
+            }
+            if searchTitle != nil, step == .enter { reportStep?("已提交腾讯视频搜索",true) }
+            else if case .click = step { reportStep?("已发送点击 · " + display,true) }
+            else { reportStep?("已执行 · " + proposal.summary,true) }
+            if remaining.count > 1 {
+                if step == .enter && searchTitle != nil && cloudVision { try await watch.waitForSearch(target) }
+                else { try await Task.sleep(for:.milliseconds(step == .enter ? 1300 : searchTitle == nil ? 420 : 120)) }
+            }
+        }
+    }
+
+    private func present(_ proposal: Approval) {
+        pending = proposal
+        status = proposal.summary
+        showConsole?()
+        let identifier = proposal.id
+        Task {
+            try? await Task.sleep(for: .seconds(45))
+            if pending?.id == identifier { pending = nil; status = "确认已过期"; history.update(Feedback(status,warning:true)) }
+        }
+    }
+
+    var qr: NSImage? {
+        guard let pairing, let bytes = try? JSONEncoder().encode(pairing),
+              let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(bytes, forKey: "inputMessage")
+        guard let image = filter.outputImage?.transformed(by: .init(scaleX: 7, y: 7)) else { return nil }
+        let rep = NSCIImageRep(ciImage: image)
+        let result = NSImage(size: rep.size)
+        result.addRepresentation(rep)
+        return result
+    }
+
+    static func addresses() -> [String] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return [] }
+        defer { freeifaddrs(head) }
+        var hosts = [String]()
+        var node = head
+        while let current = node {
+            let info = current.pointee
+            node = info.ifa_next
+            guard String(cString: info.ifa_name).hasPrefix("en"), let address = info.ifa_addr,
+                  address.pointee.sa_family == AF_INET else { continue }
+            var buffer = [CChar](repeating: 0, count: 64)
+            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &buffer, 64, nil, 0, NI_NUMERICHOST) == 0
+            else { continue }
+            let host = String(decoding: buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            if Pairing.isLAN(host) {
+                hosts.append(host)
+            }
+        }
+        return hosts
+    }
+}

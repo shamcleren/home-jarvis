@@ -1,0 +1,19 @@
+SWIFT_VERSION = 6.0
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+PRODUCT_NAME = JarvisRemote
+TARGETED_DEVICE_FAMILY = 1
+MARKETING_VERSION = 0.1
+CURRENT_PROJECT_VERSION = 9
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+CODE_SIGN_STYLE = Automatic
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_KEY_CFBundleDisplayName = 家庭遥控
+INFOPLIST_KEY_UILaunchScreen_Generation = YES
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
+INFOPLIST_KEY_NSMicrophoneUsageDescription = 按住说话时向配对的 Mac 传送语音，免按键时只发送识别到的指令。
+INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = 免按键时由设备端识别唤醒词和口令。
+INFOPLIST_KEY_NSCameraUsageDescription = 扫描家庭助手配对码。
+INFOPLIST_KEY_NSLocalNetworkUsageDescription = 通过家庭局域网连接 Mac。
+ALWAYS_SEARCH_USER_PATHS = NO
+PRODUCT_BUNDLE_IDENTIFIER = local.homejarvis.remote
+#include? "Signing.local.xcconfig"
