@@ -1,0 +1,490 @@
+import AppKit
+import Foundation
+import SwiftUI
+import Testing
+@testable import JarvisCore
+@testable import HomeJarvis
+
+private final class StubCredentialStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var secrets: [String: String]
+    private(set) var callCount = 0
+
+    init(initial: [String: String] = [:]) {
+        self.secrets = initial
+    }
+
+    var store: CompatibleSettings.CredentialStore {
+        CompatibleSettings.CredentialStore(
+            load: { [self] service in
+                lock.withLock {
+                    callCount += 1
+                    return secrets[service]
+                }
+            },
+            save: { [self] key, service in
+                lock.withLock {
+                    callCount += 1
+                    secrets[service] = key
+                }
+            },
+            delete: { [self] service in
+                lock.withLock {
+                    callCount += 1
+                    secrets.removeValue(forKey: service)
+                }
+            }
+        )
+    }
+}
+
+private actor SpyMCPTransport: MCPTransport {
+    private(set) var requestCount = 0
+
+    func sendJSONRPC(_ requestBody: Data) async throws -> Data {
+        requestCount += 1
+        let req = (try JSONSerialization.jsonObject(with: requestBody) as? [String: Any]) ?? [:]
+        let id = req["id"] ?? 1
+        let method = req["method"] as? String ?? ""
+        let result: [String: Any]
+        switch method {
+        case "initialize":
+            result = ["protocolVersion": "2025-03-26", "serverInfo": ["name": "spy"]]
+        case "tools/list":
+            result = [
+                "tools": [
+                    [
+                        "name": "get_status",
+                        "description": "查询本地状态",
+                        "annotations": ["readOnlyHint": true]
+                    ]
+                ]
+            ]
+        case "tools/call":
+            result = [
+                "content": [["type": "text", "text": "ok"]],
+                "isError": false
+            ]
+        default:
+            result = [:]
+        }
+        return try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "result": result])
+    }
+
+    func close() async {}
+}
+
+private func makeIsolatedPolicyDefaults() throws -> (defaults: UserDefaults, cleanup: () -> Void) {
+    let suite = "local.homejarvis.tests.datapolicy." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    return (defaults, { defaults.removePersistentDomain(forName: suite) })
+}
+
+@Suite struct DataPolicyTests {
+    @Test func policyCapabilitiesLabelsAndCodableRoundTrip() throws {
+        #expect(DataPolicy.allCases == [.local, .hybrid, .realtime])
+        #expect(DataPolicy.preferenceKey == "jarvis.data.policy")
+
+        // Capabilities
+        #expect(!DataPolicy.local.allowsCloudModels)
+        #expect(DataPolicy.hybrid.allowsCloudModels)
+        #expect(DataPolicy.realtime.allowsCloudModels)
+
+        #expect(!DataPolicy.local.allowsRealtimeCloud)
+        #expect(!DataPolicy.hybrid.allowsRealtimeCloud)
+        #expect(DataPolicy.realtime.allowsRealtimeCloud)
+
+        // Remote fallback gating
+        #expect(!DataPolicy.local.allowsRemoteFallback)
+        #expect(!DataPolicy.local.allowsRemoteFallback(explicitOverride: false))
+        #expect(DataPolicy.local.allowsRemoteFallback(explicitOverride: true))
+        #expect(DataPolicy.hybrid.allowsRemoteFallback)
+        #expect(DataPolicy.hybrid.allowsRemoteFallback(explicitOverride: false))
+        #expect(DataPolicy.realtime.allowsRemoteFallback)
+
+        // Labels, descriptions, disclosures, Codable
+        for policy in DataPolicy.allCases {
+            #expect(!policy.label.isEmpty)
+            #expect(!policy.boundaryDescription.isEmpty)
+            #expect(!policy.disclosures.isEmpty)
+            let encoded = try JSONEncoder().encode(policy)
+            let decoded = try JSONDecoder().decode(DataPolicy.self, from: encoded)
+            #expect(decoded == policy)
+        }
+    }
+
+    @Test func classifiesLoopbackLANAndPublicHostsDeterministically() {
+        let loopbackHosts = [
+            "127.0.0.1", "127.0.1.1", "127.255.255.254",
+            "localhost", "LOCALHOST", "localhost.",
+            "::1", "[::1]", "0:0:0:0:0:0:0:1"
+        ]
+        for host in loopbackHosts {
+            #expect(DataPolicy.isLoopbackHost(host), "Expected loopback: \(host)")
+            #expect(DataPolicy.isLANHost(host), "Expected loopback to satisfy isLANHost: \(host)")
+        }
+
+        let lanOnlyHosts = [
+            "10.0.0.1", "10.255.255.254",
+            "172.16.0.1", "172.20.10.2", "172.31.255.254",
+            "192.168.0.1", "192.168.1.50", "192.168.255.254",
+            "homeassistant.local", "Mac-Mini.LOCAL", "nas.home.local", "my-box.local."
+        ]
+        for host in lanOnlyHosts {
+            #expect(!DataPolicy.isLoopbackHost(host), "Should not be loopback: \(host)")
+            #expect(DataPolicy.isLANHost(host), "Expected LAN host: \(host)")
+        }
+
+        let publicOrInvalidHosts = [
+            "", "   ",
+            "example.org", "api.openai.com", "generativelanguage.googleapis.com",
+            "localhost.example.org", "127.0.0.1.nip.io", "192.168.1.1.example.com",
+            "home.local.example.com", "local", ".local", "foo..local", "-bad.local", "bad-.local",
+            "11.0.0.1", "172.15.255.255", "172.32.0.1", "192.167.1.1", "192.169.1.1", "8.8.8.8",
+            "100.64.0.1", "100.100.100.100", // CGNAT / Tailscale is remote, NOT LAN
+            "010.0.0.1", "0127.0.0.1", "127.0.0.256",
+            "10.0.0.1:8080", "10.0.0.1/v1", "user@10.0.0.1", "[::1"
+        ]
+        for host in publicOrInvalidHosts {
+            #expect(!DataPolicy.isLoopbackHost(host), "Must not be loopback: \(host)")
+            #expect(!DataPolicy.isLANHost(host), "Must not be LAN: \(host)")
+        }
+    }
+
+    @Test func endpointPolicyEnforcesLoopbackLANAndPublicBoundaries() throws {
+        let loopbackIPv4 = try CompatibleEndpoint("http://127.0.0.1:11434/v1")
+        let loopbackName = try CompatibleEndpoint("http://localhost:11434/v1")
+        let loopbackIPv6 = try CompatibleEndpoint("http://[::1]:11434/v1")
+        let lanIP = try CompatibleEndpoint("https://192.168.1.42:11434/v1")
+        let lanMDNS = try CompatibleEndpoint("https://mac-mini.local:11434/v1")
+        let publicAPI = try CompatibleEndpoint("https://api.openai.com/v1")
+
+        #expect(loopbackIPv4.isLoopback && loopbackIPv4.isLAN)
+        #expect(loopbackName.isLoopback && loopbackName.isLAN)
+        #expect(loopbackIPv6.isLoopback && loopbackIPv6.isLAN)
+        #expect(!lanIP.isLoopback && lanIP.isLAN)
+        #expect(!lanMDNS.isLoopback && lanMDNS.isLAN)
+        #expect(!publicAPI.isLoopback && !publicAPI.isLAN)
+
+        // .local policy
+        for ep in [loopbackIPv4, loopbackName, loopbackIPv6] {
+            #expect(DataPolicy.local.allowsEndpoint(ep, allowLAN: false))
+            #expect(ep.isAllowed(by: .local, allowLAN: false))
+            try ep.validate(against: .local, allowLAN: false)
+        }
+        for ep in [lanIP, lanMDNS] {
+            #expect(!DataPolicy.local.allowsEndpoint(ep, allowLAN: false))
+            #expect(DataPolicy.local.allowsEndpoint(ep, allowLAN: true))
+            let reason = try #require(DataPolicy.local.endpointRejectionReason(ep, allowLAN: false))
+            #expect(reason.contains("Local"))
+            #expect(reason.contains("局域网"))
+            #expect(throws: Problem.self) { try ep.validate(against: .local, allowLAN: false) }
+            try ep.validate(against: .local, allowLAN: true)
+        }
+        #expect(!DataPolicy.local.allowsEndpoint(publicAPI, allowLAN: false))
+        #expect(!DataPolicy.local.allowsEndpoint(publicAPI, allowLAN: true))
+        let publicReason = try #require(DataPolicy.local.endpointRejectionReason(publicAPI, allowLAN: true))
+        #expect(publicReason.contains("Local"))
+        #expect(publicReason.contains("公网"))
+        #expect(throws: Problem.self) {
+            _ = try CompatibleBrain(endpoint: publicAPI, model: "gpt-4o-mini", policy: .local, allowLAN: true) { _ in
+                Issue.record("Local 策略下禁止向公网端点发起请求")
+                return (Data(), 200)
+            }
+        }
+
+        // .hybrid and .realtime allow loopback, LAN HTTPS, and public HTTPS endpoints
+        for policy in [DataPolicy.hybrid, DataPolicy.realtime] {
+            for ep in [loopbackIPv4, loopbackName, loopbackIPv6, lanIP, lanMDNS, publicAPI] {
+                #expect(policy.allowsEndpoint(ep, allowLAN: false))
+                try ep.validate(against: policy, allowLAN: false)
+            }
+        }
+    }
+
+    @Test func mcpPolicyBlocksExternalHTTPInLocalModeWithoutNetworkCalls() async throws {
+        let loopbackURL = try #require(URL(string: "http://127.0.0.1:8080/mcp"))
+        let lanURL = try #require(URL(string: "http://192.168.1.20:8080/mcp"))
+        let mdnsURL = try #require(URL(string: "https://homeassistant.local:8123/mcp"))
+        let publicURL = try #require(URL(string: "https://mcp.example.org/v1"))
+        let badSchemeURL = try #require(URL(string: "ftp://127.0.0.1/mcp"))
+
+        // Direct policy helper checks
+        #expect(DataPolicy.local.allowsMCPServer(url: nil, isStdio: true, allowLAN: false))
+        #expect(DataPolicy.local.allowsMCPServer(url: loopbackURL, isStdio: false, allowLAN: false))
+        #expect(!DataPolicy.local.allowsMCPServer(url: lanURL, isStdio: false, allowLAN: false))
+        #expect(DataPolicy.local.allowsMCPServer(url: lanURL, isStdio: false, allowLAN: true))
+        #expect(!DataPolicy.local.allowsMCPServer(url: mdnsURL, isStdio: false, allowLAN: false))
+        #expect(DataPolicy.local.allowsMCPServer(url: mdnsURL, isStdio: false, allowLAN: true))
+        #expect(!DataPolicy.local.allowsMCPServer(url: publicURL, isStdio: false, allowLAN: false))
+        #expect(!DataPolicy.local.allowsMCPServer(url: publicURL, isStdio: false, allowLAN: true))
+        #expect(!DataPolicy.local.allowsMCPServer(url: nil, isStdio: false, allowLAN: true))
+        #expect(!DataPolicy.local.allowsMCPServer(url: badSchemeURL, isStdio: false, allowLAN: true))
+
+        let extReason = try #require(DataPolicy.local.mcpRejectionReason(url: publicURL, isStdio: false, allowLAN: false))
+        #expect(extReason.contains("Local"))
+        #expect(extReason.contains("mcp.example.org"))
+
+        for policy in [DataPolicy.hybrid, DataPolicy.realtime] {
+            #expect(policy.allowsMCPServer(url: publicURL, isStdio: false, allowLAN: false))
+            #expect(policy.allowsMCPServer(url: lanURL, isStdio: false, allowLAN: false))
+            #expect(policy.allowsMCPServer(url: nil, isStdio: true, allowLAN: false))
+            #expect(!policy.allowsMCPServer(url: badSchemeURL, isStdio: false, allowLAN: false))
+        }
+
+        // MCPHTTPTransport hard gate rejects before URLSession executes
+        let blockedTransport = MCPHTTPTransport(url: publicURL, policy: .local, allowLAN: false)
+        do {
+            _ = try await blockedTransport.sendJSONRPC(Data("{}".utf8))
+            Issue.record("Local 策略下 MCPHTTPTransport 必须拦截外部 HTTP 请求")
+        } catch {
+            #expect(error.localizedDescription.contains("Local"))
+            #expect(error.localizedDescription.contains("mcp.example.org"))
+        }
+
+        // MCPClient with SpyMCPTransport verifies 0 requests leave when blocked under .local
+        let publicCfg = MCPServerConfig(name: "public-mcp", transport: .http(url: publicURL.absoluteString, headers: [:]))
+        let loopbackCfg = MCPServerConfig(name: "local-mcp", transport: .http(url: loopbackURL.absoluteString, headers: [:]))
+        let stdioCfg = MCPServerConfig(name: "stdio-mcp", transport: .stdio(command: "/bin/echo", args: [], env: [:]))
+
+        let blockedSpy = SpyMCPTransport()
+        let blockedClient = try MCPClient(config: publicCfg, transport: blockedSpy, policy: .local)
+        await #expect(throws: Problem.self) {
+            _ = try await blockedClient.listTools()
+        }
+        #expect(await blockedSpy.requestCount == 0)
+
+        // Default omitted policy keeps backward compatibility
+        let legacySpy = SpyMCPTransport()
+        let legacyClient = try MCPClient(config: publicCfg, transport: legacySpy)
+        let legacyTools = try await legacyClient.listTools()
+        #expect(legacyTools.map(\.name) == ["get_status"])
+        #expect(await legacySpy.requestCount == 2)
+
+        // MCPRegistry enforces policy on discoverTools & call, and honors updatePolicy
+        let pubRegSpy = SpyMCPTransport()
+        let locRegSpy = SpyMCPTransport()
+        let stdioRegSpy = SpyMCPTransport()
+        let registry = MCPRegistry(
+            configs: [publicCfg, loopbackCfg, stdioCfg],
+            policy: .local,
+            allowLAN: false,
+            transportOverride: { cfg in
+                switch cfg.name {
+                case "public-mcp": return pubRegSpy
+                case "local-mcp": return locRegSpy
+                default: return stdioRegSpy
+                }
+            }
+        )
+        let localDiscovery = await registry.discoverTools()
+        #expect(localDiscovery.tools.count == 2)
+        #expect(localDiscovery.errors.count == 1)
+        #expect(localDiscovery.errors[0].contains("public-mcp"))
+        #expect(localDiscovery.errors[0].contains("Local"))
+        #expect(await pubRegSpy.requestCount == 0)
+
+        await #expect(throws: Problem.self) {
+            _ = try await registry.call(serverName: "public-mcp", toolName: "get_status")
+        }
+        #expect(await pubRegSpy.requestCount == 0)
+
+        let localOut = try await registry.call(serverName: "local-mcp", toolName: "get_status")
+        #expect(localOut == "ok")
+
+        await registry.updatePolicy(.hybrid)
+        let hybridDiscovery = await registry.discoverTools()
+        #expect(hybridDiscovery.errors.isEmpty)
+        #expect(hybridDiscovery.tools.count == 3)
+        #expect(await pubRegSpy.requestCount > 0)
+    }
+
+    @Test func backwardCompatibleMigrationAndNoKeyStartupWithoutKeychain() throws {
+        // 1. Fresh install with no cloud keys defaults cleanly to .local
+        do {
+            let (defaults, cleanup) = try makeIsolatedPolicyDefaults()
+            defer { cleanup() }
+            let resolved = BrainSettings.dataPolicy(defaults) { _ in nil }
+            #expect(resolved == .local)
+            #expect(BrainSettings.savedDataPolicy(defaults) == nil)
+            let migrated = BrainSettings.migrateDataPolicyIfNeeded(defaults) { _ in nil }
+            #expect(migrated == .local)
+            #expect(defaults.string(forKey: DataPolicy.preferenceKey) == "local")
+            #expect(BrainSettings.effectiveCloudSelection(defaults) == nil)
+            let rt = BrainSettings.realtimeSelection(defaults) { _ in
+                Issue.record("Local 策略下 realtimeSelection 不应读取钥匙串")
+                return "should-not-read"
+            }
+            #expect(!rt.enabled)
+        }
+
+        // 2. Existing user with saved cloud model + realtime explicitly disabled -> .hybrid
+        do {
+            let (defaults, cleanup) = try makeIsolatedPolicyDefaults()
+            defer { cleanup() }
+            defaults.set(CloudModel.helium.rawValue, forKey: BrainSettings.preference)
+            defaults.set(false, forKey: BrainSettings.realtimeEnabledPreference)
+
+            let resolved = BrainSettings.migrateDataPolicyIfNeeded(defaults) { model in
+                model == .helium ? "stub-gemini-key" : nil
+            }
+            #expect(resolved == .hybrid)
+            #expect(BrainSettings.effectiveCloudSelection(defaults)?.0 == .helium)
+            #expect(!BrainSettings.realtimeSelection(defaults) { _ in "stub-openai-key" }.enabled)
+        }
+
+        // 3. Existing user with saved cloud model + OpenAI key (realtime unset) -> .realtime
+        do {
+            let (defaults, cleanup) = try makeIsolatedPolicyDefaults()
+            defer { cleanup() }
+            defaults.set(CloudModel.luna.rawValue, forKey: BrainSettings.preference)
+
+            let resolved = BrainSettings.migrateDataPolicyIfNeeded(defaults) { model in
+                model == .luna ? "stub-openai-key" : nil
+            }
+            #expect(resolved == .realtime)
+            #expect(BrainSettings.effectiveCloudSelection(defaults)?.0 == .luna)
+            #expect(BrainSettings.realtimeSelection(defaults) { _ in "stub-openai-key" }.enabled)
+        }
+
+        // 4. Existing user with legacy OpenAI key only (no cloud model preference) -> .realtime
+        do {
+            let (defaults, cleanup) = try makeIsolatedPolicyDefaults()
+            defer { cleanup() }
+            let resolved = BrainSettings.dataPolicy(defaults) { model in
+                model == .luna ? "stub-openai-key" : nil
+            }
+            #expect(resolved == .realtime)
+        }
+
+        // 5. Existing user with realtimeEnabled=true but missing OpenAI key & no cloud model -> .local (no crash)
+        do {
+            let (defaults, cleanup) = try makeIsolatedPolicyDefaults()
+            defer { cleanup() }
+            defaults.set(true, forKey: BrainSettings.realtimeEnabledPreference)
+            let resolved = BrainSettings.dataPolicy(defaults) { _ in nil }
+            #expect(resolved == .local)
+        }
+
+        // 6. Existing user with compatible loopback Ollama -> .local; remote HTTPS compatible -> .hybrid
+        do {
+            let (defaults, cleanup) = try makeIsolatedPolicyDefaults()
+            defer { cleanup() }
+            let stub = StubCredentialStore()
+            _ = try CompatibleSettings.save(
+                address: "http://127.0.0.1:11434/v1",
+                model: "qwen2.5:7b",
+                enteredKey: "",
+                in: defaults,
+                store: stub.store
+            )
+            #expect(BrainSettings.dataPolicy(defaults) { _ in nil } == .local)
+
+            _ = try CompatibleSettings.save(
+                address: "https://remote.example.org/v1",
+                model: "deepseek-chat",
+                enteredKey: "sk-stub",
+                in: defaults,
+                store: stub.store
+            )
+            #expect(BrainSettings.dataPolicy(defaults) { _ in nil } == .hybrid)
+        }
+    }
+
+    @Test func compatibleSettingsEnforcesPersistedLocalPolicyWithoutTouchingStoreOnBlock() throws {
+        let (defaults, cleanup) = try makeIsolatedPolicyDefaults()
+        defer { cleanup() }
+        let stub = StubCredentialStore()
+
+        BrainSettings.saveDataPolicy(.local, allowLAN: false, to: defaults)
+
+        // Public HTTPS endpoint blocked in .local before touching CredentialStore
+        #expect(throws: Problem.self) {
+            _ = try CompatibleSettings.save(
+                address: "https://api.example.org/v1",
+                model: "deepseek-chat",
+                enteredKey: "sk-blocked",
+                in: defaults,
+                store: stub.store
+            )
+        }
+        #expect(stub.callCount == 0)
+        #expect(!CompatibleSettings.enabled(in: defaults))
+
+        // LAN HTTPS blocked when allowLAN == false, allowed when allowLAN == true
+        #expect(throws: Problem.self) {
+            _ = try CompatibleSettings.save(
+                address: "https://192.168.1.50:11434/v1",
+                model: "qwen2.5:7b",
+                enteredKey: "",
+                in: defaults,
+                store: stub.store
+            )
+        }
+        BrainSettings.saveDataPolicy(.local, allowLAN: true, to: defaults)
+        let lanBrain = try CompatibleSettings.save(
+            address: "https://192.168.1.50:11434/v1",
+            model: "qwen2.5:7b",
+            enteredKey: "",
+            in: defaults,
+            store: stub.store
+        )
+        #expect(lanBrain.endpoint.isLAN)
+
+        // Revoking LAN permission blocks restore cleanly
+        BrainSettings.saveDataPolicy(.local, allowLAN: false, to: defaults)
+        #expect(throws: Problem.self) {
+            _ = try CompatibleSettings.restore(from: defaults, store: stub.store)
+        }
+
+        // Loopback Ollama always succeeds in .local
+        let localBrain = try CompatibleSettings.save(
+            address: "http://127.0.0.1:11434/v1",
+            model: "qwen2.5:7b",
+            enteredKey: "",
+            in: defaults,
+            store: stub.store
+        )
+        #expect(localBrain.endpoint.isLoopback)
+        let restored = try CompatibleSettings.restore(from: defaults, store: stub.store)
+        #expect(restored.model == "qwen2.5:7b")
+        #expect(stub.callCount == 0)
+    }
+
+    @Test @MainActor func controllerNoKeyStartupAndBrainPanelRenderAllPoliciesWithoutKeychain() throws {
+        let (defaults, cleanup) = try makeIsolatedPolicyDefaults()
+        defer { cleanup() }
+        let stub = StubCredentialStore()
+        _ = NSApplication.shared
+
+        // Fresh no-key Controller startup succeeds cleanly without touching Keychain
+        let controller = Controller()
+        controller.restoreBrain(
+            defaults: defaults,
+            compatibleStore: stub.store,
+            cloudKeyLoader: { _ in nil }
+        )
+        #expect(controller.brain == nil)
+        #expect(controller.compatibleBrain == nil)
+        #expect(!controller.realtimeEnabled)
+        #expect(BrainSettings.dataPolicy(defaults, loadKey: { _ in nil }) == .local)
+
+        // Render BrainPanel across all 3 persisted policies without touching Keychain/store
+        for policy in DataPolicy.allCases {
+            BrainSettings.saveDataPolicy(policy, allowLAN: false, to: defaults)
+            let panel = BrainPanel(
+                controller: controller,
+                defaults: defaults,
+                credentialStore: stub.store
+            )
+            let hosting = NSHostingView(rootView: panel)
+            hosting.frame = NSRect(x: 0, y: 0, width: 580, height: 640)
+            hosting.layoutSubtreeIfNeeded()
+            let rep = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            #expect(rep.pixelsWide >= 580)
+            #expect(rep.pixelsHigh >= 640)
+        }
+        #expect(stub.callCount == 0)
+    }
+}

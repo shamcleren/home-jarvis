@@ -127,6 +127,14 @@ enum CompatibleSettings {
         defaults.bool(forKey: enabledPreference)
     }
 
+    static func savedDataPolicy(in defaults: UserDefaults) -> DataPolicy? {
+        defaults.string(forKey: DataPolicy.preferenceKey).flatMap(DataPolicy.init(rawValue:))
+    }
+
+    static func allowLAN(in defaults: UserDefaults) -> Bool {
+        defaults.bool(forKey: DataPolicy.allowLANPreferenceKey)
+    }
+
     static func restore(from defaults: UserDefaults) throws -> CompatibleBrain {
         try restore(from: defaults, store: .keychain)
     }
@@ -134,6 +142,8 @@ enum CompatibleSettings {
     static func restore(
         from defaults: UserDefaults,
         store: CredentialStore,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool? = nil,
         transport: CloudBrain.Transport? = nil
     ) throws -> CompatibleBrain {
         guard enabled(in: defaults) else {
@@ -144,6 +154,11 @@ enum CompatibleSettings {
             throw Problem.message("兼容服务地址缺失，请在大脑设置中重新配置")
         }
         let endpoint = try CompatibleEndpoint(rawAddress)
+        let effectivePolicy = policy ?? savedDataPolicy(in: defaults)
+        let effectiveAllowLAN = allowLAN ?? Self.allowLAN(in: defaults)
+        if let effectivePolicy {
+            try endpoint.validate(against: effectivePolicy, allowLAN: effectiveAllowLAN)
+        }
         guard let model = defaults.string(forKey: modelPreference),
               !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw Problem.message("兼容服务模型名缺失，请在大脑设置中重新配置")
@@ -158,7 +173,14 @@ enum CompatibleSettings {
             // Keyless path never touches Keychain or falls back to vendor/env keys.
             key = ""
         }
-        return try CompatibleBrain(endpoint: endpoint, model: model, key: key, transport: transport)
+        return try CompatibleBrain(
+            endpoint: endpoint,
+            model: model,
+            key: key,
+            policy: effectivePolicy,
+            allowLAN: effectiveAllowLAN,
+            transport: transport
+        )
     }
 
     // MARK: - Preferences & Credential Lifecycle
@@ -194,13 +216,27 @@ enum CompatibleSettings {
         clearSavedKey: Bool = false,
         in defaults: UserDefaults,
         store: CredentialStore = .keychain,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool? = nil,
         transport: CloudBrain.Transport? = nil
     ) throws -> Prepared {
         let endpoint = try CompatibleEndpoint(address)
+        let effectivePolicy = policy ?? savedDataPolicy(in: defaults)
+        let effectiveAllowLAN = allowLAN ?? Self.allowLAN(in: defaults)
+        if let effectivePolicy {
+            try endpoint.validate(against: effectivePolicy, allowLAN: effectiveAllowLAN)
+        }
         let trimmedKey = enteredKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if !trimmedKey.isEmpty {
-            let brain = try CompatibleBrain(endpoint: endpoint, model: model, key: trimmedKey, transport: transport)
+            let brain = try CompatibleBrain(
+                endpoint: endpoint,
+                model: model,
+                key: trimmedKey,
+                policy: effectivePolicy,
+                allowLAN: effectiveAllowLAN,
+                transport: transport
+            )
             return Prepared(brain: brain, keyToPersist: trimmedKey, shouldDeleteKey: false, hasKey: true)
         }
 
@@ -209,12 +245,26 @@ enum CompatibleSettings {
             guard let stored = try store.load(endpoint.keychainService), !stored.isEmpty else {
                 throw Problem.message("此地址已保存的 API Key 不存在，请重新输入或清除密钥后改用无密钥模式")
             }
-            let brain = try CompatibleBrain(endpoint: endpoint, model: model, key: stored, transport: transport)
+            let brain = try CompatibleBrain(
+                endpoint: endpoint,
+                model: model,
+                key: stored,
+                policy: effectivePolicy,
+                allowLAN: effectiveAllowLAN,
+                transport: transport
+            )
             return Prepared(brain: brain, keyToPersist: nil, shouldDeleteKey: false, hasKey: true)
         }
 
         // Keyless path: never touches Keychain to load or fall back to vendor/env keys.
-        let brain = try CompatibleBrain(endpoint: endpoint, model: model, key: "", transport: transport)
+        let brain = try CompatibleBrain(
+            endpoint: endpoint,
+            model: model,
+            key: "",
+            policy: effectivePolicy,
+            allowLAN: effectiveAllowLAN,
+            transport: transport
+        )
         return Prepared(
             brain: brain,
             keyToPersist: nil,
@@ -231,6 +281,8 @@ enum CompatibleSettings {
         clearSavedKey: Bool = false,
         in defaults: UserDefaults,
         store: CredentialStore = .keychain,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool? = nil,
         transport: CloudBrain.Transport? = nil
     ) throws -> CompatibleBrain {
         let prepared = try prepare(
@@ -240,6 +292,8 @@ enum CompatibleSettings {
             clearSavedKey: clearSavedKey,
             in: defaults,
             store: store,
+            policy: policy,
+            allowLAN: allowLAN,
             transport: transport
         )
         if let key = prepared.keyToPersist {

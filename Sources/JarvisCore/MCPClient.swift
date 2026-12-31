@@ -84,11 +84,21 @@ public actor MCPHTTPTransport: MCPTransport {
     private let endpoint: URL
     private let extraHeaders: [String: String]
     private let session: URLSession
+    private let policy: DataPolicy?
+    private let allowLAN: Bool
     private var sessionID: String?
 
-    public init(url: URL, headers: [String: String] = [:], session: URLSession? = nil) {
+    public init(
+        url: URL,
+        headers: [String: String] = [:],
+        session: URLSession? = nil,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool = false
+    ) {
         self.endpoint = url
         self.extraHeaders = headers
+        self.policy = policy
+        self.allowLAN = allowLAN
         if let session {
             self.session = session
         } else {
@@ -100,6 +110,9 @@ public actor MCPHTTPTransport: MCPTransport {
     }
 
     public func sendJSONRPC(_ requestBody: Data) async throws -> Data {
+        if let policy {
+            try policy.validateMCPServer(url: endpoint, isStdio: false, allowLAN: allowLAN)
+        }
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
         req.httpBody = requestBody
@@ -254,11 +267,20 @@ public actor MCPStdioTransport: MCPTransport {
 public actor MCPClient {
     public let config: MCPServerConfig
     private let transport: any MCPTransport
+    private let policy: DataPolicy?
+    private let allowLAN: Bool
     private var nextID = 1
     private var initialized = false
 
-    public init(config: MCPServerConfig, transport: (any MCPTransport)? = nil) throws {
+    public init(
+        config: MCPServerConfig,
+        transport: (any MCPTransport)? = nil,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool = false
+    ) throws {
         self.config = config
+        self.policy = policy
+        self.allowLAN = allowLAN
         if let transport {
             self.transport = transport
         } else {
@@ -268,7 +290,7 @@ public actor MCPClient {
                       scheme == "http" || scheme == "https" else {
                     throw Problem.message("无效的 MCP HTTP 地址：\(rawURL)")
                 }
-                self.transport = MCPHTTPTransport(url: url, headers: headers)
+                self.transport = MCPHTTPTransport(url: url, headers: headers, policy: policy, allowLAN: allowLAN)
             case .stdio(let command, let args, let env):
                 #if os(macOS)
                 guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -280,6 +302,12 @@ public actor MCPClient {
                 #endif
             }
         }
+    }
+
+    /// Validates this client's configured transport against the attached `DataPolicy`, if any.
+    public func checkPolicy() throws {
+        guard let policy else { return }
+        try policy.validateMCPServer(config, allowLAN: allowLAN)
     }
 
     public func initialize() async throws {
@@ -356,6 +384,7 @@ public actor MCPClient {
     }
 
     private func rpc(method: String, params: [String: Any]) async throws -> [String: Any] {
+        try checkPolicy()
         let id = nextID
         nextID += 1
         let payload: [String: Any] = [
@@ -395,14 +424,30 @@ public actor MCPRegistry {
     private var configs: [MCPServerConfig]
     private var clients: [String: MCPClient] = [:]
     private var cachedTools: [MCPToolDescriptor] = []
+    private var policy: DataPolicy?
+    private var allowLAN: Bool
     private let transportOverride: (@Sendable (MCPServerConfig) -> (any MCPTransport)?)?
 
     public init(
         configs: [MCPServerConfig] = [],
+        policy: DataPolicy? = nil,
+        allowLAN: Bool = false,
         transportOverride: (@Sendable (MCPServerConfig) -> (any MCPTransport)?)? = nil
     ) {
         self.configs = configs
+        self.policy = policy
+        self.allowLAN = allowLAN
         self.transportOverride = transportOverride
+    }
+
+    public func updatePolicy(_ newPolicy: DataPolicy?, allowLAN: Bool = false) async {
+        for client in clients.values {
+            await client.close()
+        }
+        clients.removeAll()
+        cachedTools.removeAll()
+        self.policy = newPolicy
+        self.allowLAN = allowLAN
     }
 
     public func updateConfigs(_ newConfigs: [MCPServerConfig]) async {
@@ -471,7 +516,7 @@ public actor MCPRegistry {
     private func clientFor(_ cfg: MCPServerConfig) throws -> MCPClient {
         if let existing = clients[cfg.id] { return existing }
         let override = transportOverride?(cfg)
-        let client = try MCPClient(config: cfg, transport: override)
+        let client = try MCPClient(config: cfg, transport: override, policy: policy, allowLAN: allowLAN)
         clients[cfg.id] = client
         return client
     }

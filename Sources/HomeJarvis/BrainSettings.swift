@@ -8,6 +8,87 @@ enum BrainSettings {
     static let realtimeEnabledPreference = "jarvis.realtime.enabled"
     static let realtimeModelPreference = "jarvis.realtime.model"
     static let realtimeVoicePreference = "jarvis.realtime.voice"
+    static let dataPolicyPreference = DataPolicy.preferenceKey
+    static let allowLANPreference = DataPolicy.allowLANPreferenceKey
+
+    static func savedDataPolicy(_ defaults: UserDefaults) -> DataPolicy? {
+        defaults.string(forKey: dataPolicyPreference).flatMap(DataPolicy.init(rawValue:))
+    }
+
+    static func allowLAN(_ defaults: UserDefaults) -> Bool {
+        defaults.bool(forKey: allowLANPreference)
+    }
+
+    static func saveDataPolicy(_ policy: DataPolicy, allowLAN: Bool? = nil, to defaults: UserDefaults) {
+        defaults.set(policy.rawValue, forKey: dataPolicyPreference)
+        if let allowLAN {
+            defaults.set(allowLAN, forKey: allowLANPreference)
+        }
+    }
+
+    /// Resolves the effective `DataPolicy` with backward-compatible migration:
+    /// - Returns the persisted `jarvis.data.policy` if explicitly saved.
+    /// - Otherwise preserves existing users' effective cloud / realtime / remote-compatible mode.
+    /// - Defaults fresh installs or no-key startups cleanly to `.local` without failing startup.
+    static func dataPolicy(
+        _ defaults: UserDefaults,
+        loadKey: ((CloudModel) -> String?)? = nil
+    ) -> DataPolicy {
+        if let saved = savedDataPolicy(defaults) {
+            return saved
+        }
+        if CompatibleSettings.enabled(in: defaults) {
+            if let raw = defaults.string(forKey: CompatibleSettings.addressPreference),
+               let endpoint = try? CompatibleEndpoint(raw),
+               !endpoint.isLoopback {
+                return .hybrid
+            }
+            return .local
+        }
+        let hasCloud = selection(defaults) != nil
+        let realtimeExplicit = defaults.object(forKey: realtimeEnabledPreference) as? Bool
+        let hasOpenAIKey: Bool? = loadKey.map { loader in
+            !(loader(.luna) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        if realtimeExplicit == true {
+            if let hasOpenAIKey {
+                if hasOpenAIKey { return .realtime }
+                return hasCloud ? .hybrid : .local
+            }
+            return .realtime
+        }
+        if hasCloud {
+            if realtimeExplicit == false { return .hybrid }
+            if hasOpenAIKey == true { return .realtime }
+            return .hybrid
+        }
+        if realtimeExplicit != false, hasOpenAIKey == true {
+            return .realtime
+        }
+        return .local
+    }
+
+    @discardableResult
+    static func migrateDataPolicyIfNeeded(
+        _ defaults: UserDefaults,
+        loadKey: ((CloudModel) -> String?)? = nil
+    ) -> DataPolicy {
+        if let saved = savedDataPolicy(defaults) {
+            return saved
+        }
+        let resolved = dataPolicy(defaults, loadKey: loadKey)
+        defaults.set(resolved.rawValue, forKey: dataPolicyPreference)
+        return resolved
+    }
+
+    static func effectiveCloudSelection(
+        _ defaults: UserDefaults,
+        loadKey: ((CloudModel) -> String?)? = nil
+    ) -> (CloudModel, CloudModel)? {
+        guard dataPolicy(defaults, loadKey: loadKey).allowsCloudModels else { return nil }
+        return selection(defaults)
+    }
 
     static func selection(_ defaults: UserDefaults) -> (CloudModel,CloudModel)? {
         guard let name = defaults.string(forKey:preference) else { return nil }
@@ -32,6 +113,9 @@ enum BrainSettings {
     ) -> (enabled: Bool, model: RealtimeModel, voice: RealtimeVoice) {
         let model = defaults.string(forKey: realtimeModelPreference).flatMap(RealtimeModel.init(rawValue:)) ?? .mini
         let voice = defaults.string(forKey: realtimeVoicePreference).flatMap(RealtimeVoice.init(rawValue:)) ?? .marin
+        if let policy = savedDataPolicy(defaults), !policy.allowsRealtimeCloud {
+            return (false, model, voice)
+        }
         if defaults.object(forKey: realtimeEnabledPreference) as? Bool == false {
             return (false, model, voice)
         }
@@ -125,6 +209,8 @@ struct BrainPanel: View {
     let credentialStore: CompatibleSettings.CredentialStore
 
     @Environment(\.dismiss) private var dismiss
+    @State private var dataPolicy: DataPolicy
+    @State private var allowLAN: Bool
     @State private var mode: Mode
     @State private var model: CloudModel
     @State private var visualModel: CloudModel
@@ -189,11 +275,28 @@ struct BrainPanel: View {
             resolvedRealtimeVoice = controller.realtimeVoice
         }
 
+        let resolvedPolicy: DataPolicy
+        if let explicit = BrainSettings.savedDataPolicy(defaults) {
+            resolvedPolicy = explicit
+        } else if compatibleActive {
+            let addr = activeCompatible?.endpoint.baseURL.absoluteString ?? savedCompatible.address
+            let ep = try? CompatibleEndpoint(addr)
+            resolvedPolicy = (ep?.isLoopback == false) ? .hybrid : .local
+        } else if resolvedRealtimeEnabled {
+            resolvedPolicy = .realtime
+        } else if controller.brain != nil || savedCloud != nil {
+            resolvedPolicy = .hybrid
+        } else {
+            resolvedPolicy = .local
+        }
+
+        _dataPolicy = State(initialValue: resolvedPolicy)
+        _allowLAN = State(initialValue: BrainSettings.allowLAN(defaults))
         _mode = State(initialValue: initialMode ?? (compatibleActive ? .compatible : .cloud))
         _model = State(initialValue: resolvedModel)
         _visualModel = State(initialValue: resolvedVisual)
         _vision = State(initialValue: resolvedVision)
-        _realtimeEnabled = State(initialValue: resolvedRealtimeEnabled)
+        _realtimeEnabled = State(initialValue: resolvedPolicy.allowsRealtimeCloud ? resolvedRealtimeEnabled : false)
         _realtimeModel = State(initialValue: resolvedRealtimeModel)
         _realtimeVoice = State(initialValue: resolvedRealtimeVoice)
         _compatible = State(initialValue: CompatibleSettings.Draft(
@@ -225,18 +328,26 @@ struct BrainPanel: View {
     private func applyCloud() {
         do {
             guard !controller.busy else { throw Problem.message("请等上一条请求完成") }
+            guard dataPolicy.allowsCloudModels else {
+                throw Problem.message("当前为本地数据策略（Local），禁止启用云端模型；请切换至混合/原生实时策略，或改用本机兼容模型/本地模式")
+            }
+            if realtimeEnabled && !dataPolicy.allowsRealtimeCloud {
+                throw Problem.message("仅「原生实时 Realtime」数据策略允许启用云端实时语音，请切换数据策略或关闭实时语音")
+            }
             let brain = try load()
             let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
             if !entered.isEmpty { try BrainSettings.save(entered, for: model) }
             CompatibleSettings.disable(in: defaults)
+            BrainSettings.saveDataPolicy(dataPolicy, allowLAN: allowLAN, to: defaults)
+            let effectiveRealtime = realtimeEnabled && dataPolicy.allowsRealtimeCloud
             defaults.set(model.rawValue, forKey: BrainSettings.preference)
             defaults.set(brain.visualModel.rawValue, forKey: BrainSettings.visualPreference)
-            defaults.set(realtimeEnabled, forKey: BrainSettings.realtimeEnabledPreference)
+            defaults.set(effectiveRealtime, forKey: BrainSettings.realtimeEnabledPreference)
             defaults.set(realtimeModel.rawValue, forKey: BrainSettings.realtimeModelPreference)
             defaults.set(realtimeVoice.rawValue, forKey: BrainSettings.realtimeVoicePreference)
             controller.configure(brain, vision: vision)
-            controller.configureRealtime(enabled: realtimeEnabled, model: realtimeModel, voice: realtimeVoice,
-                                         apiKey: resolvedOpenAIKey())
+            controller.configureRealtime(enabled: effectiveRealtime, model: realtimeModel, voice: realtimeVoice,
+                                         apiKey: effectiveRealtime ? resolvedOpenAIKey() : "")
             saveExtensions()
             key = ""
             dismiss()
@@ -252,8 +363,11 @@ struct BrainPanel: View {
                 enteredKey: compatible.key,
                 clearSavedKey: compatible.clearSavedKey,
                 in: defaults,
-                store: credentialStore
+                store: credentialStore,
+                policy: dataPolicy,
+                allowLAN: allowLAN
             )
+            BrainSettings.saveDataPolicy(dataPolicy, allowLAN: allowLAN, to: defaults)
             controller.configureCompatible(brain)
             saveExtensions()
             compatible.address = brain.endpoint.baseURL.absoluteString
@@ -268,6 +382,8 @@ struct BrainPanel: View {
 
     private func useLocalMode() {
         CompatibleSettings.disable(in: defaults)
+        dataPolicy = .local
+        BrainSettings.saveDataPolicy(.local, allowLAN: allowLAN, to: defaults)
         defaults.removeObject(forKey: BrainSettings.preference)
         defaults.removeObject(forKey: BrainSettings.visualPreference)
         defaults.set(false, forKey: BrainSettings.realtimeEnabledPreference)
@@ -287,7 +403,9 @@ struct BrainPanel: View {
                     enteredKey: compatible.key,
                     clearSavedKey: compatible.clearSavedKey,
                     in: defaults,
-                    store: credentialStore
+                    store: credentialStore,
+                    policy: dataPolicy,
+                    allowLAN: allowLAN
                 )
                 summary = "正在发送合成对话试连兼容服务，不执行动作，也不发送家庭清单或截图…"
                 summary = try await prepared.brain.probe()
@@ -359,6 +477,12 @@ struct BrainPanel: View {
             .filter { !$0.isEmpty }
         let transport: MCPTransportKind
         if newMCPMode == 0 {
+            do {
+                try dataPolicy.validateMCPServer(url: URL(string: endpoint), isStdio: false, allowLAN: allowLAN)
+            } catch {
+                summary = error.localizedDescription
+                return
+            }
             transport = .http(url: endpoint, headers: [:])
         } else {
             let parts = endpoint.split(separator: " ").map(String.init)
@@ -471,23 +595,71 @@ struct BrainPanel: View {
         }
     }
 
+    private var dataPolicySection: some View {
+        GroupBox("数据边界与网络策略") {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("数据策略", selection: $dataPolicy) {
+                    ForEach(DataPolicy.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: dataPolicy) {
+                    if !dataPolicy.allowsRealtimeCloud {
+                        realtimeEnabled = false
+                    }
+                    if !dataPolicy.allowsCloudModels {
+                        vision = false
+                    }
+                    summary = ""
+                }
+
+                Text(dataPolicy.boundaryDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(dataPolicy.disclosures, id: \.self) { line in
+                        Text("• " + line).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
+                if dataPolicy == .local {
+                    Toggle("允许访问已明确配置的局域网端点（RFC1918 / .local）", isOn: $allowLAN)
+                        .font(.caption)
+                    if mode == .cloud {
+                        Text("当前为本地策略，保存云端模型将被阻止；请切换到「兼容文字模式」配置本机模型，或点击下方「使用本地模式」。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
     private var cloudSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             GroupBox("实时语音大脑（OpenAI Realtime GA）") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("启用原生 24kHz 实时语音对话", isOn: $realtimeEnabled)
+                        .disabled(!dataPolicy.allowsRealtimeCloud)
+                    if !dataPolicy.allowsRealtimeCloud {
+                        Text("当前数据策略为「\(dataPolicy.label)」，如需开启云端实时语音请先切换至「原生实时 Realtime」。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Picker("实时语音模型", selection: $realtimeModel) {
                         ForEach(RealtimeModel.allCases, id: \.self) { Text($0.label).tag($0) }
-                    }.disabled(!realtimeEnabled)
+                    }.disabled(!realtimeEnabled || !dataPolicy.allowsRealtimeCloud)
                     Picker("语音音色", selection: $realtimeVoice) {
                         ForEach(RealtimeVoice.allCases, id: \.self) { Text($0.label).tag($0) }
-                    }.disabled(!realtimeEnabled)
+                    }.disabled(!realtimeEnabled || !dataPolicy.allowsRealtimeCloud)
                     HStack {
                         Button("试连实时语音") {
                             testing = true
                             Task {
                                 defer { testing = false }
                                 do {
+                                    guard dataPolicy.allowsRealtimeCloud else {
+                                        throw Problem.message("当前数据策略禁止连接云端实时语音服务，请先切换至「原生实时 Realtime」")
+                                    }
                                     let apiKey = resolvedOpenAIKey()
                                     guard !apiKey.isEmpty else {
                                         throw Problem.message("请先配置 OpenAI API Key")
@@ -505,7 +677,7 @@ struct BrainPanel: View {
                                     summary = "实时语音试连失败 · " + error.localizedDescription
                                 }
                             }
-                        }
+                        }.disabled(!dataPolicy.allowsRealtimeCloud)
                         Text("复用 OpenAI 密钥，闲置 105 秒自动休眠").font(.caption).foregroundStyle(.secondary)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
@@ -535,6 +707,8 @@ struct BrainPanel: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("家庭助手 · 大脑设置").font(.title2.bold())
+
+                dataPolicySection
 
                 Picker("大脑模式", selection: $mode) {
                     ForEach(Mode.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -667,6 +841,9 @@ struct BrainPanel: View {
                             Task {
                                 defer { testing = false }
                                 do {
+                                    guard dataPolicy.allowsCloudModels else {
+                                        throw Problem.message("当前为本地数据策略（Local），禁止向云端模型发起试连请求")
+                                    }
                                     let brain = try load()
                                     summary = "正在测试三条模拟口令，不执行动作…"
                                     summary = try await brain.checkTools()
@@ -676,7 +853,7 @@ struct BrainPanel: View {
                                     }
                                 } catch { summary = error.localizedDescription }
                             }
-                        }
+                        }.disabled(!dataPolicy.allowsCloudModels)
                     }
                     Spacer()
                     Button("取消") { dismiss() }
