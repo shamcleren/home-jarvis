@@ -379,6 +379,18 @@ private func makeIsolatedDefaults() throws -> (defaults: UserDefaults, cleanup: 
         let (defaults, cleanup) = try makeIsolatedDefaults()
         defer { cleanup() }
         let mock = MockCredentialStore()
+        let forbiddenSpeechStore = LocalSpeechSettings.CredentialStore(
+            load: { service in
+                Issue.record("BrainPanel 测试不得访问语音钥匙串：\(service)")
+                return nil
+            },
+            save: { _, service in
+                Issue.record("BrainPanel 测试不得写入语音钥匙串：\(service)")
+            },
+            delete: { service in
+                Issue.record("BrainPanel 测试不得删除语音钥匙串：\(service)")
+            }
+        )
         let controller = Controller()
         _ = NSApplication.shared
 
@@ -387,6 +399,7 @@ private func makeIsolatedDefaults() throws -> (defaults: UserDefaults, cleanup: 
                 controller: controller,
                 defaults: defaults,
                 credentialStore: mock.store,
+                speechCredentialStore: forbiddenSpeechStore,
                 initialMode: mode
             )
             let hosting = NSHostingView(rootView: panel)
@@ -436,6 +449,18 @@ private func makeIsolatedDefaults() throws -> (defaults: UserDefaults, cleanup: 
 
         // Keyless compatible save + Controller restore (never touches Keychain).
         let mock = MockCredentialStore()
+        let forbiddenSpeechStore = LocalSpeechSettings.CredentialStore(
+            load: { service in
+                Issue.record("兼容模式恢复时不得访问语音钥匙串：\(service)")
+                return nil
+            },
+            save: { _, service in
+                Issue.record("兼容模式恢复时不得写入语音钥匙串：\(service)")
+            },
+            delete: { service in
+                Issue.record("兼容模式恢复时不得删除语音钥匙串：\(service)")
+            }
+        )
         let forbiddenCloudKeyLoader: (CloudModel) -> String? = { model in
             Issue.record("兼容模式恢复时不得读取云端钥匙串：\(model.rawValue)")
             return nil
@@ -451,6 +476,7 @@ private func makeIsolatedDefaults() throws -> (defaults: UserDefaults, cleanup: 
         controller.restoreBrain(
             defaults: defaults,
             compatibleStore: mock.store,
+            speechStore: forbiddenSpeechStore,
             cloudKeyLoader: forbiddenCloudKeyLoader
         )
         #expect(controller.compatibleBrain?.model == "qwen2.5:7b")
@@ -472,6 +498,7 @@ private func makeIsolatedDefaults() throws -> (defaults: UserDefaults, cleanup: 
         keyedController.restoreBrain(
             defaults: defaults,
             compatibleStore: mock.store,
+            speechStore: forbiddenSpeechStore,
             cloudKeyLoader: forbiddenCloudKeyLoader
         )
         #expect(keyedController.compatibleBrain?.model == "deepseek-chat")
@@ -487,6 +514,7 @@ private func makeIsolatedDefaults() throws -> (defaults: UserDefaults, cleanup: 
         corrupted.restoreBrain(
             defaults: defaults,
             compatibleStore: mock.store,
+            speechStore: forbiddenSpeechStore,
             cloudKeyLoader: forbiddenCloudKeyLoader
         )
         #expect(corrupted.compatibleBrain == nil)

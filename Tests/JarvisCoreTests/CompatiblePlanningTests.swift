@@ -586,7 +586,24 @@ private actor Signal {
             let system = try #require(messages[0]["content"] as? String)
             #expect(system.contains(CompatibleBrain.statusToolName))
             #expect(system.contains(CompatibleBrain.mediaToolName))
-            #expect(system.contains("先别关灯，暂停电影"))
+            #expect(system.contains("tool_calls"))
+            // Prompt must never contain pseudo-code call examples that small local models parrot in plain text.
+            #expect(!system.contains("media_control("))
+            #expect(!system.contains("home_status("))
+            #expect(!system.contains(#"action 为 "pause""#))
+            #expect(!system.contains("action: "))
+            // Tool schema must expose explicit bilingual action guidance.
+            let tools = try #require(body["tools"] as? [JSONObject])
+            let mediaFn = try #require(tools.compactMap { $0["function"] as? JSONObject }.first {
+                ($0["name"] as? String) == CompatibleBrain.mediaToolName
+            })
+            let mediaParams = try #require(mediaFn["parameters"] as? JSONObject)
+            let mediaProps = try #require(mediaParams["properties"] as? JSONObject)
+            let actionProp = try #require(mediaProps["action"] as? JSONObject)
+            let actionDesc = try #require(actionProp["description"] as? String)
+            #expect(actionDesc.contains("pause=暂停播放/暂停电影"))
+            #expect(actionDesc.contains("play=继续播放/播放"))
+
             let call = functionToolCall(name: CompatibleBrain.mediaToolName, arguments: #"{"action":"pause"}"#)
             return (try chatResponse(content: "好的，不关客厅灯，先暂停电影。", finishReason: finishReason, toolCalls: [call]), 200)
         }
@@ -601,6 +618,14 @@ private actor Signal {
         #expect(compoundPlan.reply == "好的，不关客厅灯，先暂停电影。")
         _ = try CompatibleBrain.validateCompatiblePlan(compoundPlan)
         _ = try compoundPlan.checked(mediaOnly: false, desktop: false)
+
+        // Security invariant: plain-text pseudo-code like "media_control(action: pause)" must NEVER be parsed as an action.
+        let pseudoTextBrain = try makeBrain { _ in
+            (try chatResponse(content: "media_control(action: pause)", finishReason: "stop", toolCalls: nil), 200)
+        }
+        let pseudoPlan = try await pseudoTextBrain.plan("先别关，暂停电影", context: [], state: "", mediaOnly: false, fixtures: nil)
+        #expect(pseudoPlan.steps.isEmpty)
+        #expect(pseudoPlan.reply == "media_control(action: pause)")
     }
 
     @Test func mediaControlRejectsInvalidArgumentsExtraFieldsForbiddenToolsAndProbeToolCalls() async throws {

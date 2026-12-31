@@ -143,6 +143,18 @@ private actor RoutingSignal {
                 Issue.record("不应删除兼容服务真实钥匙串：\(service)")
             }
         )
+        let forbiddenSpeechStore = LocalSpeechSettings.CredentialStore(
+            load: { service in
+                Issue.record("兼容模式测试不得访问语音钥匙串：\(service)")
+                return nil
+            },
+            save: { _, service in
+                Issue.record("兼容模式测试不得写入语音钥匙串：\(service)")
+            },
+            delete: { service in
+                Issue.record("兼容模式测试不得删除语音钥匙串：\(service)")
+            }
+        )
         let forbiddenCloudKeyLoader: (CloudModel) -> String? = { model in
             Issue.record("兼容模式恢复时不得访问云端钥匙串：\(model.rawValue)")
             return nil
@@ -152,6 +164,7 @@ private actor RoutingSignal {
         restored.restoreBrain(
             defaults: defaults,
             compatibleStore: forbiddenCompatibleStore,
+            speechStore: forbiddenSpeechStore,
             cloudKeyLoader: forbiddenCloudKeyLoader
         )
         #expect(restored.compatibleBrain?.model == "qwen3:8b")
@@ -170,6 +183,7 @@ private actor RoutingSignal {
         badAddress.restoreBrain(
             defaults: defaults,
             compatibleStore: forbiddenCompatibleStore,
+            speechStore: forbiddenSpeechStore,
             cloudKeyLoader: forbiddenCloudKeyLoader
         )
         #expect(badAddress.compatibleBrain == nil)
@@ -186,6 +200,7 @@ private actor RoutingSignal {
         missingModel.restoreBrain(
             defaults: defaults,
             compatibleStore: forbiddenCompatibleStore,
+            speechStore: forbiddenSpeechStore,
             cloudKeyLoader: forbiddenCloudKeyLoader
         )
         #expect(missingModel.compatibleBrain == nil)
@@ -205,6 +220,7 @@ private actor RoutingSignal {
         legacy.restoreBrain(
             defaults: defaults,
             compatibleStore: forbiddenCompatibleStore,
+            speechStore: forbiddenSpeechStore,
             cloudKeyLoader: stubCloudKeyLoader
         )
         #expect(legacy.compatibleBrain == nil)
@@ -221,6 +237,7 @@ private actor RoutingSignal {
         legacyRealtime.restoreBrain(
             defaults: defaults,
             compatibleStore: forbiddenCompatibleStore,
+            speechStore: forbiddenSpeechStore,
             cloudKeyLoader: stubCloudKeyLoader
         )
         #expect(legacyRealtime.compatibleBrain == nil)

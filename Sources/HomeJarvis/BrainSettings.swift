@@ -65,9 +65,6 @@ enum BrainSettings {
             if checkOpenAIKey() == true { return .realtime }
             return .hybrid
         }
-        if realtimeExplicit != false, checkOpenAIKey() == true {
-            return .realtime
-        }
         return .local
     }
 

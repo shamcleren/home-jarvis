@@ -347,14 +347,22 @@ private func makeIsolatedPolicyDefaults() throws -> (defaults: UserDefaults, cle
             #expect(BrainSettings.realtimeSelection(defaults) { _ in "stub-openai-key" }.enabled)
         }
 
-        // 4. Existing user with legacy OpenAI key only (no cloud model preference) -> .realtime
+        // 4. Empty defaults must NEVER invoke cloudKeyLoader / live Keychain and must default to .local;
+        //    only explicit realtimeEnabled=true with an OpenAI key resolves to .realtime without a cloud model pref.
         do {
             let (defaults, cleanup) = try makeIsolatedPolicyDefaults()
             defer { cleanup() }
-            let resolved = BrainSettings.dataPolicy(defaults) { model in
+            let emptyResolved = BrainSettings.dataPolicy(defaults) { _ in
+                Issue.record("must not touch keychain")
+                return nil
+            }
+            #expect(emptyResolved == .local)
+
+            defaults.set(true, forKey: BrainSettings.realtimeEnabledPreference)
+            let explicitRealtime = BrainSettings.dataPolicy(defaults) { model in
                 model == .luna ? "stub-openai-key" : nil
             }
-            #expect(resolved == .realtime)
+            #expect(explicitRealtime == .realtime)
         }
 
         // 5. Existing user with realtimeEnabled=true but missing OpenAI key & no cloud model -> .local (no crash)
@@ -457,17 +465,30 @@ private func makeIsolatedPolicyDefaults() throws -> (defaults: UserDefaults, cle
         let stub = StubCredentialStore()
         _ = NSApplication.shared
 
+        let noSpeechKeychain = LocalSpeechSettings.CredentialStore(
+            load: { _ in Issue.record("must not touch speech keychain"); return nil },
+            save: { _, _ in Issue.record("must not write speech keychain") },
+            delete: { _ in Issue.record("must not delete speech keychain") }
+        )
+
         // Fresh no-key Controller startup succeeds cleanly without touching Keychain
         let controller = Controller()
         controller.restoreBrain(
             defaults: defaults,
             compatibleStore: stub.store,
-            cloudKeyLoader: { _ in nil }
+            speechStore: noSpeechKeychain,
+            cloudKeyLoader: { _ in
+                Issue.record("must not touch cloud keychain on empty defaults")
+                return nil
+            }
         )
         #expect(controller.brain == nil)
         #expect(controller.compatibleBrain == nil)
         #expect(!controller.realtimeEnabled)
-        #expect(BrainSettings.dataPolicy(defaults, loadKey: { _ in nil }) == .local)
+        #expect(BrainSettings.dataPolicy(defaults, loadKey: { _ in
+            Issue.record("must not touch keychain")
+            return nil
+        }) == .local)
 
         // Render BrainPanel across all 3 persisted policies without touching Keychain/store
         for policy in DataPolicy.allCases {
@@ -475,7 +496,8 @@ private func makeIsolatedPolicyDefaults() throws -> (defaults: UserDefaults, cle
             let panel = BrainPanel(
                 controller: controller,
                 defaults: defaults,
-                credentialStore: stub.store
+                credentialStore: stub.store,
+                speechCredentialStore: noSpeechKeychain
             )
             let hosting = NSHostingView(rootView: panel)
             hosting.frame = NSRect(x: 0, y: 0, width: 580, height: 640)
@@ -486,5 +508,16 @@ private func makeIsolatedPolicyDefaults() throws -> (defaults: UserDefaults, cle
             #expect(rep.pixelsHigh >= 640)
         }
         #expect(stub.callCount == 0)
+    }
+
+    @Test func emptyDefaultsNeverProbesKeychain() throws {
+        let (emptyDefaults, cleanup) = try makeIsolatedPolicyDefaults()
+        defer { cleanup() }
+
+        let policy = BrainSettings.dataPolicy(emptyDefaults) { _ in
+            Issue.record("must not touch keychain")
+            return nil
+        }
+        #expect(policy == .local)
     }
 }

@@ -43,8 +43,27 @@ import JarvisLink
     let suite = "local.homejarvis.tests." + UUID().uuidString
     let defaults = try #require(UserDefaults(suiteName:suite))
     defer { defaults.removePersistentDomain(forName:suite) }
+    let noKeychainCompatible = CompatibleSettings.CredentialStore(
+        load: { _ in Issue.record("savedSwitches must not touch compatible Keychain"); return nil },
+        save: { _, _ in Issue.record("savedSwitches must not write compatible Keychain") },
+        delete: { _ in Issue.record("savedSwitches must not delete compatible Keychain") }
+    )
+    let noKeychainSpeech = LocalSpeechSettings.CredentialStore(
+        load: { _ in Issue.record("savedSwitches must not touch speech Keychain"); return nil },
+        save: { _, _ in Issue.record("savedSwitches must not write speech Keychain") },
+        delete: { _ in Issue.record("savedSwitches must not delete speech Keychain") }
+    )
+    let noKeychainCloud: (CloudModel) -> String? = { _ in
+        Issue.record("savedSwitches must not touch cloud Keychain")
+        return nil
+    }
     let controller = Controller()
-    controller.restoreBrain(defaults:defaults)
+    controller.restoreBrain(
+        defaults:defaults,
+        compatibleStore:noKeychainCompatible,
+        speechStore:noKeychainSpeech,
+        cloudKeyLoader:noKeychainCloud
+    )
     controller.configure(CloudBrain(model:.astra,key:"fixture"),vision:true)
     #expect(controller.desktopEnabled && controller.automatic && controller.cloudVision)
     controller.desktopEnabled = false
@@ -53,7 +72,12 @@ import JarvisLink
     controller.automatic = false
     controller.setCloudVision(false)
     let next = Controller()
-    next.restoreBrain(defaults:defaults)
+    next.restoreBrain(
+        defaults:defaults,
+        compatibleStore:noKeychainCompatible,
+        speechStore:noKeychainSpeech,
+        cloudKeyLoader:noKeychainCloud
+    )
     #expect(!next.desktopEnabled && !next.automatic)
     #expect(!next.movieFullScreen)
     #expect(defaults.object(forKey:"jarvis.cloudVision") as? Bool == false)
