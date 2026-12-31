@@ -105,8 +105,29 @@ private actor RequestRecorder {
         defaults.set("qwen3:8b", forKey: CompatibleSettings.modelPreference)
         defaults.set(false, forKey: CompatibleSettings.hasKeyPreference)
 
+        let forbiddenCompatibleStore = CompatibleSettings.CredentialStore(
+            load: { service in
+                Issue.record("不应访问兼容服务真实钥匙串：\(service)")
+                return nil
+            },
+            save: { _, service in
+                Issue.record("不应写入兼容服务真实钥匙串：\(service)")
+            },
+            delete: { service in
+                Issue.record("不应删除兼容服务真实钥匙串：\(service)")
+            }
+        )
+        let forbiddenCloudKeyLoader: (CloudModel) -> String? = { model in
+            Issue.record("兼容模式恢复时不得访问云端钥匙串：\(model.rawValue)")
+            return nil
+        }
+
         let restored = Controller()
-        restored.restoreBrain(defaults: defaults)
+        restored.restoreBrain(
+            defaults: defaults,
+            compatibleStore: forbiddenCompatibleStore,
+            cloudKeyLoader: forbiddenCloudKeyLoader
+        )
         #expect(restored.compatibleBrain?.model == "qwen3:8b")
         #expect(restored.compatibleBrain?.endpoint.baseURL.absoluteString == "http://127.0.0.1:11434/v1")
         #expect(restored.brain == nil)
@@ -120,7 +141,11 @@ private actor RequestRecorder {
         // Corrupted compatible address must NEVER fall back to cloud or realtime.
         defaults.set("http://example.org/v1", forKey: CompatibleSettings.addressPreference)
         let badAddress = Controller()
-        badAddress.restoreBrain(defaults: defaults)
+        badAddress.restoreBrain(
+            defaults: defaults,
+            compatibleStore: forbiddenCompatibleStore,
+            cloudKeyLoader: forbiddenCloudKeyLoader
+        )
         #expect(badAddress.compatibleBrain == nil)
         #expect(badAddress.brain == nil)
         #expect(!badAddress.cloudVision)
@@ -132,21 +157,51 @@ private actor RequestRecorder {
         defaults.set("http://127.0.0.1:11434/v1", forKey: CompatibleSettings.addressPreference)
         defaults.set("   ", forKey: CompatibleSettings.modelPreference)
         let missingModel = Controller()
-        missingModel.restoreBrain(defaults: defaults)
+        missingModel.restoreBrain(
+            defaults: defaults,
+            compatibleStore: forbiddenCompatibleStore,
+            cloudKeyLoader: forbiddenCloudKeyLoader
+        )
         #expect(missingModel.compatibleBrain == nil)
         #expect(missingModel.brain == nil)
         #expect(!missingModel.cloudVision)
         #expect(!missingModel.realtimeEnabled)
 
-        // When compatible mode is disabled, legacy cloud restore works as before.
+        // When compatible mode is disabled, legacy cloud restore works using injected credentials (never live Keychain).
         CompatibleSettings.disable(in: defaults)
         defaults.set(false, forKey: BrainSettings.realtimeEnabledPreference)
+        var queriedCloudModels = [CloudModel]()
+        let stubCloudKeyLoader: (CloudModel) -> String? = { model in
+            queriedCloudModels.append(model)
+            return "sk-test-fixture"
+        }
         let legacy = Controller()
-        legacy.restoreBrain(defaults: defaults)
+        legacy.restoreBrain(
+            defaults: defaults,
+            compatibleStore: forbiddenCompatibleStore,
+            cloudKeyLoader: stubCloudKeyLoader
+        )
         #expect(legacy.compatibleBrain == nil)
         #expect(legacy.brain?.model == .astra)
         #expect(legacy.cloudVision)
+        #expect(!legacy.realtimeEnabled)
         #expect(legacy.providerLabel.contains(CloudModel.astra.label))
+        #expect(queriedCloudModels == [.astra])
+
+        // Re-enabling realtime in legacy mode also uses the injected cloud key loader without live Keychain.
+        defaults.set(true, forKey: BrainSettings.realtimeEnabledPreference)
+        queriedCloudModels.removeAll()
+        let legacyRealtime = Controller()
+        legacyRealtime.restoreBrain(
+            defaults: defaults,
+            compatibleStore: forbiddenCompatibleStore,
+            cloudKeyLoader: stubCloudKeyLoader
+        )
+        #expect(legacyRealtime.compatibleBrain == nil)
+        #expect(legacyRealtime.brain?.model == .astra)
+        #expect(legacyRealtime.realtimeEnabled)
+        #expect(queriedCloudModels.contains(.astra))
+        #expect(queriedCloudModels.contains(.luna))
     }
 
     @Test @MainActor func switchingClearsContextDisablesRealtimeAndRestoresLegacyPaths() async throws {

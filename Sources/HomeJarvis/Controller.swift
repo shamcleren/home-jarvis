@@ -242,7 +242,11 @@ final class Controller {
         realtimeHub.clearContext()
     }
 
-    func restoreBrain(defaults: UserDefaults = .standard) {
+    func restoreBrain(
+        defaults: UserDefaults = .standard,
+        compatibleStore: CompatibleSettings.CredentialStore = .keychain,
+        cloudKeyLoader: (CloudModel) -> String? = BrainSettings.load
+    ) {
         guard !restored else { return }
         restored = true
         userDefaults = defaults
@@ -251,7 +255,7 @@ final class Controller {
         if CompatibleSettings.enabled(in: defaults) {
             desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? false
             do {
-                let service = try CompatibleSettings.restore(from: defaults)
+                let service = try CompatibleSettings.restore(from: defaults, store: compatibleStore)
                 configureCompatible(service)
             } catch {
                 clearBrainSessionState()
@@ -267,13 +271,20 @@ final class Controller {
         let selection = BrainSettings.selection(defaults)
         desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? (selection != nil)
         if let (model,visual) = selection {
-            configure(BrainSettings.brain(model:model,visual:visual,key:BrainSettings.load(model) ?? ""),
-                      vision:defaults.object(forKey:"jarvis.cloudVision") as? Bool ?? true)
+            configure(
+                BrainSettings.brain(
+                    model: model,
+                    visual: visual,
+                    key: cloudKeyLoader(model) ?? "",
+                    loadKey: cloudKeyLoader
+                ),
+                vision: defaults.object(forKey:"jarvis.cloudVision") as? Bool ?? true
+            )
         }
         if defaults === UserDefaults.standard || defaults.object(forKey: BrainSettings.realtimeEnabledPreference) != nil {
-            let rt = BrainSettings.realtimeSelection(defaults)
+            let rt = BrainSettings.realtimeSelection(defaults, loadKey: cloudKeyLoader)
             configureRealtime(enabled: rt.enabled, model: rt.model, voice: rt.voice,
-                              apiKey: BrainSettings.loadOpenAIKey() ?? "")
+                              apiKey: rt.enabled ? (cloudKeyLoader(.luna) ?? "") : "")
         }
     }
 

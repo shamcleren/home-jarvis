@@ -26,21 +26,31 @@ enum BrainSettings {
         return (model,previous.flatMap(CloudModel.init(rawValue:)) ?? model.visualDefault)
     }
 
-    static func realtimeSelection(_ defaults: UserDefaults) -> (enabled: Bool, model: RealtimeModel, voice: RealtimeVoice) {
+    static func realtimeSelection(
+        _ defaults: UserDefaults,
+        loadKey: (CloudModel) -> String? = load
+    ) -> (enabled: Bool, model: RealtimeModel, voice: RealtimeVoice) {
         let model = defaults.string(forKey: realtimeModelPreference).flatMap(RealtimeModel.init(rawValue:)) ?? .mini
         let voice = defaults.string(forKey: realtimeVoicePreference).flatMap(RealtimeVoice.init(rawValue:)) ?? .marin
-        let hasKey = !(loadOpenAIKey() ?? "").isEmpty
-        let enabled = defaults.object(forKey: realtimeEnabledPreference) as? Bool ?? hasKey
-        return (enabled && hasKey, model, voice)
+        if defaults.object(forKey: realtimeEnabledPreference) as? Bool == false {
+            return (false, model, voice)
+        }
+        let hasKey = !(loadKey(.luna) ?? "").isEmpty
+        return (hasKey, model, voice)
     }
 
     static func loadOpenAIKey() -> String? {
         load(.luna)
     }
 
-    static func brain(model: CloudModel, visual: CloudModel, key: String) -> CloudBrain {
+    static func brain(
+        model: CloudModel,
+        visual: CloudModel,
+        key: String,
+        loadKey: (CloudModel) -> String? = load
+    ) -> CloudBrain {
         CloudBrain(model:model,visualModel:visual,key:key,
-                   visualKey:model.isGoogle == visual.isGoogle ? nil : load(visual))
+                   visualKey:model.isGoogle == visual.isGoogle ? nil : loadKey(visual))
     }
 
     // A generated target exercises image input without reading the desktop.

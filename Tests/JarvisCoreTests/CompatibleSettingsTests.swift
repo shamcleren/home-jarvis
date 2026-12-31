@@ -436,6 +436,10 @@ private func makeIsolatedDefaults() throws -> (defaults: UserDefaults, cleanup: 
 
         // Keyless compatible save + Controller restore (never touches Keychain).
         let mock = MockCredentialStore()
+        let forbiddenCloudKeyLoader: (CloudModel) -> String? = { model in
+            Issue.record("兼容模式恢复时不得读取云端钥匙串：\(model.rawValue)")
+            return nil
+        }
         _ = try CompatibleSettings.save(
             address: "http://127.0.0.1:11434/v1",
             model: "qwen2.5:7b",
@@ -444,17 +448,47 @@ private func makeIsolatedDefaults() throws -> (defaults: UserDefaults, cleanup: 
             store: mock.store
         )
         let controller = Controller()
-        controller.restoreBrain(defaults: defaults)
+        controller.restoreBrain(
+            defaults: defaults,
+            compatibleStore: mock.store,
+            cloudKeyLoader: forbiddenCloudKeyLoader
+        )
         #expect(controller.compatibleBrain?.model == "qwen2.5:7b")
         #expect(controller.compatibleBrain?.endpoint.baseURL.absoluteString == "http://127.0.0.1:11434/v1")
         #expect(controller.brain == nil)
         #expect(!controller.cloudVision)
         #expect(!controller.realtimeEnabled)
+        #expect(mock.totalCalls == 0)
+
+        // Keyed compatible restore uses ONLY the injected endpoint credential store and never cloud keys.
+        _ = try CompatibleSettings.save(
+            address: "https://restore.example.org/v1",
+            model: "deepseek-chat",
+            enteredKey: "sk-endpoint-only",
+            in: defaults,
+            store: mock.store
+        )
+        let keyedController = Controller()
+        keyedController.restoreBrain(
+            defaults: defaults,
+            compatibleStore: mock.store,
+            cloudKeyLoader: forbiddenCloudKeyLoader
+        )
+        #expect(keyedController.compatibleBrain?.model == "deepseek-chat")
+        #expect(keyedController.compatibleBrain?.endpoint.baseURL.absoluteString == "https://restore.example.org/v1")
+        #expect(keyedController.brain == nil)
+        #expect(!keyedController.cloudVision)
+        #expect(!keyedController.realtimeEnabled)
+        #expect(mock.loadedServices == ["local.homejarvis.mac.compatible.https://restore.example.org/v1"])
 
         // Corrupted compatible config must NOT fall back to cloud.
         defaults.set("http://example.org/v1", forKey: CompatibleSettings.addressPreference)
         let corrupted = Controller()
-        corrupted.restoreBrain(defaults: defaults)
+        corrupted.restoreBrain(
+            defaults: defaults,
+            compatibleStore: mock.store,
+            cloudKeyLoader: forbiddenCloudKeyLoader
+        )
         #expect(corrupted.compatibleBrain == nil)
         #expect(corrupted.brain == nil)
         #expect(!corrupted.cloudVision)
