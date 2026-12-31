@@ -1,0 +1,528 @@
+import Foundation
+import Testing
+@testable import JarvisCore
+
+private typealias JSONObject = [String: Any]
+
+private func decodeRequestBody(_ request: URLRequest) throws -> JSONObject {
+    let body = try #require(request.httpBody)
+    return try #require(JSONSerialization.jsonObject(with: body) as? JSONObject)
+}
+
+private func chatResponse(
+    content: Any? = "你好，我在。",
+    finishReason: Any? = "stop",
+    role: Any? = "assistant",
+    toolCalls: Any? = nil,
+    functionCall: Any? = nil,
+    refusal: Any? = nil,
+    extraChoice: JSONObject? = nil
+) throws -> Data {
+    var message: JSONObject = [:]
+    if let role { message["role"] = role }
+    if let content { message["content"] = content }
+    if let toolCalls { message["tool_calls"] = toolCalls }
+    if let functionCall { message["function_call"] = functionCall }
+    if let refusal { message["refusal"] = refusal }
+
+    var choice: JSONObject = ["index": 0, "message": message]
+    if let finishReason { choice["finish_reason"] = finishReason }
+
+    var choices: [JSONObject] = [choice]
+    if let extraChoice { choices.append(extraChoice) }
+
+    return try JSONSerialization.data(withJSONObject: [
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "choices": choices
+    ])
+}
+
+private func functionToolCall(
+    name: String = CompatibleBrain.statusToolName,
+    arguments: Any,
+    type: Any? = "function",
+    id: String = "call_1"
+) -> JSONObject {
+    var call: JSONObject = [
+        "id": id,
+        "function": [
+            "name": name,
+            "arguments": arguments
+        ] as JSONObject
+    ]
+    if let type { call["type"] = type }
+    return call
+}
+
+private func makeBrain(
+    address: String = "http://127.0.0.1:11434/v1",
+    model: String = "qwen3:8b",
+    key: String = "",
+    transport: @escaping CloudBrain.Transport
+) throws -> CompatibleBrain {
+    let endpoint = try CompatibleEndpoint(address)
+    return try CompatibleBrain(endpoint: endpoint, model: model, key: key, transport: transport)
+}
+
+private actor Signal {
+    private var signaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    var isSignaled: Bool { signaled }
+
+    func fire() {
+        guard !signaled else { return }
+        signaled = true
+        let pending = waiters
+        waiters.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    func wait() async {
+        if signaled { return }
+        await withCheckedContinuation { continuation in
+            if signaled {
+                continuation.resume()
+            } else {
+                waiters.append(continuation)
+            }
+        }
+    }
+}
+
+@Suite struct CompatiblePlanningTests {
+    @Test func textPlannerContractWorksForBothCloudAndCompatibleBrains() async throws {
+        let compatible: any TextPlanner = try makeBrain { _ in
+            (try chatResponse(content: "晚上好，有什么可以帮您？"), 200)
+        }
+        let cloud: any TextPlanner = CloudBrain(model: .astra, key: "fixture") { _ in
+            let plan = #"{"reply":"好的。","steps":[]}"#
+            let body: JSONObject = [
+                "status": "completed",
+                "output": [[
+                    "type": "function_call",
+                    "name": "home_plan",
+                    "arguments": plan,
+                    "status": "completed"
+                ]]
+            ]
+            return (try JSONSerialization.data(withJSONObject: body), 200)
+        }
+
+        let compatiblePlan = try await compatible.plan("晚上好", context: [], state: "", mediaOnly: false, fixtures: nil)
+        #expect(compatiblePlan.reply == "晚上好，有什么可以帮您？")
+        #expect(compatiblePlan.steps.isEmpty)
+
+        let cloudPlan = try await cloud.plan("晚上好", context: [], state: "", mediaOnly: false, fixtures: nil)
+        #expect(cloudPlan.reply == "好的。")
+        #expect(cloudPlan.steps.isEmpty)
+
+        // Default fixtures parameter on CompatibleBrain.plan must be nil.
+        let directBrain = try makeBrain { request in
+            let body = try decodeRequestBody(request)
+            #expect(body["tools"] == nil)
+            return (try chatResponse(content: "直接调用正常。"), 200)
+        }
+        let directPlan = try await directBrain.plan("你好", context: [], state: "", mediaOnly: false)
+        #expect(directPlan.reply == "直接调用正常。")
+        #expect(directPlan.steps.isEmpty)
+    }
+
+    @Test(arguments: [nil as [String]?, [] as [String]?])
+    func plainChatOmitsToolsAndHomeInventoryAndNeverParsesNaturalLanguageActions(fixtures: [String]?) async throws {
+        let inventoryState = "全局媒体键，播放状态未知 · 家庭别名 灯「客厅吸顶灯」、开关「主卧墙开」"
+        let brain = try makeBrain(model: "qwen3:8b") { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.absoluteString == "http://127.0.0.1:11434/v1/chat/completions")
+            let body = try decodeRequestBody(request)
+            #expect(body["model"] as? String == "qwen3:8b")
+            #expect(body["stream"] as? Bool == false)
+            #expect(body["tools"] == nil)
+            #expect(body["tool_choice"] == nil)
+
+            let rawText = String(decoding: try #require(request.httpBody), as: UTF8.self)
+            #expect(!rawText.contains("客厅吸顶灯"))
+            #expect(!rawText.contains("主卧墙开"))
+            #expect(!rawText.contains("家庭别名"))
+
+            let messages = try #require(body["messages"] as? [JSONObject])
+            #expect(messages.count == 2)
+            #expect(messages[0]["role"] as? String == "system")
+            #expect(messages[1]["role"] as? String == "user")
+            let userContent = try #require(messages[1]["content"] as? String)
+            #expect(userContent.contains("今天天气不错"))
+            #expect(userContent.contains("帮我把灯打开"))
+
+            // Even if a model outputs action-like prose or JSON text, it must stay plain text with empty steps.
+            return (try chatResponse(
+                content: "第一行：{\"action\":\"homeOn\",\"text\":\"客厅吸顶灯\"}\n第二行：当前仅支持聊天。",
+                toolCalls: []
+            ), 200)
+        }
+
+        let plan = try await brain.plan(
+            "帮我把灯打开",
+            context: ["今天天气不错 → 是啊，很适合出门散步"],
+            state: inventoryState,
+            mediaOnly: false,
+            fixtures: fixtures
+        )
+        #expect(plan.steps.isEmpty)
+        #expect(!plan.reply.contains("\n"))
+        #expect(plan.reply.contains("当前仅支持聊天"))
+        _ = try plan.checked(mediaOnly: false, desktop: false)
+    }
+
+    @Test func plainChatHandlesNullOrMissingToolCallsAndLongReply() async throws {
+        let longText = String(repeating: "中文回复内容", count: 40) // 240 chars > 180
+        for toolCalls in [nil as Any?, NSNull() as Any?, [] as Any?] {
+            let responseData = try chatResponse(content: "  \(longText)\r\n\t ", toolCalls: toolCalls)
+            let brain = try makeBrain { _ in (responseData, 200) }
+            let plan = try await brain.plan("给我讲讲太阳系", context: [], state: "", mediaOnly: false)
+            #expect(plan.steps.isEmpty)
+            #expect(plan.reply.count <= 180)
+            #expect(plan.reply.hasSuffix("…"))
+            _ = try plan.checked(mediaOnly: false, desktop: false)
+        }
+    }
+
+    @Test(arguments: ["tool_calls", "stop"])
+    func readOnlyStatusQuerySupportsOpenAIAndOllamaFinishReasons(finishReason: String) async throws {
+        let brain = try makeBrain(address: "https://example.org/v1", model: "llama-3.3", key: "secret-key") { request in
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer secret-key")
+            let body = try decodeRequestBody(request)
+            #expect(body["stream"] as? Bool == false)
+            #expect(body["tool_choice"] as? String == "auto")
+
+            let tools = try #require(body["tools"] as? [JSONObject])
+            #expect(tools.count == 1)
+            #expect(tools[0]["type"] as? String == "function")
+            let function = try #require(tools[0]["function"] as? JSONObject)
+            #expect(function["name"] as? String == CompatibleBrain.statusToolName)
+            let params = try #require(function["parameters"] as? JSONObject)
+            #expect(params["additionalProperties"] as? Bool == false)
+            #expect(params["required"] as? [String] == ["names"])
+            let props = try #require(params["properties"] as? JSONObject)
+            let namesProp = try #require(props["names"] as? JSONObject)
+            #expect(namesProp["type"] as? String == "array")
+            let items = try #require(namesProp["items"] as? JSONObject)
+            #expect(items["enum"] as? [String] == ["客厅灯", "厨房灯"])
+
+            // Unlisted fixtures from state must never leak into the request.
+            let rawText = String(decoding: try #require(request.httpBody), as: UTF8.self)
+            #expect(!rawText.contains("卧室秘密灯"))
+
+            let contentValue: Any = finishReason == "tool_calls" ? NSNull() : ""
+            let call = functionToolCall(arguments: #"{"names":["客厅灯","厨房灯"]}"#)
+            return (try chatResponse(content: contentValue, finishReason: finishReason, toolCalls: [call]), 200)
+        }
+
+        let plan = try await brain.plan(
+            "客厅灯和厨房灯开着吗？",
+            context: [],
+            state: "家庭别名 灯「卧室秘密灯」、灯「客厅灯」可开关、查询、调光",
+            mediaOnly: false,
+            fixtures: ["客厅灯", "客厅灯", "厨房灯"]
+        )
+        #expect(plan.steps == [
+            ToolCall(.homeStatus, text: "客厅灯"),
+            ToolCall(.homeStatus, text: "厨房灯")
+        ])
+        #expect(!plan.reply.isEmpty)
+        #expect(plan.reply.count <= 180)
+        _ = try plan.checked(mediaOnly: false, desktop: false)
+    }
+
+    @Test func readOnlyQueryPreservesAssistantTextWhenProvidedAndAllowsPlainTextClarification() async throws {
+        let withTextBrain = try makeBrain { _ in
+            let call = functionToolCall(arguments: #"{"names":["客厅灯"]}"#)
+            return (try chatResponse(content: "好，我查一下\n客厅灯。", finishReason: "stop", toolCalls: [call]), 200)
+        }
+        let queried = try await withTextBrain.plan("客厅灯亮着吗", context: [], state: "", mediaOnly: false, fixtures: ["客厅灯"])
+        #expect(queried.reply == "好，我查一下 客厅灯。")
+        #expect(queried.steps == [ToolCall(.homeStatus, text: "客厅灯")])
+
+        let clarifyBrain = try makeBrain { _ in
+            (try chatResponse(content: "当前仅支持查询灯光状态，无法帮你关灯。"), 200)
+        }
+        let clarified = try await clarifyBrain.plan("把客厅灯关了", context: [], state: "", mediaOnly: false, fixtures: ["客厅灯"])
+        #expect(clarified.steps.isEmpty)
+        #expect(clarified.reply == "当前仅支持查询灯光状态，无法帮你关灯。")
+    }
+
+    @Test func mediaOnlyIsRejectedWithoutCallingNetwork() async throws {
+        let brain = try makeBrain { _ in
+            Issue.record("mediaOnly 请求不应发往兼容模型")
+            return (Data(), 200)
+        }
+        await #expect(throws: Problem.self) {
+            try await brain.plan("暂停", context: [], state: "", mediaOnly: true, fixtures: nil)
+        }
+        await #expect(throws: Problem.self) {
+            try await brain.plan("客厅灯开着吗", context: [], state: "", mediaOnly: true, fixtures: ["客厅灯"])
+        }
+    }
+
+    @Test func rejectsWriteToolsUnknownToolsMultipleCallsAndToolCallsInPlainChat() async throws {
+        let fixtures = ["客厅灯", "厨房灯"]
+        let badPayloads: [Data] = [
+            // Write / unknown tools
+            try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [
+                functionToolCall(name: "homeOn", arguments: #"{"names":["客厅灯"]}"#)
+            ]),
+            try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [
+                functionToolCall(name: "homeOff", arguments: #"{"text":"客厅灯"}"#)
+            ]),
+            try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [
+                functionToolCall(name: "home_plan", arguments: #"{"reply":"好","steps":[{"action":"homeOn","value":0,"text":"客厅灯"}]}"#)
+            ]),
+            try chatResponse(content: NSNull(), finishReason: "stop", toolCalls: [
+                functionToolCall(name: "shell", arguments: #"{"cmd":"rm -rf"}"#)
+            ]),
+            // Extra unauthorized argument on status tool
+            try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [
+                functionToolCall(arguments: #"{"names":["客厅灯"],"action":"homeOff"}"#)
+            ]),
+            try chatResponse(content: NSNull(), finishReason: "stop", toolCalls: [
+                functionToolCall(arguments: #"{"names":["客厅灯"],"brightness":80}"#)
+            ]),
+            // Multiple tool calls
+            try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [
+                functionToolCall(arguments: #"{"names":["客厅灯"]}"#, id: "call_1"),
+                functionToolCall(arguments: #"{"names":["厨房灯"]}"#, id: "call_2")
+            ]),
+            // Legacy function_call field
+            try chatResponse(content: NSNull(), finishReason: "stop", functionCall: [
+                "name": CompatibleBrain.statusToolName,
+                "arguments": #"{"names":["客厅灯"]}"#
+            ])
+        ]
+
+        for responseData in badPayloads {
+            let brain = try makeBrain { _ in (responseData, 200) }
+            await #expect(throws: Problem.self) {
+                try await brain.plan("客厅灯开着吗", context: [], state: "", mediaOnly: false, fixtures: fixtures)
+            }
+        }
+
+        // Plain chat mode must reject any tool call even if the tool name matches home_status.
+        let chatToolData = try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [
+            functionToolCall(arguments: #"{"names":["客厅灯"]}"#)
+        ])
+        let chatBrain = try makeBrain { _ in (chatToolData, 200) }
+        await #expect(throws: Problem.self) {
+            try await chatBrain.plan("客厅灯开着吗", context: [], state: "", mediaOnly: false, fixtures: nil)
+        }
+    }
+
+    @Test func rejectsOutOfScopeDuplicateEmptyOverLimitAndBadArgumentTypes() async throws {
+        let sevenFixtures = ["灯1", "灯2", "灯3", "灯4", "灯5", "灯6", "灯7"]
+        let badArguments: [Any] = [
+            #"{"names":[]}"#,
+            #"{"names":["卧室灯"]}"#,
+            #"{"names":["灯1 "]}"#,
+            #"{"names":["「灯1」"]}"#,
+            #"{"names":["灯1","灯1"]}"#,
+            #"{"names":["灯1","灯2","灯3","灯4","灯5","灯6","灯7"]}"#,
+            #"{"names":[123]}"#,
+            #"{"names":[null]}"#,
+            #"{"names":"灯1"}"#,
+            #"{}"#,
+            #"not-json"#,
+            #"{"names":["灯1"]"#,
+            ["names": ["灯1"]] // JSON object instead of JSON string
+        ]
+
+        for arguments in badArguments {
+            let data = try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [
+                functionToolCall(arguments: arguments)
+            ])
+            let brain = try makeBrain { _ in (data, 200) }
+            await #expect(throws: Problem.self) {
+                try await brain.plan("查灯", context: [], state: "", mediaOnly: false, fixtures: sevenFixtures)
+            }
+        }
+
+        // Invalid fixtures input must be rejected before making a network call.
+        let noNetBrain = try makeBrain { _ in
+            Issue.record("非法 fixtures 不应触发网络请求")
+            return (Data(), 200)
+        }
+        for invalidFixtures in [[""], ["  "], ["客厅灯\n"], [" 客厅灯"]] {
+            await #expect(throws: Problem.self) {
+                try await noNetBrain.plan("查灯", context: [], state: "", mediaOnly: false, fixtures: invalidFixtures)
+            }
+        }
+    }
+
+    @Test func rejectsTruncatedMalformedNonUniqueAndProtocolMismatchedResponses() async throws {
+        let statusCall = functionToolCall(arguments: #"{"names":["客厅灯"]}"#)
+        let invalidResponses: [Data] = [
+            // Truncated plain text and truncated tool call
+            try chatResponse(content: "客厅灯目前可能", finishReason: "length"),
+            try chatResponse(content: NSNull(), finishReason: "length", toolCalls: [statusCall]),
+            // Content filter, missing, null, or unknown finish reason
+            try chatResponse(content: "被过滤", finishReason: "content_filter"),
+            try chatResponse(content: "未完成", finishReason: nil),
+            try chatResponse(content: "未完成", finishReason: NSNull()),
+            try chatResponse(content: "未知原因", finishReason: "other"),
+            // Mismatched finish_reason: tool_calls without any tool_calls
+            try chatResponse(content: "纯文本", finishReason: "tool_calls", toolCalls: nil),
+            try chatResponse(content: "纯文本", finishReason: "tool_calls", toolCalls: []),
+            // Non-unique choices / empty choices
+            try chatResponse(content: "回复一", extraChoice: ["index": 1, "finish_reason": "stop", "message": ["role": "assistant", "content": "回复二"]]),
+            Data(#"{"choices":[]}"#.utf8),
+            Data(#"{}"#.utf8),
+            // Wrong role, refusal, empty content, control characters, bad tool type
+            try chatResponse(content: "伪造", role: "user"),
+            try chatResponse(content: "伪造", role: "tool"),
+            try chatResponse(content: "正常", refusal: "我拒绝回答"),
+            try chatResponse(content: "   \n  "),
+            try chatResponse(content: NSNull()),
+            try chatResponse(content: "含非法字符\u{0000}内容"),
+            try chatResponse(content: ["unexpected"]),
+            try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [
+                functionToolCall(arguments: #"{"names":["客厅灯"]}"#, type: "custom")
+            ]),
+            // Streaming SSE payload instead of non-streaming JSON
+            Data("data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n".utf8),
+            // Oversized response > 256 KB
+            Data(repeating: UInt8(ascii: " "), count: 262_145)
+        ]
+
+        for data in invalidResponses {
+            let brain = try makeBrain { _ in (data, 200) }
+            await #expect(throws: Problem.self) {
+                try await brain.plan("客厅灯开着吗", context: [], state: "", mediaOnly: false, fixtures: ["客厅灯"])
+            }
+        }
+    }
+
+    @Test func redactsProviderErrorsAndUnexpectedTransportErrors() async throws {
+        // HTTP 200 with embedded error object
+        let embeddedError = Data(#"{"error":{"message":"SECRET_PROVIDER_TRACE_123"}}"#.utf8)
+        let embeddedBrain = try makeBrain { _ in (embeddedError, 200) }
+        do {
+            _ = try await embeddedBrain.plan("你好", context: [], state: "", mediaOnly: false)
+            Issue.record("包含 error 字段的响应不应成功")
+        } catch {
+            #expect(!error.localizedDescription.contains("SECRET_PROVIDER_TRACE_123"))
+        }
+
+        // Non-200 HTTP error with sensitive body
+        let httpErrorBrain = try makeBrain { _ in (Data("SENSITIVE_TOKEN_LEAK".utf8), 500) }
+        do {
+            _ = try await httpErrorBrain.plan("你好", context: [], state: "", mediaOnly: false)
+            Issue.record("HTTP 500 不应成功")
+        } catch {
+            #expect(error.localizedDescription.contains("500"))
+            #expect(!error.localizedDescription.contains("SENSITIVE_TOKEN_LEAK"))
+        }
+
+        // Unexpected custom transport error with sensitive details
+        struct SecretTransportError: LocalizedError {
+            var errorDescription: String? { "INTERNAL_RAW_SOCKET_SECRET" }
+        }
+        let customErrBrain = try makeBrain { _ in throw SecretTransportError() }
+        do {
+            _ = try await customErrBrain.plan("你好", context: [], state: "", mediaOnly: false)
+            Issue.record("底层传输异常不应成功")
+        } catch {
+            #expect(!error.localizedDescription.contains("INTERNAL_RAW_SOCKET_SECRET"))
+        }
+    }
+
+    @Test func probeSendsSyntheticChatWithoutContextOrToolsAndReturnsShortChineseResult() async throws {
+        let brain = try makeBrain(model: "qwen3:4b") { request in
+            let body = try decodeRequestBody(request)
+            #expect(body["model"] as? String == "qwen3:4b")
+            #expect(body["stream"] as? Bool == false)
+            #expect(body["tools"] == nil)
+            #expect(body["tool_choice"] == nil)
+            let messages = try #require(body["messages"] as? [JSONObject])
+            #expect(messages.count == 2)
+            let userContent = try #require(messages[1]["content"] as? String)
+            #expect(!userContent.contains("最近对话"))
+            return (try chatResponse(content: "已就绪"), 200)
+        }
+
+        let summary = try await brain.probe()
+        #expect(summary.contains("对话测试通过"))
+        #expect(summary.contains("qwen3:4b"))
+        #expect(summary.contains("ms"))
+        #expect(summary.contains("已就绪"))
+
+        // Probe must fail if the backend tries to return tool calls or fails with HTTP error.
+        let toolProbeBrain = try makeBrain { _ in
+            let call = functionToolCall(arguments: #"{"names":["客厅灯"]}"#)
+            return (try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [call]), 200)
+        }
+        await #expect(throws: Problem.self) {
+            try await toolProbeBrain.probe()
+        }
+    }
+
+    @Test func cancellationPropagatesBeforeAndDuringHTTPRequest() async throws {
+        // 1. Pre-cancelled task must not touch transport.
+        let preCancelledBrain = try makeBrain { _ in
+            Issue.record("已取消的任务不应发起 HTTP 请求")
+            return (Data(), 200)
+        }
+        let preTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await preCancelledBrain.plan("你好", context: [], state: "", mediaOnly: false)
+        }
+        await #expect(throws: CancellationError.self) {
+            try await preTask.value
+        }
+
+        // 2. Cancelled mid-flight during transport (transport observes cancellation).
+        let midStarted = Signal()
+        let midCancelled = Signal()
+        let inFlightBrain = try makeBrain { _ in
+            try await withTaskCancellationHandler {
+                await midStarted.fire()
+                await midCancelled.wait()
+                try Task.checkCancellation()
+                return (try chatResponse(content: "迟到的回复"), 200)
+            } onCancel: {
+                Task { await midCancelled.fire() }
+            }
+        }
+        let midTask = Task {
+            try await inFlightBrain.plan("你好", context: [], state: "", mediaOnly: false)
+        }
+        await midStarted.wait()
+        midTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await midTask.value
+        }
+
+        // 3. Cancelled mid-flight when URLSession-style URLError(.cancelled) is thrown.
+        let urlStarted = Signal()
+        let urlCancelled = Signal()
+        let threwURLError = Signal()
+        let urlCancelledBrain = try makeBrain { _ in
+            await withTaskCancellationHandler {
+                await urlStarted.fire()
+                await urlCancelled.wait()
+            } onCancel: {
+                Task { await urlCancelled.fire() }
+            }
+            await threwURLError.fire()
+            throw URLError(.cancelled)
+        }
+        let urlTask = Task {
+            try await urlCancelledBrain.probe()
+        }
+        await urlStarted.wait()
+        urlTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await urlTask.value
+        }
+        #expect(await threwURLError.isSignaled)
+    }
+}

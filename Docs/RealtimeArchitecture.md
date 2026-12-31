@@ -1,6 +1,8 @@
 # OpenAI Realtime 实时语音与混合中枢架构设计
 
-本文档记录 `home-jarvis` 从当前「Apple 本地听写 + 单次 JSON 路由 + 系统机械 TTS」（Build 13）升级至「**OpenAI Realtime API 原生实时语音 + Mac 本地执行中枢**」混合架构（目标 Build 14）的完整方案，用于指导分阶段实施与验收。
+本文记录 `home-jarvis` 从 Apple 本地听写与系统播报（Build 13）升级至 **OpenAI Realtime API 原生实时语音 + Mac 本地执行中枢**（Build 14）的设计，以及 Build 15 的扩展。章节中的目标和验收项按当时的构建设计理解。
+
+后续版本以[本地优先与开源路线图](LocalFirstRoadmap.md)为准。原生实时语音将作为可选路径保留，与本地语音流水线共用任务调度、记忆、工具权限和执行结果核验。
 
 ## 1. 升级目标与约束
 

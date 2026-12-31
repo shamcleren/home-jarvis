@@ -43,7 +43,15 @@ final class RealtimeHub {
     private var cachedMCPServerNames = [String]()
 
     var isRealtimeReady: Bool {
-        enabled && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        enabled && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && controller?.compatibleBrain == nil
+    }
+
+    var readyModelLabel: String {
+        isRealtimeReady ? model.label : (controller?.activeModelLabel ?? "本地模式")
+    }
+
+    var turnCacheCounts: (user: Int, assistant: Int, actions: Int, usage: Int) {
+        (turnUserTranscript.count, turnAssistantTranscript.count, turnActions.count, turnUsage.count)
     }
 
     init(
@@ -82,6 +90,17 @@ final class RealtimeHub {
         self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if !isRealtimeReady {
+            prewarmTask?.cancel()
+            prewarmTask = nil
+            slowTaskToken = UUID()
+            slowTask?.cancel()
+            slowTask = nil
+            pendingAudioFrames.removeAll()
+            audioBuffered = false
+            responseInFlight = false
+            activeTurnID = nil
+            lastAudioTurnID = nil
+            clearContext()
             session?.disconnect()
             session = nil
         } else if let session {
@@ -95,8 +114,11 @@ final class RealtimeHub {
                 )
             }
         }
-        broadcast(.ready(model: isRealtimeReady ? model.label : (controller?.brain?.model.label ?? "本地模式"),
-                         realtimeEnabled: isRealtimeReady))
+        broadcast(.ready(model: readyModelLabel, realtimeEnabled: isRealtimeReady))
+    }
+
+    func notifyModelChanged() {
+        broadcast(.ready(model: readyModelLabel, realtimeEnabled: isRealtimeReady))
     }
 
     func refreshSessionConfig() {
@@ -111,6 +133,11 @@ final class RealtimeHub {
 
     func clearContext() {
         session?.clearSummaries()
+        turnUserTranscript.removeAll()
+        turnAssistantTranscript.removeAll()
+        turnActions.removeAll()
+        turnUsage.removeAll()
+        completedTurnOrder.removeAll()
     }
 
     func stopAll() {
@@ -132,8 +159,7 @@ final class RealtimeHub {
         links[link.id] = link
         controller?.showCode = false
         controller?.lastPhoneContact = Date()
-        let label = isRealtimeReady ? model.label : (controller?.brain?.model.label ?? "本地模式")
-        link.send(.ready(model: label, realtimeEnabled: isRealtimeReady))
+        link.send(.ready(model: readyModelLabel, realtimeEnabled: isRealtimeReady))
         triggerBackgroundPrewarm()
 
         for await frame in link.incoming {
@@ -527,7 +553,9 @@ final class RealtimeHub {
                     triggerBackgroundPrewarm()
                 }
             } else {
-                let msg = "请在 Mac 大脑设置中启用实时语音并配置 OpenAI Key"
+                let msg = controller?.compatibleBrain != nil
+                    ? "当前使用兼容模型，暂不支持原生实时语音，请使用文字输入"
+                    : "请在 Mac 大脑设置中启用实时语音并配置 OpenAI Key"
                 link.send(.error(message: msg))
                 finishTurnWithError(turnID: turnID, message: msg, to: link)
             }
@@ -587,13 +615,13 @@ final class RealtimeHub {
             }
             activeTurnID = turnID
             activeTurnSourceLink = link.id
-            turnUserTranscript[turnID] = trimmed
-            turnAssistantTranscript[turnID] = ""
-            turnActions[turnID] = []
-            turnUsage[turnID] = []
-            controller?.beginRealtimeTurn(id: turnID, request: trimmed, stage: "我想想…", activity: .thinking)
 
             if isRealtimeReady {
+                turnUserTranscript[turnID] = trimmed
+                turnAssistantTranscript[turnID] = ""
+                turnActions[turnID] = []
+                turnUsage[turnID] = []
+                controller?.beginRealtimeTurn(id: turnID, request: trimmed, stage: "我想想…", activity: .thinking)
                 responseInFlight = true
                 link.send(.toolStatus(turnID: turnID, label: "我想想…", activity: .thinking, completed: false, observing: nil))
                 do {
@@ -601,11 +629,12 @@ final class RealtimeHub {
                     try await s.sendUserText(trimmed, createResponse: true)
                 } catch {
                     responseInFlight = false
+                    removeTurnCache(for: turnID)
                     // Fallback seamlessly to existing CloudBrain / local pipeline on Realtime error.
-                    await runFallbackTextTurn(turnID: turnID, text: trimmed, link: link)
+                    await runFallbackTextTurn(turnID: turnID, text: trimmed, link: link, finishRealtimeTurn: true)
                 }
             } else {
-                await runFallbackTextTurn(turnID: turnID, text: trimmed, link: link)
+                await runFallbackTextTurn(turnID: turnID, text: trimmed, link: link, finishRealtimeTurn: false)
             }
 
         case .confirm(let id):
@@ -625,7 +654,7 @@ final class RealtimeHub {
         }
     }
 
-    private func runFallbackTextTurn(turnID: UUID, text: String, link: RealtimeLink) async {
+    private func runFallbackTextTurn(turnID: UUID, text: String, link: RealtimeLink, finishRealtimeTurn: Bool) async {
         guard let controller else { return }
         let reply = await controller.handle(.text(text), progress: { update in
             link.send(.toolStatus(
@@ -643,7 +672,9 @@ final class RealtimeHub {
             link.send(.phoneScene(name: scene))
         }
         if activeTurnID == turnID { activeTurnID = nil }
-        controller.finishRealtimeTurn(id: turnID, feedback: reply, fromPhone: true)
+        if finishRealtimeTurn {
+            controller.finishRealtimeTurn(id: turnID, feedback: reply, fromPhone: true)
+        }
         link.send(.turnDone(turnID: turnID, feedback: reply))
     }
 
@@ -798,20 +829,24 @@ final class RealtimeHub {
         pruneTurnCache(keepingLatest: turnID)
     }
 
+    private func removeTurnCache(for turnID: UUID) {
+        turnUserTranscript.removeValue(forKey: turnID)
+        turnAssistantTranscript.removeValue(forKey: turnID)
+        turnActions.removeValue(forKey: turnID)
+        turnUsage.removeValue(forKey: turnID)
+    }
+
     private func pruneTurnCache(keepingLatest turnID: UUID) {
         completedTurnOrder.append(turnID)
         while completedTurnOrder.count > 6 {
             let stale = completedTurnOrder.removeFirst()
             if stale == activeTurnID || stale == lastAudioTurnID { continue }
-            turnUserTranscript.removeValue(forKey: stale)
-            turnAssistantTranscript.removeValue(forKey: stale)
-            turnActions.removeValue(forKey: stale)
-            turnUsage.removeValue(forKey: stale)
+            removeTurnCache(for: stale)
         }
     }
 
     private func finishTurnWithError(turnID: UUID, message: String, to link: RealtimeLink) {
-        let fb = Feedback(message, answer: message, provider: model.label, warning: true)
+        let fb = Feedback(message, answer: message, provider: readyModelLabel, warning: true)
         controller?.finishRealtimeTurn(id: turnID, feedback: fb, fromPhone: true)
         link.send(.turnDone(turnID: turnID, feedback: fb))
         if activeTurnID == turnID { activeTurnID = nil }

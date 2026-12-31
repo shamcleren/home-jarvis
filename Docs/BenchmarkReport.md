@@ -2,6 +2,25 @@
 
 本报告记录 **HomeJarvis（纯自研 Swift 6，Build 15）** 在 Mac mini 真机环境下的端到端基准测试方法、优化前后实测数据，以及与公开实时 Agent 基准（MiniSkydive 技术报告 [arXiv:2612.35593](https://arxiv.org/abs/2612.35593) 所发布的 OmniInteract / Skydive-Arena / OSWorld-Verified 结果）的严谨对照分析。
 
+## GPT 与本地模型对照（独立文字评测，待实测）
+
+以当前使用的 GPT 文字模型为对照，保留当次结果，以后仅重跑候选模型。使用 [文字评测脚本](../Scripts/model_benchmark.py) 从仓库根目录运行，依赖 Python 3.9+ 标准库。双方必须支持 `/v1/chat/completions`。这项测试固定提示和输出格式，不经过应用的厂商适配器，不读取个人配置，不连接 HA 或执行模型提议的动作。
+
+```sh
+# 先指定实际可用的模型 ID；本机服务默认 127.0.0.1:11434，可用 --port 更换端口
+python3 Scripts/model_benchmark.py run local "${LOCAL_MODEL:?}" --repeat 3
+# 仅在同意费用后运行：使用环境变量 OPENAI_API_KEY，3 轮最多 30 次请求，独立于应用预算
+python3 Scripts/model_benchmark.py run gpt "${GPT_MODEL:?}" --repeat 3 --allow-paid
+# 将两次输出的 results.json 路径分别赋给 GPT_REPORT 和 LOCAL_REPORT
+python3 Scripts/model_benchmark.py compare "${GPT_REPORT:?}" "${LOCAL_REPORT:?}"
+```
+
+每次运行新建 `Docs/Evidence/<UTC 时间戳>-<来源>/results.json`。本机端口不保证后端不会转发到云端，离线实验前需自行确认。只用合成中文任务，覆盖查询、追问、否定、取消、改口、未知设备和多步规划；包含写动作的题目仅用于检查模型提议，不代表产品已开放写权限。
+
+- 逐题比较有序动作列表，格式错误计失败；`unexpectedActionCases` 统计有效列表中出现额外非查询动作的样本数，必须与错误数一起看。后端不可用或 HTTP 错误会中止并保留已测样本。对比拒绝不完整或不同矩阵的报告。
+- P50/P95 只统计格式有效的完整文字响应，包含网络开销；不是首包音频延迟。保存后端返回的总 Token 数（若有），不推算未知价格。复测时另记模型快照、量化、运行时、硬件和预热状态。
+- 先逐项查看双方失败案例，再比较正确率与延迟。单轮 10 题只用于初筛；不能据此认定模型全面领先，也不自动更改默认模型。生产适配器、实际语音和打断需另行验收。
+
 ---
 
 ## 1. 测试环境与口径说明

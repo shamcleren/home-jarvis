@@ -127,7 +127,26 @@ final class Controller {
     }
 
     private(set) var brain: CloudBrain?
+    private(set) var compatibleBrain: CompatibleBrain?
     private(set) var cloudVision = false
+
+    var activeModelLabel: String {
+        compatibleBrain?.model ?? brain?.model.label ?? "本地模式"
+    }
+
+    var providerLabel: String {
+        if let compatibleBrain { return compatibleBrain.model }
+        if realtimeEnabled {
+            let visualSuffix = cloudVision && brain != nil
+                ? " + " + (brain!.visualModel.label.split(separator:" ").last.map(String.init) ?? "")
+                : ""
+            return realtimeModel.label + visualSuffix
+        }
+        guard let brain else { return "本地模式" }
+        let suffix = brain.model == brain.visualModel || !cloudVision ? "" :
+            " + " + (brain.visualModel.label.split(separator:" ").last.map(String.init) ?? "")
+        return brain.model.label + suffix
+    }
     private var conversations = [Channel: [String]]()
     private enum Channel { case native, shortcuts }
     private var lastTurn = [Channel:ContinuousClock.Instant]()
@@ -211,12 +230,40 @@ final class Controller {
         start(host,show:true,rotate:true)
     }
 
+    private func clearBrainSessionState() {
+        generation = UUID()
+        pending = nil
+        job?.cancel()
+        server.stop()
+        watch.stop()
+        conversations.removeAll()
+        lastTurn.removeAll()
+        lastWasHomeQuery = false
+        realtimeHub.clearContext()
+    }
+
     func restoreBrain(defaults: UserDefaults = .standard) {
         guard !restored else { return }
         restored = true
         userDefaults = defaults
         movieFullScreen = defaults.object(forKey:"jarvis.movieFullScreen") as? Bool ?? true
         automatic = defaults.object(forKey:"jarvis.autoDesktop") as? Bool ?? true
+        if CompatibleSettings.enabled(in: defaults) {
+            desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? false
+            do {
+                let service = try CompatibleSettings.restore(from: defaults)
+                configureCompatible(service)
+            } catch {
+                clearBrainSessionState()
+                brain = nil
+                compatibleBrain = nil
+                cloudVision = false
+                realtimeEnabled = false
+                realtimeHub.configure(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
+                status = "兼容服务配置无效，未回落云端：" + error.localizedDescription
+            }
+            return
+        }
         let selection = BrainSettings.selection(defaults)
         desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? (selection != nil)
         if let (model,visual) = selection {
@@ -232,17 +279,26 @@ final class Controller {
 
     func configureRealtime(enabled: Bool, model: RealtimeModel, voice: RealtimeVoice, apiKey: String) {
         let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        realtimeEnabled = enabled && hasKey
+        realtimeEnabled = enabled && hasKey && compatibleBrain == nil
         realtimeModel = model
         realtimeVoice = voice
-        realtimeHub.configure(enabled: realtimeEnabled, model: model, voice: voice, apiKey: apiKey)
+        realtimeHub.configure(enabled: realtimeEnabled, model: model, voice: voice,
+                              apiKey: realtimeEnabled ? apiKey : "")
+    }
+
+    func configureCompatible(_ service: CompatibleBrain) {
+        clearBrainSessionState()
+        brain = nil
+        compatibleBrain = service
+        cloudVision = false
+        realtimeEnabled = false
+        realtimeHub.configure(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
+        status = "已选择 " + service.model
     }
 
     func configure(_ service: CloudBrain?, vision: Bool) {
-        generation = UUID()
-        pending = nil
-        server.stop()
-        conversations.removeAll()
+        clearBrainSessionState()
+        compatibleBrain = nil
         brain = service
         if service != nil {
             if let userDefaults, userDefaults.object(forKey:"jarvis.desktop") == nil { desktopEnabled = true }
@@ -250,6 +306,7 @@ final class Controller {
         } else { cloudVision = false }
         status = service.map { "已选择 " + $0.model.label } ?? "本地模式"
         realtimeHub.refreshSessionConfig()
+        realtimeHub.notifyModelChanged()
     }
 
     func shortcutCommand(_ text: String) async -> String {
@@ -519,7 +576,7 @@ final class Controller {
         var transcript: String?
         var confidence: String?
         var actions = [String]()
-        let provider = brain?.model.label ?? "本地模式"
+        let provider = (shortcut && brain == nil) ? "本地模式" : activeModelLabel
         var stage = ""
         var activity = JarvisActivity.acting
         var observing: String?
@@ -548,7 +605,7 @@ final class Controller {
             }
         }
         defer { pulse.cancel() }
-        if brain == nil { reportStep("我来看看…") }
+        if brain == nil && (compatibleBrain == nil || shortcut) { reportStep("我来看看…") }
         func reply(_ answer: String, warning: Bool = false) -> Feedback {
             let details = ([answer] + actions).joined(separator: "\n")
             status = receipt + details
@@ -558,6 +615,24 @@ final class Controller {
             history.update(response)
             onFeedback?(response)
             return response
+        }
+        func readHomeStatuses(_ items: [HomeOperation], targets: HomeTargets?, sentence: String) async throws -> Feedback {
+            guard let hub else { throw Problem.message("请在「米家」中连接 Home Assistant") }
+            let names = items.map { targets?.displayName($0.device) ?? $0.device.name }
+            let subject = names.count > 2 ? "这几台设备" : names.joined(separator:"和")
+            reportStep("我查一下" + subject + "的状态…",activity:.looking)
+            let results = try await hub.readStatuses(items.map(\.device))
+            guard session == generation else { return Feedback("已停止",warning:true) }
+            for result in results { reportStep(result,true) }
+            // Retain referents only, never HA identifiers, addresses or physical state.
+            remember(sentence + " → 已查询" + items.map { $0.device.name }.joined(separator:"、"),channel:channel,homeQuery:true)
+            let answers = zip(items,results).map { item, result in
+                let name = targets?.displayName(item.device) ?? item.device.name
+                if result == item.device.name + "已开" { return name + "开着呢。" }
+                if result == item.device.name + "已关" { return name + "现在是关着的。" }
+                return result + "。"
+            }
+            return reply(answers.joined())
         }
         func executeHome(_ home:HomeApproval) async throws -> Feedback {
             guard ContinuousClock.now < home.expires, let hub,
@@ -667,13 +742,55 @@ final class Controller {
                     return reply("没有听清，请重说")
                 }
                 guard sentence.count <= 240 else { return reply("请用 240 字以内的短句") }
-                expandThisTurn = !shortcut && desktopEnabled && automatic && Media.shouldExpand(sentence,enabled:movieFullScreen)
-                if !shortcut, desktopEnabled, cloudVision, live.opened == nil, LiveSpeech.refersToScreen(sentence),
+                expandThisTurn = !shortcut && compatibleBrain == nil && desktopEnabled && automatic && Media.shouldExpand(sentence,enabled:movieFullScreen)
+                if !shortcut, compatibleBrain == nil, desktopEnabled, cloudVision, live.opened == nil, LiveSpeech.refersToScreen(sentence),
                    let foreground, foreground.processIdentifier != getpid() {
                     guard foreground.isActive, WindowWatch.allowed(foreground) else {
                         throw Problem.message("当前窗口已切换或受保护，请重新选择窗口")
                     }
                     target = foreground
+                }
+                if !shortcut, let compatibleBrain {
+                    guard !Self.veto(sentence) else {
+                        conversations[channel] = nil
+                        if channel == .native { lastWasHomeQuery = false }
+                        return reply("好的，保持不变。")
+                    }
+                    let previous = recent(channel)
+                    let readOnlyBindings = bindings.filter { !$0.isScene && $0.phoneName == nil }
+                    let targets = try HomeTargets(sentence, bindings: readOnlyBindings, rooms: rooms,
+                        afterQuery: lastWasHomeQuery && !previous.isEmpty)
+                    let thought: String
+                    if targets.statusFollowUp, let name = targets.allowedNames?.first {
+                        thought = "好，我也看看" + name + "…"
+                    } else {
+                        thought = thinkingPhrase()
+                    }
+                    reportStep(thought, activity: .thinking)
+                    let fixtures = targets.allowedNames
+                    let state: String
+                    if let fixtures, !fixtures.isEmpty {
+                        state = "仅支持对话与只读状态查询，可查询目标：" + fixtures.map { "「\($0)」" }.joined(separator: "、")
+                    } else {
+                        state = "仅支持纯文字对话"
+                    }
+                    let proposal = try await planText(using: compatibleBrain, text: targets.current,
+                        context: previous, state: state, mediaOnly: false, fixtures: fixtures)
+                    guard generation == session else { return Feedback("已停止", warning: true) }
+                    let plan = try targets.resolve(proposal).checked(mediaOnly: false, desktop: false)
+                    if plan.steps.isEmpty {
+                        remember(sentence + " → " + plan.reply, channel: channel)
+                        return reply(plan.reply)
+                    }
+                    guard let allowed = fixtures, !allowed.isEmpty,
+                          plan.steps.allSatisfy({ $0.action == .homeStatus }) else {
+                        throw Problem.message("当前兼容模型仅支持纯对话和明确设备的只读状态查询，未执行操作")
+                    }
+                    let items = try plan.steps.map { try HomeOperation($0, bindings: readOnlyBindings) }
+                    guard items.allSatisfy({ !$0.device.isScene && $0.device.phoneName == nil }) else {
+                        throw Problem.message("当前兼容模型仅支持只读状态查询，不支持场景或快捷指令")
+                    }
+                    return try await readHomeStatuses(items, targets: targets, sentence: sentence)
                 }
                 if let brain {
                     guard !Self.veto(sentence) else {
@@ -701,8 +818,9 @@ final class Controller {
                         state = targets.focused ? targets.context : state + targets.context
                     }
                     if let opened = live.opened { state += " · 已提前打开" + (opened.localizedName ?? "播放器") + "，仍需返回完整动作" }
-                    let proposal = try await brain.plan(targets?.current ?? sentence, context:previous, state:state,
-                                                    mediaOnly:shortcut,fixtures:targets?.allowedNames)
+                    let proposal = try await planText(using: brain, text: targets?.current ?? sentence,
+                                                      context: previous, state: state,
+                                                      mediaOnly: shortcut, fixtures: targets?.allowedNames)
                     guard generation == session, !shortcut || shortSession == shortcutID else { return Feedback("已停止",warning:true) }
                     let plan = try (targets?.resolve(proposal) ?? proposal).checked(mediaOnly:shortcut, desktop:desktopEnabled)
                     // Resolve all named apps before starting a multi-step request.
@@ -738,21 +856,7 @@ final class Controller {
                         }
                         guard let hub else { throw Problem.message("请在「米家」中连接 Home Assistant") }
                         if step.action == .homeStatus {
-                            let names = items.map { targets?.displayName($0.device) ?? $0.device.name }
-                            let subject = names.count > 2 ? "这几台设备" : names.joined(separator:"和")
-                            reportStep("我查一下" + subject + "的状态…",activity:.looking)
-                            let results = try await hub.readStatuses(items.map(\.device))
-                            guard session == generation else { return Feedback("已停止",warning:true) }
-                            for result in results { reportStep(result,true) }
-                            // Retain referents only, never HA identifiers, addresses or physical state.
-                            remember(sentence + " → 已查询" + items.map { $0.device.name }.joined(separator:"、"),channel:channel,homeQuery:true)
-                            let answers = zip(items,results).map { item, result in
-                                let name = targets?.displayName(item.device) ?? item.device.name
-                                if result == item.device.name + "已开" { return name + "开着呢。" }
-                                if result == item.device.name + "已关" { return name + "现在是关着的。" }
-                                return result + "。"
-                            }
-                            return reply(answers.joined())
+                            return try await readHomeStatuses(items, targets: targets, sentence: sentence)
                         }
                         let approval = HomeApproval(items:items,sentence:sentence)
                         if targets?.allowsImmediateLighting(plan.steps) == true {
@@ -846,6 +950,17 @@ final class Controller {
             if generation != session || (shortcut && shortSession != shortcutID) { return Feedback("已停止",warning:true) }
             return reply((actions.isEmpty ? "" : "部分动作已完成，后续停止。") + error.localizedDescription,warning:true)
         }
+    }
+
+    private func planText(
+        using planner: any TextPlanner,
+        text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]?
+    ) async throws -> Plan {
+        try await planner.plan(text, context: context, state: state, mediaOnly: mediaOnly, fixtures: fixtures)
     }
 
     // Unambiguous vetoes are immediate and never require a cloud round trip.

@@ -124,6 +124,26 @@ import JarvisLink
     }
 }
 
+enum ConsoleCopy {
+    static func emptyHint(compatible: Bool) -> String {
+        if compatible {
+            return "当前为兼容模型文字模式（仅支持对话与已配置灯具只读查询），请在 Mac 或已配对 iPhone 上输入文字。"
+        }
+        return "输入文字，点麦克风说话，或在 iPhone 上按住说话。"
+    }
+
+    static func starterPrompts(compatible: Bool, hasCloud: Bool) -> [String] {
+        if compatible { return ["你好", "客厅灯开着吗", "今天适合散步吗"] }
+        return hasCloud ? ["打开腾讯视频", "下一首", "查看系统音量"] : ["暂停", "继续播放", "下一首"]
+    }
+
+    static func inputPlaceholder(busy: Bool, compatible: Bool) -> String {
+        if busy { return "输入更正，回车中断当前任务…" }
+        if compatible { return "输入文字对话或只读查询，例如「客厅灯开着吗」" }
+        return "说说想做什么，例如「打开腾讯视频搜索三体」"
+    }
+}
+
 private struct Console: View {
     @Bindable var model: Controller
     @State private var text = ""
@@ -132,16 +152,15 @@ private struct Console: View {
     @FocusState private var editing: Bool
 
     private var provider: String {
-        if model.realtimeEnabled {
-            let visualSuffix = model.cloudVision && model.brain != nil
-                ? " + " + (model.brain!.visualModel.label.split(separator:" ").last.map(String.init) ?? "")
-                : ""
-            return model.realtimeModel.label + visualSuffix
-        }
-        guard let brain = model.brain else { return "本地模式" }
-        let suffix = brain.model == brain.visualModel || !model.cloudVision ? "" :
-            " + " + (brain.visualModel.label.split(separator:" ").last.map(String.init) ?? "")
-        return brain.model.label + suffix
+        model.providerLabel
+    }
+
+    private var isCompatibleMode: Bool {
+        model.compatibleBrain != nil
+    }
+
+    private var starterPrompts: [String] {
+        ConsoleCopy.starterPrompts(compatible: isCompatibleMode, hasCloud: model.brain != nil)
     }
 
     var body: some View {
@@ -244,7 +263,7 @@ private struct Console: View {
                 }.buttonStyle(.plain)
                     .help("点一下开始说话，再点发送。12 秒后自动取消。")
                     .disabled(model.talk.enabled || model.microphone.preparing || (model.busy && !model.microphone.recording))
-                TextField(model.busy ? "输入更正，回车中断当前任务…" : "说说想做什么，例如「打开腾讯视频搜索三体」",text:$text,axis:.vertical)
+                TextField(ConsoleCopy.inputPlaceholder(busy: model.busy, compatible: isCompatibleMode), text: $text, axis: .vertical)
                     .textFieldStyle(.plain).lineLimit(1...3).font(.body).onSubmit(send).focused($editing)
                 Button(action:send) {
                     Image(systemName:"arrow.up.circle.fill").font(.title).foregroundStyle(.mint)
@@ -287,10 +306,10 @@ private struct Console: View {
                     VStack(spacing:12) {
                         Image(systemName:"waveform.circle.fill").font(.system(size:46)).foregroundStyle(.mint)
                         Text("家庭助手").font(.title2.bold())
-                        Text("输入文字，点麦克风说话，或在 iPhone 上按住说话。").foregroundStyle(.secondary)
+                        Text(ConsoleCopy.emptyHint(compatible: isCompatibleMode)).foregroundStyle(.secondary)
                         Button("首次设置") { model.welcomeVisible = true }
                         HStack {
-                            ForEach(model.brain == nil ? ["暂停","继续播放","下一首"] : ["打开腾讯视频","下一首","查看系统音量"],id:\.self) { line in
+                            ForEach(starterPrompts,id:\.self) { line in
                                 Button(line) { text = line; editing = true }
                             }
                         }.buttonStyle(.bordered)

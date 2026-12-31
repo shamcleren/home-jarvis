@@ -98,19 +98,36 @@ enum BrainSettings {
 }
 
 struct BrainPanel: View {
+    enum Mode: String, CaseIterable, Sendable {
+        case cloud
+        case compatible
+
+        var label: String {
+            switch self {
+            case .cloud: "云端模型"
+            case .compatible: "兼容文字模式"
+            }
+        }
+    }
+
     let controller: Controller
+    let defaults: UserDefaults
+    let credentialStore: CompatibleSettings.CredentialStore
+
     @Environment(\.dismiss) private var dismiss
-    @State private var model: CloudModel = .luna
-    @State private var visualModel: CloudModel = .terra
-    @State private var realtimeEnabled = true
-    @State private var realtimeModel: RealtimeModel = .mini
-    @State private var realtimeVoice: RealtimeVoice = .marin
+    @State private var mode: Mode
+    @State private var model: CloudModel
+    @State private var visualModel: CloudModel
+    @State private var realtimeEnabled: Bool
+    @State private var realtimeModel: RealtimeModel
+    @State private var realtimeVoice: RealtimeVoice
     @State private var key = ""
+    @State private var compatible: CompatibleSettings.Draft
     @State private var summary = ""
     @State private var testing = false
-    @State private var vision = false
-    @AppStorage("jarvis.limit.Gemini") private var geminiLimit = 0
-    @AppStorage("jarvis.limit.OpenAI") private var openAILimit = 0
+    @State private var vision: Bool
+    @AppStorage private var geminiLimit: Int
+    @AppStorage private var openAILimit: Int
 
     // Stage 7 & 8: Generic local opt-in extensions (zero hardcoded user paths)
     @State private var memberName = ""
@@ -125,6 +142,57 @@ struct BrainPanel: View {
     @State private var newMCPEndpoint = ""
     @State private var newMCPAllowTools = ""
     @State private var newMCPReadOnly = true
+
+    init(
+        controller: Controller,
+        defaults: UserDefaults = .standard,
+        credentialStore: CompatibleSettings.CredentialStore = .keychain,
+        initialMode: Mode? = nil
+    ) {
+        self.controller = controller
+        self.defaults = defaults
+        self.credentialStore = credentialStore
+
+        let savedCloud = BrainSettings.selection(defaults)
+        let resolvedModel = controller.brain?.model ?? savedCloud?.0 ?? .luna
+        let resolvedVisual = controller.brain?.visualModel ?? savedCloud?.1 ?? resolvedModel.visualDefault
+        let resolvedVision = controller.brain == nil
+            ? (defaults.object(forKey: "jarvis.cloudVision") as? Bool ?? true)
+            : controller.cloudVision
+
+        let savedCompatible = CompatibleSettings.saved(in: defaults)
+        let activeCompatible = controller.compatibleBrain
+        let compatibleActive = activeCompatible != nil || savedCompatible.enabled
+
+        let resolvedRealtimeEnabled: Bool
+        let resolvedRealtimeModel: RealtimeModel
+        let resolvedRealtimeVoice: RealtimeVoice
+        if compatibleActive {
+            resolvedRealtimeEnabled = defaults.object(forKey: BrainSettings.realtimeEnabledPreference) as? Bool ?? false
+            resolvedRealtimeModel = defaults.string(forKey: BrainSettings.realtimeModelPreference)
+                .flatMap(RealtimeModel.init(rawValue:)) ?? controller.realtimeModel
+            resolvedRealtimeVoice = defaults.string(forKey: BrainSettings.realtimeVoicePreference)
+                .flatMap(RealtimeVoice.init(rawValue:)) ?? controller.realtimeVoice
+        } else {
+            resolvedRealtimeEnabled = controller.realtimeEnabled
+            resolvedRealtimeModel = controller.realtimeModel
+            resolvedRealtimeVoice = controller.realtimeVoice
+        }
+
+        _mode = State(initialValue: initialMode ?? (compatibleActive ? .compatible : .cloud))
+        _model = State(initialValue: resolvedModel)
+        _visualModel = State(initialValue: resolvedVisual)
+        _vision = State(initialValue: resolvedVision)
+        _realtimeEnabled = State(initialValue: resolvedRealtimeEnabled)
+        _realtimeModel = State(initialValue: resolvedRealtimeModel)
+        _realtimeVoice = State(initialValue: resolvedRealtimeVoice)
+        _compatible = State(initialValue: CompatibleSettings.Draft(
+            address: activeCompatible?.endpoint.baseURL.absoluteString ?? savedCompatible.address,
+            model: activeCompatible?.model ?? savedCompatible.model
+        ))
+        _geminiLimit = AppStorage(wrappedValue: 0, "jarvis.limit.Gemini", store: defaults)
+        _openAILimit = AppStorage(wrappedValue: 0, "jarvis.limit.OpenAI", store: defaults)
+    }
 
     private func resolvedOpenAIKey() -> String {
         let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -144,17 +212,18 @@ struct BrainPanel: View {
         return BrainSettings.brain(model:model,visual:visualModel,key:value)
     }
 
-    private func apply() {
+    private func applyCloud() {
         do {
             guard !controller.busy else { throw Problem.message("请等上一条请求完成") }
             let brain = try load()
             let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
             if !entered.isEmpty { try BrainSettings.save(entered, for: model) }
-            UserDefaults.standard.set(model.rawValue, forKey: BrainSettings.preference)
-            UserDefaults.standard.set(brain.visualModel.rawValue, forKey: BrainSettings.visualPreference)
-            UserDefaults.standard.set(realtimeEnabled, forKey: BrainSettings.realtimeEnabledPreference)
-            UserDefaults.standard.set(realtimeModel.rawValue, forKey: BrainSettings.realtimeModelPreference)
-            UserDefaults.standard.set(realtimeVoice.rawValue, forKey: BrainSettings.realtimeVoicePreference)
+            CompatibleSettings.disable(in: defaults)
+            defaults.set(model.rawValue, forKey: BrainSettings.preference)
+            defaults.set(brain.visualModel.rawValue, forKey: BrainSettings.visualPreference)
+            defaults.set(realtimeEnabled, forKey: BrainSettings.realtimeEnabledPreference)
+            defaults.set(realtimeModel.rawValue, forKey: BrainSettings.realtimeModelPreference)
+            defaults.set(realtimeVoice.rawValue, forKey: BrainSettings.realtimeVoicePreference)
             controller.configure(brain, vision: vision)
             controller.configureRealtime(enabled: realtimeEnabled, model: realtimeModel, voice: realtimeVoice,
                                          apiKey: resolvedOpenAIKey())
@@ -164,7 +233,83 @@ struct BrainPanel: View {
         } catch { summary = error.localizedDescription }
     }
 
+    private func applyCompatible() {
+        do {
+            guard !controller.busy else { throw Problem.message("请等上一条请求完成") }
+            let brain = try CompatibleSettings.save(
+                address: compatible.address,
+                model: compatible.model,
+                enteredKey: compatible.key,
+                clearSavedKey: compatible.clearSavedKey,
+                in: defaults,
+                store: credentialStore
+            )
+            controller.configureCompatible(brain)
+            saveExtensions()
+            compatible.address = brain.endpoint.baseURL.absoluteString
+            compatible.model = brain.model
+            compatible.key = ""
+            compatible.clearSavedKey = false
+            dismiss()
+        } catch {
+            summary = error.localizedDescription
+        }
+    }
+
+    private func useLocalMode() {
+        CompatibleSettings.disable(in: defaults)
+        defaults.removeObject(forKey: BrainSettings.preference)
+        defaults.removeObject(forKey: BrainSettings.visualPreference)
+        defaults.set(false, forKey: BrainSettings.realtimeEnabledPreference)
+        controller.configure(nil, vision: false)
+        controller.configureRealtime(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
+        dismiss()
+    }
+
+    private func probeCompatible() {
+        testing = true
+        Task {
+            defer { testing = false }
+            do {
+                let prepared = try CompatibleSettings.prepare(
+                    address: compatible.address,
+                    model: compatible.model,
+                    enteredKey: compatible.key,
+                    clearSavedKey: compatible.clearSavedKey,
+                    in: defaults,
+                    store: credentialStore
+                )
+                summary = "正在发送合成对话试连兼容服务，不执行动作，也不发送家庭清单或截图…"
+                summary = try await prepared.brain.probe()
+            } catch {
+                summary = "兼容服务试连失败 · " + error.localizedDescription
+            }
+        }
+    }
+
+    private func discoverCompatibleModels() {
+        testing = true
+        Task {
+            defer { testing = false }
+            do {
+                let endpoint = try CompatibleEndpoint(compatible.address)
+                summary = "正在查询本机 Ollama 模型清单…"
+                let names = try await endpoint.ollamaModels()
+                compatible.applyDiscoveredModels(names)
+                if names.isEmpty {
+                    summary = "未发现本机 Ollama 模型，请先拉取模型或手动填写模型名"
+                } else {
+                    summary = "已发现 \(names.count) 个本机模型，可从下拉菜单选择或手动修改"
+                }
+            } catch {
+                compatible.discoveredModels = []
+                summary = "模型发现失败 · " + error.localizedDescription
+            }
+        }
+    }
+
     private func saveExtensions() {
+        guard defaults === UserDefaults.standard else { return }
         controller.memberName = memberName
         let dirs = vaultReadSubdirs
             .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" })
@@ -222,66 +367,180 @@ struct BrainPanel: View {
         saveExtensions()
     }
 
+    private var compatibleAddressBinding: Binding<String> {
+        Binding(
+            get: { compatible.address },
+            set: { next in
+                guard next != compatible.address else { return }
+                compatible.updateAddress(next)
+                summary = ""
+            }
+        )
+    }
+
+    private var compatibleKeyBinding: Binding<String> {
+        Binding(
+            get: { compatible.key },
+            set: { compatible.updateKey($0) }
+        )
+    }
+
+    private var compatibleSection: some View {
+        let hasSavedForCurrent = CompatibleSettings.hasSavedKey(for: compatible.address, in: defaults)
+        let reusingSavedKey = hasSavedForCurrent && !compatible.clearSavedKey
+        return GroupBox("兼容文字模式（OpenAI 兼容 / Ollama）") {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("服务基础地址").font(.callout.bold())
+                    TextField(CompatibleSettings.defaultAddress, text: compatibleAddressBinding)
+                        .textFieldStyle(.roundedBorder)
+                    Text("默认 \(CompatibleSettings.defaultAddress)。填写 API 基础地址，不要包含 /chat/completions；仅本机回环地址允许 HTTP，其他服务须用 HTTPS。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("模型名称").font(.callout.bold())
+                    HStack(spacing: 8) {
+                        TextField("手动填写模型名，例如 qwen2.5:7b", text: $compatible.model)
+                            .textFieldStyle(.roundedBorder)
+                        Button("发现本机模型") { discoverCompatibleModels() }
+                        if !compatible.discoveredModels.isEmpty {
+                            Menu("已发现 \(compatible.discoveredModels.count) 个") {
+                                ForEach(compatible.discoveredModels, id: \.self) { name in
+                                    Button(name) { compatible.model = name }
+                                }
+                            }.fixedSize()
+                        }
+                    }
+                    Text("支持手动填写任意兼容模型名；本机 Ollama 的 /v1 地址可自动读取模型清单（不发送密钥）。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("API Key（可选）").font(.callout.bold())
+                    SecureField(
+                        reusingSavedKey ? "留空沿用此地址已保存的独立密钥" : "可选 · 本机服务通常留空",
+                        text: compatibleKeyBinding
+                    ).textFieldStyle(.roundedBorder)
+                    Text("仅按当前服务地址独立存取本机钥匙串，不回退 OpenAI / Gemini 密钥或环境变量；更换地址会自动清空输入。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if reusingSavedKey {
+                        HStack {
+                            Text("此地址已在钥匙串保存独立密钥，留空将沿用。")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("清除此地址密钥", role: .destructive) {
+                                compatible.markClearSavedKey()
+                                summary = "已标记清除此地址密钥，点击「保存并启用」生效"
+                            }.controlSize(.small)
+                        }
+                    } else if hasSavedForCurrent && compatible.clearSavedKey && compatible.key.isEmpty {
+                        HStack {
+                            Text("保存时将从此地址钥匙串移除已保存密钥，改用无密钥访问。")
+                                .font(.caption).foregroundStyle(.orange)
+                            Spacer()
+                            Button("撤销") {
+                                compatible.undoClearSavedKey()
+                                summary = ""
+                            }.controlSize(.small)
+                        }
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("能力范围与数据边界").font(.callout.bold())
+                    ForEach(CompatibleSettings.disclosures, id: \.self) { line in
+                        Text("• " + line).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text("• 切换为兼容模式会保留旧版云端模型选择与厂商密钥，切回云端或本地模式时自动停用兼容服务。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
+    private var cloudSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            GroupBox("实时语音大脑（OpenAI Realtime GA）") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("启用原生 24kHz 实时语音对话", isOn: $realtimeEnabled)
+                    Picker("实时语音模型", selection: $realtimeModel) {
+                        ForEach(RealtimeModel.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }.disabled(!realtimeEnabled)
+                    Picker("语音音色", selection: $realtimeVoice) {
+                        ForEach(RealtimeVoice.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }.disabled(!realtimeEnabled)
+                    HStack {
+                        Button("试连实时语音") {
+                            testing = true
+                            Task {
+                                defer { testing = false }
+                                do {
+                                    let apiKey = resolvedOpenAIKey()
+                                    guard !apiKey.isEmpty else {
+                                        throw Problem.message("请先配置 OpenAI API Key")
+                                    }
+                                    summary = "正在测试 OpenAI Realtime GA WebSocket 握手…"
+                                    let elapsed = try await RealtimeSession.probe(
+                                        model: realtimeModel,
+                                        voice: realtimeVoice,
+                                        apiKey: apiKey
+                                    )
+                                    let comps = elapsed.components
+                                    let ms = comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000
+                                    summary = "通过 · \(ms) ms · \(realtimeModel.label) (\(realtimeVoice.rawValue)) GA 握手成功"
+                                } catch {
+                                    summary = "实时语音试连失败 · " + error.localizedDescription
+                                }
+                            }
+                        }
+                        Text("复用 OpenAI 密钥，闲置 105 秒自动休眠").font(.caption).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+            }
+
+            Picker("文字兜底与工具规划", selection: Binding(get: { model }, set: { next in
+                if next.isGoogle != model.isGoogle { key = "" }
+                if visualModel == model.visualDefault { visualModel = next.visualDefault }
+                model = next
+                summary = ""
+            })) {
+                ForEach(CloudModel.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            Picker("视觉桌面", selection: $visualModel) {
+                ForEach(model.visualOptions, id: \.self) { Text($0.label).tag($0) }
+            }.onChange(of: visualModel) { summary = "" }
+            Text("密钥框对应所选模型厂商。实时语音与 OpenAI 模型共用本机钥匙串密钥。").font(.caption)
+            SecureField("API Key · 留空使用已保存的密钥", text: $key).textFieldStyle(.roundedBorder)
+            Link("打开官方密钥管理页", destination: URL(string: model.isGoogle ?
+                "https://aistudio.google.com/apikey" : "https://platform.openai.com/api-keys")!)
+            Toggle("允许云端识别所选应用窗口", isOn: $vision)
+            Text("还需开启桌面控制。仅在看屏、定位控件时上传窗口截图。请避开敏感内容。此选择将保存在本机。").font(.caption)
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("家庭助手 · 大脑设置").font(.title2.bold())
 
-                GroupBox("实时语音大脑（OpenAI Realtime GA）") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Toggle("启用原生 24kHz 实时语音对话", isOn: $realtimeEnabled)
-                        Picker("实时语音模型", selection: $realtimeModel) {
-                            ForEach(RealtimeModel.allCases, id: \.self) { Text($0.label).tag($0) }
-                        }.disabled(!realtimeEnabled)
-                        Picker("语音音色", selection: $realtimeVoice) {
-                            ForEach(RealtimeVoice.allCases, id: \.self) { Text($0.label).tag($0) }
-                        }.disabled(!realtimeEnabled)
-                        HStack {
-                            Button("试连实时语音") {
-                                testing = true
-                                Task {
-                                    defer { testing = false }
-                                    do {
-                                        let apiKey = resolvedOpenAIKey()
-                                        guard !apiKey.isEmpty else {
-                                            throw Problem.message("请先配置 OpenAI API Key")
-                                        }
-                                        summary = "正在测试 OpenAI Realtime GA WebSocket 握手…"
-                                        let elapsed = try await RealtimeSession.probe(
-                                            model: realtimeModel,
-                                            voice: realtimeVoice,
-                                            apiKey: apiKey
-                                        )
-                                        let comps = elapsed.components
-                                        let ms = comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000
-                                        summary = "通过 · \(ms) ms · \(realtimeModel.label) (\(realtimeVoice.rawValue)) GA 握手成功"
-                                    } catch {
-                                        summary = "实时语音试连失败 · " + error.localizedDescription
-                                    }
-                                }
-                            }
-                            Text("复用 OpenAI 密钥，闲置 105 秒自动休眠").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+                Picker("大脑模式", selection: $mode) {
+                    ForEach(Mode.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: mode) {
+                    key = ""
+                    compatible.key = ""
+                    summary = ""
                 }
 
-                Picker("文字兜底与工具规划", selection: Binding(get: { model }, set: { next in
-                    if next.isGoogle != model.isGoogle { key = "" }
-                    if visualModel == model.visualDefault { visualModel = next.visualDefault }
-                    model = next
-                    summary = ""
-                })) {
-                    ForEach(CloudModel.allCases, id: \.self) { Text($0.label).tag($0) }
+                if mode == .compatible {
+                    compatibleSection
+                } else {
+                    cloudSection
                 }
-                Picker("视觉桌面", selection: $visualModel) {
-                    ForEach(model.visualOptions, id: \.self) { Text($0.label).tag($0) }
-                }.onChange(of: visualModel) { summary = "" }
-                Text("密钥框对应所选模型厂商。实时语音与 OpenAI 模型共用本机钥匙串密钥。").font(.caption)
-                SecureField("API Key · 留空使用已保存的密钥", text: $key).textFieldStyle(.roundedBorder)
-                Link("打开官方密钥管理页", destination: URL(string: model.isGoogle ?
-                    "https://aistudio.google.com/apikey" : "https://platform.openai.com/api-keys")!)
-                Toggle("允许云端识别所选应用窗口", isOn: $vision)
-                Text("还需开启桌面控制。仅在看屏、定位控件时上传窗口截图。请避开敏感内容。此选择将保存在本机。").font(.caption)
 
                 GroupBox("本机长期记忆与成员（可选）") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -364,66 +623,63 @@ struct BrainPanel: View {
                     }.padding(.top, 6)
                 }
 
-                GroupBox("本机今日用量 · 按标准价估算") {
-                    VStack(alignment:.leading,spacing:5) {
-                        ForEach(RealtimeModel.allCases, id: \.self) { item in
-                            Text(item.label + "   " + UsageMeter.shared.usage(item).summary)
-                        }
-                        ForEach(CloudModel.allCases,id: \.self) { item in
-                            Text(item.label + "   " + UsageMeter.shared.usage(item).summary)
-                        }
-                        if !UsageMeter.shared.last.isEmpty {
-                            Text(UsageMeter.shared.last).foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Text("每日 Token 上限")
-                            TextField("Gemini",value:$geminiLimit,format:.number).labelsHidden().frame(width:84).accessibilityLabel("Gemini")
-                            Text("Gemini")
-                            TextField("OpenAI",value:$openAILimit,format:.number).labelsHidden().frame(width:84).accessibilityLabel("OpenAI")
-                            Text("OpenAI")
-                        }
-                        Text("0 不限。OpenAI 限额统一覆盖文字、视觉与 Realtime 实时语音。").foregroundStyle(.secondary)
-                    }.font(.caption).frame(maxWidth:.infinity,alignment:.leading)
+                if mode == .cloud {
+                    GroupBox("本机今日用量 · 按标准价估算") {
+                        VStack(alignment:.leading,spacing:5) {
+                            ForEach(RealtimeModel.allCases, id: \.self) { item in
+                                Text(item.label + "   " + UsageMeter.shared.usage(item).summary)
+                            }
+                            ForEach(CloudModel.allCases,id: \.self) { item in
+                                Text(item.label + "   " + UsageMeter.shared.usage(item).summary)
+                            }
+                            if !UsageMeter.shared.last.isEmpty {
+                                Text(UsageMeter.shared.last).foregroundStyle(.secondary)
+                            }
+                            HStack {
+                                Text("每日 Token 上限")
+                                TextField("Gemini",value:$geminiLimit,format:.number).labelsHidden().frame(width:84).accessibilityLabel("Gemini")
+                                Text("Gemini")
+                                TextField("OpenAI",value:$openAILimit,format:.number).labelsHidden().frame(width:84).accessibilityLabel("OpenAI")
+                                Text("OpenAI")
+                            }
+                            Text("0 不限。OpenAI 限额统一覆盖文字、视觉与 Realtime 实时语音。").foregroundStyle(.secondary)
+                        }.font(.caption).frame(maxWidth:.infinity,alignment:.leading)
+                    }
                 }
                 if !summary.isEmpty { Text(summary).textSelection(.enabled) }
                 HStack {
-                    Button("使用本地模式") {
-                        UserDefaults.standard.removeObject(forKey: BrainSettings.preference)
-                        UserDefaults.standard.removeObject(forKey: BrainSettings.visualPreference)
-                        UserDefaults.standard.set(false, forKey: BrainSettings.realtimeEnabledPreference)
-                        controller.configure(nil, vision:false)
-                        controller.configureRealtime(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
-                        dismiss()
-                    }.disabled(controller.busy)
-                    Button("试连文字与视觉") {
-                        testing = true
-                        Task {
-                            defer { testing = false }
-                            do {
-                                let brain = try load()
-                                summary = "正在测试三条模拟口令，不执行动作…"
-                                summary = try await brain.checkTools()
-                                if vision {
-                                    do { summary += "\n" + (try await BrainSettings.checkVision(brain)) }
-                                    catch { summary += "\n视觉试连失败 · " + error.localizedDescription }
-                                }
-                            } catch { summary = error.localizedDescription }
+                    Button("使用本地模式") { useLocalMode() }.disabled(controller.busy)
+                    if mode == .compatible {
+                        Button("试连兼容服务") { probeCompatible() }
+                    } else {
+                        Button("试连文字与视觉") {
+                            testing = true
+                            Task {
+                                defer { testing = false }
+                                do {
+                                    let brain = try load()
+                                    summary = "正在测试三条模拟口令，不执行动作…"
+                                    summary = try await brain.checkTools()
+                                    if vision {
+                                        do { summary += "\n" + (try await BrainSettings.checkVision(brain)) }
+                                        catch { summary += "\n视觉试连失败 · " + error.localizedDescription }
+                                    }
+                                } catch { summary = error.localizedDescription }
+                            }
                         }
                     }
                     Spacer()
                     Button("取消") { dismiss() }
-                    Button("保存并启用") { apply() }.buttonStyle(.borderedProminent).disabled(controller.busy)
+                    Button("保存并启用") {
+                        if mode == .compatible { applyCompatible() }
+                        else { applyCloud() }
+                    }.buttonStyle(.borderedProminent).disabled(controller.busy)
                 }
             }.padding(24)
         }.frame(width: 580, height: 640).disabled(testing)
         .interactiveDismissDisabled(testing)
         .onAppear {
-            model = controller.brain?.model ?? .luna
-            visualModel = controller.brain?.visualModel ?? model.visualDefault
-            vision = controller.brain == nil ? (UserDefaults.standard.object(forKey:"jarvis.cloudVision") as? Bool ?? true) : controller.cloudVision
-            realtimeEnabled = controller.realtimeEnabled
-            realtimeModel = controller.realtimeModel
-            realtimeVoice = controller.realtimeVoice
+            guard defaults === UserDefaults.standard else { return }
             memberName = controller.memberName
             let vaultCfg = KnowledgeVaultConfig.load()
             vaultEnabled = vaultCfg.enabled
