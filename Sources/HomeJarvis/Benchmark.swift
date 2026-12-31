@@ -95,7 +95,7 @@ import JarvisLink
 
         client.onEvent = { event in
             switch event {
-            case .ready(let model, let enabled):
+            case .ready(let model, let enabled, _):
                 state.readyModel = model
                 state.realtimeEnabled = enabled
             case .userTranscript(_, let text, _):

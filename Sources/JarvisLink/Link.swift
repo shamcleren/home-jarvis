@@ -172,7 +172,7 @@ public enum StreamControl: Codable, Equatable, Sendable {
 
 public enum StreamEvent: Codable, Equatable, Sendable {
     case pong
-    case ready(model: String, realtimeEnabled: Bool)
+    case ready(model: String, realtimeEnabled: Bool, localVoiceEnabled: Bool = false)
     case userTranscript(turnID: UUID, text: String, isFinal: Bool)
     case assistantTranscriptDelta(turnID: UUID, delta: String)
     case assistantAudioDone(turnID: UUID)
@@ -182,6 +182,170 @@ public enum StreamEvent: Codable, Equatable, Sendable {
     case phoneScene(name: String)
     case interrupted
     case error(message: String)
+
+    private enum CodingKeys: String, CodingKey {
+        case pong
+        case ready
+        case userTranscript
+        case assistantTranscriptDelta
+        case assistantAudioDone
+        case toolStatus
+        case turnDone
+        case pending
+        case phoneScene
+        case interrupted
+        case error
+    }
+
+    private enum EmptyCodingKeys: CodingKey {}
+
+    private enum ReadyCodingKeys: String, CodingKey {
+        case model, realtimeEnabled, localVoiceEnabled
+    }
+
+    private enum UserTranscriptCodingKeys: String, CodingKey {
+        case turnID, text, isFinal
+    }
+
+    private enum AssistantDeltaCodingKeys: String, CodingKey {
+        case turnID, delta
+    }
+
+    private enum AssistantAudioDoneCodingKeys: String, CodingKey {
+        case turnID
+    }
+
+    private enum ToolStatusCodingKeys: String, CodingKey {
+        case turnID, label, activity, completed, observing
+    }
+
+    private enum TurnDoneCodingKeys: String, CodingKey {
+        case turnID, feedback
+    }
+
+    private enum PendingCodingKeys: String, CodingKey {
+        case id, summary
+    }
+
+    private enum PhoneSceneCodingKeys: String, CodingKey {
+        case name
+    }
+
+    private enum ErrorCodingKeys: String, CodingKey {
+        case message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard let key = container.allKeys.first else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Missing StreamEvent case key"))
+        }
+        switch key {
+        case .pong:
+            _ = try container.nestedContainer(keyedBy: EmptyCodingKeys.self, forKey: .pong)
+            self = .pong
+        case .ready:
+            let nested = try container.nestedContainer(keyedBy: ReadyCodingKeys.self, forKey: .ready)
+            let model = try nested.decode(String.self, forKey: .model)
+            let realtimeEnabled = try nested.decode(Bool.self, forKey: .realtimeEnabled)
+            let localVoiceEnabled = try nested.decodeIfPresent(Bool.self, forKey: .localVoiceEnabled) ?? false
+            self = .ready(model: model, realtimeEnabled: realtimeEnabled, localVoiceEnabled: localVoiceEnabled)
+        case .userTranscript:
+            let nested = try container.nestedContainer(keyedBy: UserTranscriptCodingKeys.self, forKey: .userTranscript)
+            self = .userTranscript(
+                turnID: try nested.decode(UUID.self, forKey: .turnID),
+                text: try nested.decode(String.self, forKey: .text),
+                isFinal: try nested.decode(Bool.self, forKey: .isFinal)
+            )
+        case .assistantTranscriptDelta:
+            let nested = try container.nestedContainer(keyedBy: AssistantDeltaCodingKeys.self, forKey: .assistantTranscriptDelta)
+            self = .assistantTranscriptDelta(
+                turnID: try nested.decode(UUID.self, forKey: .turnID),
+                delta: try nested.decode(String.self, forKey: .delta)
+            )
+        case .assistantAudioDone:
+            let nested = try container.nestedContainer(keyedBy: AssistantAudioDoneCodingKeys.self, forKey: .assistantAudioDone)
+            self = .assistantAudioDone(turnID: try nested.decode(UUID.self, forKey: .turnID))
+        case .toolStatus:
+            let nested = try container.nestedContainer(keyedBy: ToolStatusCodingKeys.self, forKey: .toolStatus)
+            self = .toolStatus(
+                turnID: try nested.decode(UUID.self, forKey: .turnID),
+                label: try nested.decode(String.self, forKey: .label),
+                activity: try nested.decode(JarvisActivity.self, forKey: .activity),
+                completed: try nested.decode(Bool.self, forKey: .completed),
+                observing: try nested.decodeIfPresent(String.self, forKey: .observing)
+            )
+        case .turnDone:
+            let nested = try container.nestedContainer(keyedBy: TurnDoneCodingKeys.self, forKey: .turnDone)
+            self = .turnDone(
+                turnID: try nested.decode(UUID.self, forKey: .turnID),
+                feedback: try nested.decode(Feedback.self, forKey: .feedback)
+            )
+        case .pending:
+            let nested = try container.nestedContainer(keyedBy: PendingCodingKeys.self, forKey: .pending)
+            self = .pending(
+                id: try nested.decode(UUID.self, forKey: .id),
+                summary: try nested.decode(String.self, forKey: .summary)
+            )
+        case .phoneScene:
+            let nested = try container.nestedContainer(keyedBy: PhoneSceneCodingKeys.self, forKey: .phoneScene)
+            self = .phoneScene(name: try nested.decode(String.self, forKey: .name))
+        case .interrupted:
+            _ = try container.nestedContainer(keyedBy: EmptyCodingKeys.self, forKey: .interrupted)
+            self = .interrupted
+        case .error:
+            let nested = try container.nestedContainer(keyedBy: ErrorCodingKeys.self, forKey: .error)
+            self = .error(message: try nested.decode(String.self, forKey: .message))
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .pong:
+            _ = container.nestedContainer(keyedBy: EmptyCodingKeys.self, forKey: .pong)
+        case .ready(let model, let realtimeEnabled, let localVoiceEnabled):
+            var nested = container.nestedContainer(keyedBy: ReadyCodingKeys.self, forKey: .ready)
+            try nested.encode(model, forKey: .model)
+            try nested.encode(realtimeEnabled, forKey: .realtimeEnabled)
+            try nested.encode(localVoiceEnabled, forKey: .localVoiceEnabled)
+        case .userTranscript(let turnID, let text, let isFinal):
+            var nested = container.nestedContainer(keyedBy: UserTranscriptCodingKeys.self, forKey: .userTranscript)
+            try nested.encode(turnID, forKey: .turnID)
+            try nested.encode(text, forKey: .text)
+            try nested.encode(isFinal, forKey: .isFinal)
+        case .assistantTranscriptDelta(let turnID, let delta):
+            var nested = container.nestedContainer(keyedBy: AssistantDeltaCodingKeys.self, forKey: .assistantTranscriptDelta)
+            try nested.encode(turnID, forKey: .turnID)
+            try nested.encode(delta, forKey: .delta)
+        case .assistantAudioDone(let turnID):
+            var nested = container.nestedContainer(keyedBy: AssistantAudioDoneCodingKeys.self, forKey: .assistantAudioDone)
+            try nested.encode(turnID, forKey: .turnID)
+        case .toolStatus(let turnID, let label, let activity, let completed, let observing):
+            var nested = container.nestedContainer(keyedBy: ToolStatusCodingKeys.self, forKey: .toolStatus)
+            try nested.encode(turnID, forKey: .turnID)
+            try nested.encode(label, forKey: .label)
+            try nested.encode(activity, forKey: .activity)
+            try nested.encode(completed, forKey: .completed)
+            try nested.encodeIfPresent(observing, forKey: .observing)
+        case .turnDone(let turnID, let feedback):
+            var nested = container.nestedContainer(keyedBy: TurnDoneCodingKeys.self, forKey: .turnDone)
+            try nested.encode(turnID, forKey: .turnID)
+            try nested.encode(feedback, forKey: .feedback)
+        case .pending(let id, let summary):
+            var nested = container.nestedContainer(keyedBy: PendingCodingKeys.self, forKey: .pending)
+            try nested.encode(id, forKey: .id)
+            try nested.encode(summary, forKey: .summary)
+        case .phoneScene(let name):
+            var nested = container.nestedContainer(keyedBy: PhoneSceneCodingKeys.self, forKey: .phoneScene)
+            try nested.encode(name, forKey: .name)
+        case .interrupted:
+            _ = container.nestedContainer(keyedBy: EmptyCodingKeys.self, forKey: .interrupted)
+        case .error(let message):
+            var nested = container.nestedContainer(keyedBy: ErrorCodingKeys.self, forKey: .error)
+            try nested.encode(message, forKey: .message)
+        }
+    }
 }
 
 public struct StreamFrame: Equatable, Sendable {

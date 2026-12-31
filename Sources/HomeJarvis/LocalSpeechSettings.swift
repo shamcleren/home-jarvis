@@ -309,6 +309,14 @@ enum LocalSpeechSettings {
         return stored == current
     }
 
+    static func savedDataPolicy(in defaults: UserDefaults) -> DataPolicy? {
+        defaults.string(forKey: DataPolicy.preferenceKey).flatMap(DataPolicy.init(rawValue:))
+    }
+
+    static func allowLAN(in defaults: UserDefaults) -> Bool {
+        defaults.bool(forKey: DataPolicy.allowLANPreferenceKey)
+    }
+
     static func prepareASR(
         address: String,
         model: String,
@@ -316,9 +324,16 @@ enum LocalSpeechSettings {
         clearSavedKey: Bool = false,
         in defaults: UserDefaults,
         store: CredentialStore = .keychain,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool? = nil,
         transport: CloudBrain.Transport? = nil
     ) throws -> PreparedASR {
         let endpoint = try SpeechServiceEndpoint(address)
+        let effectivePolicy = policy ?? savedDataPolicy(in: defaults)
+        let effectiveAllowLAN = allowLAN ?? Self.allowLAN(in: defaults)
+        if let effectivePolicy {
+            try endpoint.validate(against: effectivePolicy, allowLAN: effectiveAllowLAN)
+        }
         let service = asrKeychainService(for: endpoint)
         let trimmedKey = enteredKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -328,6 +343,8 @@ enum LocalSpeechSettings {
                 model: model,
                 key: trimmedKey,
                 language: defaultASRLanguage,
+                policy: effectivePolicy,
+                allowLAN: effectiveAllowLAN,
                 transport: transport
             )
             return PreparedASR(
@@ -349,6 +366,8 @@ enum LocalSpeechSettings {
                 model: model,
                 key: stored,
                 language: defaultASRLanguage,
+                policy: effectivePolicy,
+                allowLAN: effectiveAllowLAN,
                 transport: transport
             )
             return PreparedASR(
@@ -366,6 +385,8 @@ enum LocalSpeechSettings {
             model: model,
             key: "",
             language: defaultASRLanguage,
+            policy: effectivePolicy,
+            allowLAN: effectiveAllowLAN,
             transport: transport
         )
         return PreparedASR(
@@ -386,6 +407,8 @@ enum LocalSpeechSettings {
         clearSavedKey: Bool = false,
         in defaults: UserDefaults,
         store: CredentialStore = .keychain,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool? = nil,
         transport: CloudBrain.Transport? = nil
     ) throws -> OpenAICompatibleASR {
         let prepared = try prepareASR(
@@ -395,6 +418,8 @@ enum LocalSpeechSettings {
             clearSavedKey: clearSavedKey,
             in: defaults,
             store: store,
+            policy: policy,
+            allowLAN: allowLAN,
             transport: transport
         )
         if let key = prepared.keyToPersist {
@@ -413,6 +438,8 @@ enum LocalSpeechSettings {
     static func restoreASR(
         from defaults: UserDefaults,
         store: CredentialStore = .keychain,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool? = nil,
         transport: CloudBrain.Transport? = nil
     ) throws -> OpenAICompatibleASR? {
         guard asrMode(in: defaults) == .externalOpenAICompatible else {
@@ -423,6 +450,11 @@ enum LocalSpeechSettings {
             throw Problem.message("外部语音识别地址缺失，请在语音设置中重新配置")
         }
         let endpoint = try SpeechServiceEndpoint(rawAddress)
+        let effectivePolicy = policy ?? savedDataPolicy(in: defaults)
+        let effectiveAllowLAN = allowLAN ?? Self.allowLAN(in: defaults)
+        if let effectivePolicy {
+            try endpoint.validate(against: effectivePolicy, allowLAN: effectiveAllowLAN)
+        }
         guard let model = defaults.string(forKey: asrModelPreference),
               !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw Problem.message("外部语音识别模型名缺失，请在语音设置中重新配置")
@@ -442,6 +474,8 @@ enum LocalSpeechSettings {
             model: model,
             key: key,
             language: defaultASRLanguage,
+            policy: effectivePolicy,
+            allowLAN: effectiveAllowLAN,
             transport: transport
         )
     }
@@ -502,9 +536,16 @@ enum LocalSpeechSettings {
         clearSavedKey: Bool = false,
         in defaults: UserDefaults,
         store: CredentialStore = .keychain,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool? = nil,
         transport: OpenAICompatibleTTS.StreamTransport? = nil
     ) throws -> PreparedTTS {
         let endpoint = try SpeechServiceEndpoint(address)
+        let effectivePolicy = policy ?? savedDataPolicy(in: defaults)
+        let effectiveAllowLAN = allowLAN ?? Self.allowLAN(in: defaults)
+        if let effectivePolicy {
+            try endpoint.validate(against: effectivePolicy, allowLAN: effectiveAllowLAN)
+        }
         let service = ttsKeychainService(for: endpoint)
         let trimmedKey = enteredKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -516,6 +557,8 @@ enum LocalSpeechSettings {
                 speed: speed,
                 key: trimmedKey,
                 responseFormat: responseFormat,
+                policy: effectivePolicy,
+                allowLAN: effectiveAllowLAN,
                 transport: transport
             )
             return PreparedTTS(
@@ -539,6 +582,8 @@ enum LocalSpeechSettings {
                 speed: speed,
                 key: stored,
                 responseFormat: responseFormat,
+                policy: effectivePolicy,
+                allowLAN: effectiveAllowLAN,
                 transport: transport
             )
             return PreparedTTS(
@@ -558,6 +603,8 @@ enum LocalSpeechSettings {
             speed: speed,
             key: "",
             responseFormat: responseFormat,
+            policy: effectivePolicy,
+            allowLAN: effectiveAllowLAN,
             transport: transport
         )
         return PreparedTTS(
@@ -581,6 +628,8 @@ enum LocalSpeechSettings {
         clearSavedKey: Bool = false,
         in defaults: UserDefaults,
         store: CredentialStore = .keychain,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool? = nil,
         transport: OpenAICompatibleTTS.StreamTransport? = nil
     ) throws -> OpenAICompatibleTTS {
         let prepared = try prepareTTS(
@@ -593,6 +642,8 @@ enum LocalSpeechSettings {
             clearSavedKey: clearSavedKey,
             in: defaults,
             store: store,
+            policy: policy,
+            allowLAN: allowLAN,
             transport: transport
         )
         if let key = prepared.keyToPersist {
@@ -614,6 +665,8 @@ enum LocalSpeechSettings {
     static func restoreTTS(
         from defaults: UserDefaults,
         store: CredentialStore = .keychain,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool? = nil,
         transport: OpenAICompatibleTTS.StreamTransport? = nil
     ) throws -> OpenAICompatibleTTS? {
         guard ttsMode(in: defaults) == .externalOpenAICompatible else {
@@ -624,6 +677,11 @@ enum LocalSpeechSettings {
             throw Problem.message("外部语音合成地址缺失，请在语音设置中重新配置")
         }
         let endpoint = try SpeechServiceEndpoint(rawAddress)
+        let effectivePolicy = policy ?? savedDataPolicy(in: defaults)
+        let effectiveAllowLAN = allowLAN ?? Self.allowLAN(in: defaults)
+        if let effectivePolicy {
+            try endpoint.validate(against: effectivePolicy, allowLAN: effectiveAllowLAN)
+        }
         guard let model = defaults.string(forKey: ttsModelPreference),
               !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw Problem.message("外部语音合成模型名缺失，请在语音设置中重新配置")
@@ -652,6 +710,8 @@ enum LocalSpeechSettings {
             speed: storedSpeed,
             key: key,
             responseFormat: format,
+            policy: effectivePolicy,
+            allowLAN: effectiveAllowLAN,
             transport: transport
         )
     }

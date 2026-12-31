@@ -29,11 +29,13 @@ import VisionKit
     var held = false
     var stopping = false
 
-    // Realtime persistent state
+    // Realtime & local voice persistent state
     var connectionState: PersistentClient.State = .disconnected
     var activeRoute: PersistentClient.Route = .lan
     var realtimeEnabled = false
+    var localVoiceEnabled = false
     var realtimeModelName = ""
+    var errorHint: String?
     var speaking = false
     var audioLevel: Float = 0
     var voiceMuted: Bool = UserDefaults.standard.bool(forKey: "jarvis.phone.voiceMuted") {
@@ -66,14 +68,27 @@ import VisionKit
             self.connectionState = state
             if state == .connected {
                 self.wasConnected = true
+                self.errorHint = nil
                 if self.status.contains("重连") || self.status.contains("断开") || self.status.contains("连接") {
-                    self.status = "已连接 Mac，按住说话或输入文字"
+                    self.status = self.connectedStatusLine()
                 }
             } else if state == .disconnected {
                 self.wasConnected = false
+                let message = self.persistent.lastError ?? "与 Mac 断开连接，正在重连…"
                 if previouslyConnected && self.recording {
                     self.cancelRecording()
-                    self.status = self.persistent.lastError ?? "与 Mac 断开连接，正在重连…"
+                    self.errorHint = message
+                    self.status = message
+                } else if previouslyConnected && self.sending {
+                    self.commitTimeout?.cancel()
+                    self.commitTimeout = nil
+                    self.sending = false
+                    if let id = self.activeTurnID {
+                        self.history.finishTurn(id: id, feedback: Feedback(message, warning: true))
+                        self.activeTurnID = nil
+                    }
+                    self.errorHint = message
+                    self.status = message
                 }
             }
         }
@@ -99,6 +114,16 @@ import VisionKit
         } catch {
             status = "无法读取配对，请解锁手机后重新扫码"
         }
+    }
+
+    private func connectedStatusLine() -> String {
+        if realtimeEnabled {
+            return realtimeModelName.isEmpty ? "已连接 · 实时语音" : "已连接 · \(realtimeModelName)"
+        }
+        if localVoiceEnabled {
+            return realtimeModelName.isEmpty ? "已连接 · 本地语音" : "已连接 · 本地语音 · \(realtimeModelName)"
+        }
+        return "已连接 Mac，按住说话或输入文字"
     }
 
     func onSceneActive() {
@@ -190,6 +215,7 @@ import VisionKit
         held = true
         feedback = nil
         scene = nil
+        errorHint = nil
 
         guard AVAudioApplication.shared.recordPermission == .granted else {
             AVAudioApplication.requestRecordPermission { granted in
@@ -216,7 +242,13 @@ import VisionKit
         history.beginTurn(id: turnID, request: "正在听…", stage: "我在听…", activity: .listening)
         persistent.sendControl(.startTalk(turnID: turnID), queueIfConnecting: true)
         voice.startCapture()
-        status = connectionState == .connected ? "实时收音 · 松开发送，上滑取消" : "正在连接 Mac，继续说话即可…"
+        if connectionState == .connected {
+            status = (localVoiceEnabled && !realtimeEnabled)
+                ? "本地语音收音 · 松开发送，上滑取消"
+                : "实时收音 · 松开发送，上滑取消"
+        } else {
+            status = "正在连接 Mac，继续说话即可…"
+        }
 
         timeout?.cancel()
         timeout = Task { @MainActor [weak self] in
@@ -291,6 +323,7 @@ import VisionKit
 
     func sendText(_ text: String) {
         guard pairing != nil, !sending, !stopping else { return }
+        errorHint = nil
         if connectionState == .connected {
             voice.interruptPlayback()
             scene = nil
@@ -332,11 +365,19 @@ import VisionKit
         case .pong:
             break
 
-        case .ready(let model, let enabled):
+        case .ready(let model, let enabled, let localVoice):
             realtimeModelName = model
             realtimeEnabled = enabled
+            localVoiceEnabled = localVoice
+            errorHint = nil
             if !recording && !sending {
-                status = enabled ? "已连接 · \(model)" : "已连接 Mac（文字模式）"
+                if enabled {
+                    status = "已连接 · \(model)"
+                } else if localVoice {
+                    status = "已连接 · 本地语音 · \(model)"
+                } else {
+                    status = "已连接 Mac（文字模式）"
+                }
             }
 
         case .userTranscript(let turnID, let text, _):
@@ -369,7 +410,9 @@ import VisionKit
             if let ps = reply.phoneScene { scene = ps }
             history.finishTurn(id: turnID, feedback: reply)
             voice.markPlaybackStreamDone()
-            status = reply.answer ?? reply.message
+            let finalText = reply.answer ?? reply.message
+            errorHint = reply.warning == true ? finalText : nil
+            status = finalText
 
         case .pending(let id, let summary):
             pending = id
@@ -383,6 +426,7 @@ import VisionKit
             commitTimeout = nil
             voice.interruptPlayback()
             sending = false
+            errorHint = nil
             if let id = activeTurnID {
                 history.finishTurn(id: id, feedback: Feedback("已打断", warning: true))
                 activeTurnID = nil
@@ -393,6 +437,7 @@ import VisionKit
             commitTimeout?.cancel()
             commitTimeout = nil
             sending = false
+            errorHint = message
             status = message
         }
     }
@@ -680,7 +725,14 @@ private struct RemoteScreen: View {
         switch phone.connectionState {
         case .connected:
             let routeTag = phone.activeRoute == .remote ? " · 远程" : ""
-            return (phone.realtimeEnabled ? "实时语音" : "已连接") + routeTag
+            if phone.realtimeEnabled {
+                return "实时语音" + routeTag
+            }
+            if phone.localVoiceEnabled {
+                let modelTag = phone.realtimeModelName.isEmpty ? "" : " · \(phone.realtimeModelName)"
+                return "已连接 · 本地语音\(modelTag)" + routeTag
+            }
+            return "已连接" + routeTag
         case .connecting:
             return phone.activeRoute == .remote ? "远程连接中…" : "连接中…"
         case .disconnected:
@@ -691,12 +743,15 @@ private struct RemoteScreen: View {
     private var header: some View {
         HStack(spacing: 10) {
             Image(systemName: "waveform").foregroundStyle(Palette.aqua).font(.title2.bold())
-            Text("家庭遥控").font(.title3.bold())
-            Spacer()
+            Text("家庭遥控").font(.title3.bold()).lineLimit(1)
+            Spacer(minLength: 4)
             if phone.pairing != nil {
                 HStack(spacing: 5) {
                     Circle().fill(connectionDotColor).frame(width: 6, height: 6)
-                    Text(connectionLabel).font(.caption)
+                    Text(connectionLabel)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }.foregroundStyle(Palette.subtle)
 
                 Button {
@@ -708,11 +763,11 @@ private struct RemoteScreen: View {
                         .frame(width: 40, height: 40)
                         .background(.white.opacity(0.07), in: Circle())
                 }
-                .accessibilityLabel(phone.voiceMuted ? "开启实时语音播报" : "静音实时语音播报")
+                .accessibilityLabel(phone.voiceMuted ? "开启语音播报" : "静音语音播报")
 
                 Menu {
                     Button(action: scanCode) { Label("重新配对 Mac", systemImage: "qrcode.viewfinder") }.disabled(locked)
-                    Toggle("实时语音播报", isOn: Binding(get: { !phone.voiceMuted }, set: { phone.voiceMuted = !$0 }))
+                    Toggle("语音播报", isOn: Binding(get: { !phone.voiceMuted }, set: { phone.voiceMuted = !$0 }))
                     Toggle("免按键时播报回答", isOn: Binding(get: { phone.talk.speak }, set: { phone.talk.speak = $0 }))
                     Button(role: .destructive) { clear = true } label: { Label("清空对话", systemImage: "trash") }
                         .disabled(locked || phone.history.turns.isEmpty)
@@ -768,7 +823,11 @@ private struct RemoteScreen: View {
                         .frame(height: geo.size.height < 510 ? 140 : 234)
                     Text(phone.recording ? "我在听…" : phone.speaking ? "Jarvis 正在说…" : phone.talk.enabled ? "我在听" : "想做点什么？")
                         .font(.title.bold())
-                    Text(phone.talk.enabled ? "说「贾维斯」唤醒，回答后可直接追问" : "按住立即说话，支持随时打断")
+                    Text(phone.talk.enabled
+                         ? "说「贾维斯」唤醒，回答后可直接追问"
+                         : (phone.localVoiceEnabled && !phone.realtimeEnabled
+                            ? "本地语音已就绪 · 按住说话，支持随时打断"
+                            : "按住立即说话，支持随时打断"))
                         .font(.subheadline).foregroundStyle(Palette.subtle).padding(.top, 9)
                     Spacer(minLength: 24)
                     VStack(spacing: 10) {
@@ -818,7 +877,12 @@ private struct RemoteScreen: View {
                 } else if !phone.talk.hint.isEmpty {
                     Text(phone.talk.hint).font(.footnote).foregroundStyle(phone.talk.enabled ? Palette.aqua : .orange)
                 } else if phone.connectionState != .connected {
-                    Text(phone.persistent.lastError ?? "正在连接 Mac…").font(.footnote).foregroundStyle(.orange)
+                    RemoteStatusBanner(
+                        message: phone.persistent.lastError ?? "与 Mac 断开连接，正在重连…",
+                        isError: true
+                    )
+                } else if let hint = phone.errorHint, !hint.isEmpty {
+                    RemoteStatusBanner(message: hint, isError: true)
                 }
                 if keyboard && !phone.sending && !phone.speaking {
                     textBar

@@ -1,0 +1,707 @@
+import AVFoundation
+import Foundation
+import JarvisCore
+import JarvisLink
+
+/// Native Apple system TTS fallback that synthesizes text into 24 kHz mono signed 16-bit LE PCM chunks
+/// using `AVSpeechSynthesizer.write(_:toBufferCallback:)` without playing locally on the Mac speakers.
+struct AppleSystemTTSProvider: LocalTTSProvider, Sendable {
+    let language: String
+    let rate: Float
+
+    init(language: String = "zh-CN", rate: Float = AVSpeechUtteranceDefaultSpeechRate) {
+        self.language = language
+        self.rate = rate
+    }
+
+    private final class SynthesisState: @unchecked Sendable {
+        let lock = NSLock()
+        let synthesizer = AVSpeechSynthesizer()
+        var residual = Data()
+        var emittedBytes = 0
+        var finished = false
+    }
+
+    func synthesize(_ text: String) -> AsyncThrowingStream<Data, Error> {
+        let language = self.language
+        let rate = self.rate
+        return AsyncThrowingStream { continuation in
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                continuation.finish(throwing: Problem.message("待播报文本为空"))
+                return
+            }
+
+            let state = SynthesisState()
+            let utterance = AVSpeechUtterance(string: trimmed)
+            utterance.voice = Self.preferredVoice(for: language)
+            utterance.rate = rate
+
+            continuation.onTermination = { _ in
+                state.lock.withLock {
+                    state.finished = true
+                    state.residual.removeAll(keepingCapacity: false)
+                }
+                state.synthesizer.stopSpeaking(at: .immediate)
+            }
+
+            state.synthesizer.write(utterance) { buffer in
+                guard let pcmBuffer = buffer as? AVAudioPCMBuffer else { return }
+
+                if pcmBuffer.frameLength == 0 {
+                    let tail: Data? = state.lock.withLock {
+                        guard !state.finished else { return nil }
+                        state.finished = true
+                        let remainder = state.residual
+                        state.residual.removeAll(keepingCapacity: false)
+                        return remainder
+                    }
+                    guard let tail else { return }
+                    let evenCount = tail.count - (tail.count % 2)
+                    if evenCount >= 2 {
+                        continuation.yield(Data(tail.prefix(evenCount)))
+                    }
+                    continuation.finish()
+                    return
+                }
+
+                guard let pcm24k = Self.convertToPCM24kMonoInt16(pcmBuffer), !pcm24k.isEmpty else { return }
+
+                let chunks: [Data] = state.lock.withLock {
+                    guard !state.finished else { return [] }
+                    state.residual.append(pcm24k)
+                    var out = [Data]()
+                    let target = LocalAudioCodec.defaultTTSFrameBytes
+                    let minimum = LocalAudioCodec.minimumTTSFrameBytes
+                    while state.residual.count >= target {
+                        out.append(Data(state.residual.prefix(target)))
+                        state.residual.removeFirst(target)
+                    }
+                    if out.isEmpty, state.residual.count >= minimum {
+                        let even = state.residual.count - (state.residual.count % 2)
+                        out.append(Data(state.residual.prefix(even)))
+                        state.residual.removeFirst(even)
+                    }
+                    for c in out { state.emittedBytes += c.count }
+                    return out
+                }
+
+                for chunk in chunks {
+                    continuation.yield(chunk)
+                }
+            }
+        }
+    }
+
+    func probe() async throws -> String {
+        try Task.checkCancellation()
+        let start = ContinuousClock.now
+        var totalBytes = 0
+        for try await chunk in synthesize(OpenAICompatibleTTS.probePhrase) {
+            try Task.checkCancellation()
+            totalBytes += chunk.count
+        }
+        guard totalBytes >= 2 else {
+            throw Problem.message("Apple 系统语音未生成有效音频数据")
+        }
+        let elapsed = start.duration(to: .now).components
+        let ms = max(0, elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000)
+        return "Apple 系统语音测试通过 · \(ms) ms · \(totalBytes) 字节"
+    }
+
+    private static func preferredVoice(for language: String) -> AVSpeechSynthesisVoice? {
+        let voices = AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.lowercased().hasPrefix(language.lowercased().prefix(2))
+        }
+        if let enhanced = voices.first(where: { $0.language.lowercased() == language.lowercased() && $0.quality == .enhanced }) {
+            return enhanced
+        }
+        return AVSpeechSynthesisVoice(language: language) ?? voices.first
+    }
+
+    static func convertToPCM24kMonoInt16(_ buffer: AVAudioPCMBuffer) -> Data? {
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0 else { return nil }
+        let format = buffer.format
+        let channels = max(1, Int(format.channelCount))
+        let sourceRate = max(8_000, Int(format.sampleRate.rounded()))
+
+        var mono = Data()
+        mono.reserveCapacity(frameCount * 2)
+
+        func appendInt16(_ sample: Int16) {
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { mono.append(contentsOf: $0) }
+        }
+
+        switch format.commonFormat {
+        case .pcmFormatFloat32:
+            if format.isInterleaved {
+                let raw = buffer.audioBufferList.pointee.mBuffers
+                guard let mData = raw.mData else { return nil }
+                let ptr = mData.assumingMemoryBound(to: Float.self)
+                for frame in 0..<frameCount {
+                    var sum: Float = 0
+                    for ch in 0..<channels {
+                        sum += ptr[frame * channels + ch]
+                    }
+                    let avg = max(-1.0, min(1.0, sum / Float(channels)))
+                    appendInt16(Int16((avg * 32767.0).rounded()))
+                }
+            } else if let channelData = buffer.floatChannelData {
+                for frame in 0..<frameCount {
+                    var sum: Float = 0
+                    for ch in 0..<channels {
+                        sum += channelData[ch][frame]
+                    }
+                    let avg = max(-1.0, min(1.0, sum / Float(channels)))
+                    appendInt16(Int16((avg * 32767.0).rounded()))
+                }
+            } else {
+                return nil
+            }
+
+        case .pcmFormatInt16:
+            if format.isInterleaved {
+                let raw = buffer.audioBufferList.pointee.mBuffers
+                guard let mData = raw.mData else { return nil }
+                let ptr = mData.assumingMemoryBound(to: Int16.self)
+                for frame in 0..<frameCount {
+                    var sum: Int32 = 0
+                    for ch in 0..<channels {
+                        sum += Int32(ptr[frame * channels + ch])
+                    }
+                    appendInt16(Int16(sum / Int32(channels)))
+                }
+            } else if let channelData = buffer.int16ChannelData {
+                for frame in 0..<frameCount {
+                    var sum: Int32 = 0
+                    for ch in 0..<channels {
+                        sum += Int32(channelData[ch][frame])
+                    }
+                    appendInt16(Int16(sum / Int32(channels)))
+                }
+            } else {
+                return nil
+            }
+
+        case .pcmFormatInt32:
+            if format.isInterleaved {
+                let raw = buffer.audioBufferList.pointee.mBuffers
+                guard let mData = raw.mData else { return nil }
+                let ptr = mData.assumingMemoryBound(to: Int32.self)
+                for frame in 0..<frameCount {
+                    var sum: Int64 = 0
+                    for ch in 0..<channels {
+                        sum += Int64(ptr[frame * channels + ch] >> 16)
+                    }
+                    let avg = max(Int64(Int16.min), min(Int64(Int16.max), sum / Int64(channels)))
+                    appendInt16(Int16(avg))
+                }
+            } else if let channelData = buffer.int32ChannelData {
+                for frame in 0..<frameCount {
+                    var sum: Int64 = 0
+                    for ch in 0..<channels {
+                        sum += Int64(channelData[ch][frame] >> 16)
+                    }
+                    let avg = max(Int64(Int16.min), min(Int64(Int16.max), sum / Int64(channels)))
+                    appendInt16(Int16(avg))
+                }
+            } else {
+                return nil
+            }
+
+        default:
+            return nil
+        }
+
+        return LocalAudioCodec.resampleInt16Mono(mono, fromRate: sourceRate, toRate: LocalAudioCodec.ttsSampleRate)
+    }
+}
+
+/// Bridges persistent iPhone 24 kHz push-to-talk audio frames (`startTalk` -> `audioUp` -> `commitTalk` / `cancelTalk` / `interrupt`)
+/// through local / OpenAI-compatible ASR -> unified `Controller` planning/execution -> streaming 24 kHz `audioDown` TTS.
+///
+/// Enforces:
+/// - Live `DataPolicy` outbound gates before EVERY ASR / TTS network call (never silently falls back to cloud).
+/// - Strict turn-generation / barge-in isolation: `cancelTalk`, `interrupt`, and new `startTalk` advance the turn token
+///   immediately on `@MainActor`, cancelling active tasks and dropping 100% of stale `audioDown` / transcript frames.
+@MainActor
+final class LocalVoicePipeline {
+    private enum Phase {
+        case idle
+        case recording
+        case processing
+    }
+
+    /// Maximum inbound audio buffer: 30 s @ 24 kHz mono Int16 LE (48,000 bytes/s).
+    static let maxInboundPCM24kBytes = 30 * 48_000
+
+    private weak var controller: Controller?
+
+    private(set) var asrMode: LocalSpeechSettings.ASRMode = .appleOnDevice
+    private(set) var ttsMode: LocalSpeechSettings.TTSMode = .appleSystem
+    private var externalASR: (any LocalASRProvider)?
+    private var externalTTS: (any LocalTTSProvider)?
+    private var asrEndpoint: SpeechServiceEndpoint?
+    private var ttsEndpoint: SpeechServiceEndpoint?
+    private var asrConfigError: String?
+    private var ttsConfigError: String?
+    private var appleTTS: any LocalTTSProvider
+
+    // Active turn & barge-in state
+    private var phase: Phase = .idle
+    private var turnGeneration: UInt64 = 0
+    private var activeTurnID: UUID?
+    private var activeLink: RealtimeLink?
+    private var pcm24kBuffer = Data()
+    private var activeTask: Task<Void, Never>?
+
+    // Streaming Apple on-device Mandarin ASR state
+    private var appleASRContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var appleASRTask: Task<Utterance, Error>?
+
+    var isReady: Bool {
+        let asrReady = asrMode == .appleOnDevice || externalASR != nil || asrConfigError != nil
+        let ttsReady = ttsMode == .appleSystem || externalTTS != nil || ttsConfigError != nil
+        return asrReady && ttsReady
+    }
+
+    var isActive: Bool {
+        phase != .idle || activeTurnID != nil || activeTask != nil
+    }
+
+    init(
+        controller: Controller,
+        appleTTS: any LocalTTSProvider = AppleSystemTTSProvider()
+    ) {
+        self.controller = controller
+        self.appleTTS = appleTTS
+    }
+
+    func configure(
+        asrMode: LocalSpeechSettings.ASRMode,
+        externalASR: (any LocalASRProvider)?,
+        asrEndpoint: SpeechServiceEndpoint? = nil,
+        asrError: String? = nil,
+        ttsMode: LocalSpeechSettings.TTSMode,
+        externalTTS: (any LocalTTSProvider)?,
+        ttsEndpoint: SpeechServiceEndpoint? = nil,
+        ttsError: String? = nil
+    ) {
+        self.asrMode = asrMode
+        self.externalASR = externalASR
+        self.asrEndpoint = asrEndpoint ?? (externalASR as? OpenAICompatibleASR)?.endpoint
+        self.asrConfigError = asrError
+        self.ttsMode = ttsMode
+        self.externalTTS = externalTTS
+        self.ttsEndpoint = ttsEndpoint ?? (externalTTS as? OpenAICompatibleTTS)?.endpoint
+        self.ttsConfigError = ttsError
+    }
+
+    func setAppleTTSFallback(_ provider: any LocalTTSProvider) {
+        self.appleTTS = provider
+    }
+
+    // MARK: - Persistent Link Lifecycle
+
+    func startTalk(turnID: UUID, link: RealtimeLink, broadcast: (StreamEvent) -> Void) {
+        // Strict barge-in: advance turn token and cancel any in-flight ASR/LLM/TTS turn before starting the new turn.
+        let hadRunningWork = (phase != .idle || activeTask != nil || activeTurnID != nil)
+        if hadRunningWork {
+            cancelActiveWork(notifyController: true, finishActiveTurnAsInterrupted: true)
+            broadcast(.interrupted)
+        }
+
+        turnGeneration &+= 1
+        let token = turnGeneration
+        phase = .recording
+        activeTurnID = turnID
+        activeLink = link
+        pcm24kBuffer.removeAll(keepingCapacity: true)
+
+        controller?.beginRealtimeTurn(id: turnID, request: "正在听…", stage: "我在听…", activity: .listening)
+
+        if asrMode == .appleOnDevice, externalASR == nil {
+            startAppleStreamingASR(turnID: turnID, token: token, link: link)
+        }
+    }
+
+    func appendAudioUp(_ pcm24k: Data, from link: RealtimeLink) {
+        guard phase == .recording,
+              activeTurnID != nil,
+              activeLink?.id == link.id,
+              !pcm24k.isEmpty else { return }
+
+        let remaining = Self.maxInboundPCM24kBytes - pcm24kBuffer.count
+        guard remaining >= 2 else { return }
+        let usable = min(pcm24k.count, remaining)
+        let aligned = usable - (usable % 2)
+        guard aligned >= 2 else { return }
+
+        let slice = aligned == pcm24k.count ? pcm24k : pcm24k.prefix(aligned)
+        pcm24kBuffer.append(slice)
+
+        if let continuation = appleASRContinuation {
+            let pcm16k = LocalAudioCodec.resampleInt16Mono(
+                slice,
+                fromRate: LocalAudioCodec.ttsSampleRate,
+                toRate: LocalAudioCodec.asrSampleRate
+            )
+            if !pcm16k.isEmpty {
+                continuation.yield(pcm16k)
+            }
+        }
+    }
+
+    func cancelTalk(turnID: UUID, link: RealtimeLink) {
+        guard activeTurnID == turnID else { return }
+        turnGeneration &+= 1
+        cancelActiveWork(notifyController: false, finishActiveTurnAsInterrupted: false)
+        let feedback = Feedback("已取消收音", warning: true)
+        controller?.finishRealtimeTurn(id: turnID, feedback: feedback, fromPhone: true)
+        link.send(.turnDone(turnID: turnID, feedback: feedback))
+    }
+
+    func interrupt(notifyLinks: Bool, broadcast: (StreamEvent) -> Void) {
+        let hadActive = isActive
+        turnGeneration &+= 1
+        cancelActiveWork(notifyController: true, finishActiveTurnAsInterrupted: true)
+        if notifyLinks && hadActive {
+            broadcast(.interrupted)
+        }
+    }
+
+    func stopAll() {
+        turnGeneration &+= 1
+        cancelActiveWork(notifyController: false, finishActiveTurnAsInterrupted: false)
+    }
+
+    func linkDisconnected(_ linkID: ObjectIdentifier) {
+        guard activeLink?.id == linkID else { return }
+        turnGeneration &+= 1
+        cancelActiveWork(notifyController: true, finishActiveTurnAsInterrupted: true)
+    }
+
+    func commitTalk(turnID: UUID, link: RealtimeLink) {
+        guard phase == .recording, activeTurnID == turnID, activeLink?.id == link.id else { return }
+
+        let token = turnGeneration
+        let capturedPCM24k = pcm24kBuffer
+        pcm24kBuffer.removeAll(keepingCapacity: false)
+        phase = .processing
+
+        guard capturedPCM24k.count >= 2 else {
+            appleASRContinuation?.finish(throwing: CancellationError())
+            appleASRContinuation = nil
+            appleASRTask?.cancel()
+            appleASRTask = nil
+            finishTurnWithError(
+                turnID: turnID,
+                token: token,
+                transcript: nil,
+                message: "没有收到有效语音，请按住后再说话",
+                link: link
+            )
+            return
+        }
+
+        // Signal end of audio to streaming Apple ASR if active.
+        let streamingContinuation = appleASRContinuation
+        let streamingTask = appleASRTask
+        appleASRContinuation = nil
+        appleASRTask = nil
+        streamingContinuation?.finish()
+
+        // Spawn a dedicated turn task so RealtimeHub's incoming frame loop remains 100% responsive
+        // to mid-ASR / mid-LLM / mid-TTS `.interrupt` and barge-in `.startTalk` frames.
+        activeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runCommittedTurn(
+                turnID: turnID,
+                token: token,
+                pcm24k: capturedPCM24k,
+                appleStreamingTask: streamingTask,
+                link: link
+            )
+        }
+    }
+
+    // MARK: - Pipeline Execution
+
+    private func runCommittedTurn(
+        turnID: UUID,
+        token: UInt64,
+        pcm24k: Data,
+        appleStreamingTask: Task<Utterance, Error>?,
+        link: RealtimeLink
+    ) async {
+        var recognizedTranscript: String?
+        do {
+            try checkActive(token: token)
+            guard let controller else { return }
+
+            // Stage 1: Local ASR (24 kHz -> 16 kHz mono Int16)
+            controller.recordRealtimeStatus(id: turnID, label: "正在识别语音…", activity: .listening, completed: false)
+            link.send(.toolStatus(turnID: turnID, label: "正在识别语音…", activity: .listening, completed: false, observing: nil))
+
+            let rawTranscript = try await transcribeAudio(
+                pcm24k: pcm24k,
+                appleStreamingTask: appleStreamingTask,
+                controller: controller
+            )
+            try checkActive(token: token)
+
+            let transcript = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !transcript.isEmpty else {
+                throw Problem.message("没有听清，请重说")
+            }
+            recognizedTranscript = transcript
+
+            controller.updateRealtimeUserTranscript(id: turnID, text: transcript)
+            link.send(.userTranscript(turnID: turnID, text: transcript, isFinal: true))
+
+            // Stage 2: Planning & execution through unified Controller pipeline
+            controller.recordRealtimeStatus(id: turnID, label: "我想想…", activity: .thinking, completed: false)
+            link.send(.toolStatus(turnID: turnID, label: "我想想…", activity: .thinking, completed: false, observing: nil))
+
+            let reply = await controller.handle(.text(transcript), turnID: turnID, progress: { [weak self] update in
+                guard let self, self.turnGeneration == token else { return }
+                link.send(.toolStatus(
+                    turnID: turnID,
+                    label: update.message,
+                    activity: update.activity ?? .acting,
+                    completed: false,
+                    observing: update.observing
+                ))
+            })
+            try checkActive(token: token)
+
+            if let pendingID = reply.pending {
+                link.send(.pending(id: pendingID, summary: reply.answer ?? reply.message))
+            }
+            if let scene = reply.phoneScene {
+                link.send(.phoneScene(name: scene))
+            }
+
+            let answerText = (reply.answer ?? reply.message).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !answerText.isEmpty {
+                link.send(.assistantTranscriptDelta(turnID: turnID, delta: answerText))
+            }
+
+            // Stage 3: Streaming local TTS -> 24 kHz mono Int16 PCM `audioDown` chunks
+            if !answerText.isEmpty {
+                let ttsProvider = try resolveAndValidateTTS(controller: controller)
+                try checkActive(token: token)
+
+                for try await chunk in ttsProvider.synthesize(answerText) {
+                    try checkActive(token: token)
+                    guard !chunk.isEmpty else { continue }
+                    if chunk.count <= LocalAudioCodec.defaultTTSFrameBytes && chunk.count.isMultiple(of: 2) {
+                        link.sendAudioDown(chunk)
+                    } else {
+                        let slices = LocalAudioCodec.chunkPCM24k(chunk, frameBytes: LocalAudioCodec.defaultTTSFrameBytes)
+                        for slice in slices {
+                            try checkActive(token: token)
+                            link.sendAudioDown(slice)
+                        }
+                    }
+                }
+                try checkActive(token: token)
+                link.send(.assistantAudioDone(turnID: turnID))
+            }
+
+            try checkActive(token: token)
+            let finalFeedback = Feedback(
+                reply.message,
+                pending: reply.pending,
+                transcript: transcript,
+                confidence: reply.confidence,
+                answer: answerText.isEmpty ? reply.message : answerText,
+                actions: reply.actions,
+                provider: reply.provider ?? controller.activeModelLabel,
+                inProgress: false,
+                warning: reply.warning == true,
+                usage: reply.usage,
+                phoneScene: reply.phoneScene
+            )
+            controller.finishRealtimeTurn(id: turnID, feedback: finalFeedback, fromPhone: true)
+            link.send(.turnDone(turnID: turnID, feedback: finalFeedback))
+            clearTurnIfMatching(token: token)
+        } catch is CancellationError {
+            clearTurnIfMatching(token: token)
+        } catch {
+            guard turnGeneration == token, !Task.isCancelled else { return }
+            finishTurnWithError(
+                turnID: turnID,
+                token: token,
+                transcript: recognizedTranscript,
+                message: error.localizedDescription,
+                link: link
+            )
+        }
+    }
+
+    // MARK: - ASR / TTS Resolution & DataPolicy Gates
+
+    private func transcribeAudio(
+        pcm24k: Data,
+        appleStreamingTask: Task<Utterance, Error>?,
+        controller: Controller
+    ) async throws -> String {
+        switch asrMode {
+        case .externalOpenAICompatible:
+            if let asrConfigError, externalASR == nil {
+                throw Problem.message(asrConfigError)
+            }
+            guard let asr = externalASR else {
+                throw Problem.message("外部语音识别服务未配置，请在 Mac 大脑设置中配置地址和模型")
+            }
+            // Live DataPolicy hard gate before ANY ASR network call (never falls back to cloud).
+            if let endpoint = asrEndpoint ?? (asr as? OpenAICompatibleASR)?.endpoint {
+                try controller.dataPolicy.validateSpeechEndpoint(endpoint, allowLAN: controller.allowLAN)
+            }
+            let pcm16k = LocalAudioCodec.resampleInt16Mono(
+                pcm24k,
+                fromRate: LocalAudioCodec.ttsSampleRate,
+                toRate: LocalAudioCodec.asrSampleRate
+            )
+            guard pcm16k.count >= 2 else {
+                throw Problem.message("没有收到有效语音，请按住后再说话")
+            }
+            let promptHint = Self.buildASRPromptHint(controller: controller)
+            return try await asr.transcribe(pcm16k: pcm16k, language: LocalSpeechSettings.defaultASRLanguage, prompt: promptHint)
+
+        case .appleOnDevice:
+            if let injected = externalASR {
+                let pcm16k = LocalAudioCodec.resampleInt16Mono(
+                    pcm24k,
+                    fromRate: LocalAudioCodec.ttsSampleRate,
+                    toRate: LocalAudioCodec.asrSampleRate
+                )
+                return try await injected.transcribe(pcm16k: pcm16k, language: LocalSpeechSettings.defaultASRLanguage, prompt: nil)
+            }
+            if let appleStreamingTask {
+                let utterance = try await appleStreamingTask.value
+                guard utterance.hasSpeech else { throw Problem.message("没有听清，请重说") }
+                return utterance.text
+            }
+            let pcm16k = LocalAudioCodec.resampleInt16Mono(
+                pcm24k,
+                fromRate: LocalAudioCodec.ttsSampleRate,
+                toRate: LocalAudioCodec.asrSampleRate
+            )
+            let utterance = try await Mandarin.hear(pcm16k)
+            guard utterance.hasSpeech else { throw Problem.message("没有听清，请重说") }
+            return utterance.text
+        }
+    }
+
+    private func resolveAndValidateTTS(controller: Controller) throws -> any LocalTTSProvider {
+        switch ttsMode {
+        case .externalOpenAICompatible:
+            if let ttsConfigError, externalTTS == nil {
+                throw Problem.message(ttsConfigError)
+            }
+            guard let tts = externalTTS else {
+                throw Problem.message("外部语音合成服务未配置，请在 Mac 大脑设置中配置地址、模型与音色")
+            }
+            // Live DataPolicy hard gate before ANY TTS network call (never falls back to cloud).
+            if let endpoint = ttsEndpoint ?? (tts as? OpenAICompatibleTTS)?.endpoint {
+                try controller.dataPolicy.validateSpeechEndpoint(endpoint, allowLAN: controller.allowLAN)
+            }
+            return tts
+
+        case .appleSystem:
+            return appleTTS
+        }
+    }
+
+    /// Builds a concise Simplified-Chinese hint for whisper-server `/v1/audio/transcriptions`
+    /// to prevent Traditional Chinese or homophone slips on household device names.
+    static func buildASRPromptHint(controller: Controller) -> String {
+        var terms = [String]()
+        for binding in controller.bindings.prefix(16) {
+            let clean = binding.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty, !terms.contains(clean) {
+                terms.append(clean)
+            }
+        }
+        for common in ["客厅灯", "厨房灯", "过道灯", "暂停电影", "继续播放"] where !terms.contains(common) {
+            terms.append(common)
+        }
+        let raw = "简体中文：" + terms.joined(separator: "、")
+        return String(raw.prefix(200))
+    }
+
+    // MARK: - Helpers
+
+    private func startAppleStreamingASR(turnID: UUID, token: UInt64, link: RealtimeLink) {
+        let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        appleASRContinuation = continuation
+        appleASRTask = Task { [weak self] in
+            try await Mandarin.hear(stream) { [weak self] partial in
+                guard let self, self.turnGeneration == token, self.activeTurnID == turnID else { return }
+                self.controller?.updateRealtimeUserTranscript(id: turnID, text: partial)
+                link.send(.userTranscript(turnID: turnID, text: partial, isFinal: false))
+            }
+        }
+    }
+
+    private func checkActive(token: UInt64) throws {
+        try Task.checkCancellation()
+        guard turnGeneration == token else { throw CancellationError() }
+    }
+
+    private func cancelActiveWork(notifyController: Bool, finishActiveTurnAsInterrupted: Bool) {
+        activeTask?.cancel()
+        activeTask = nil
+        appleASRContinuation?.finish(throwing: CancellationError())
+        appleASRContinuation = nil
+        appleASRTask?.cancel()
+        appleASRTask = nil
+        pcm24kBuffer.removeAll(keepingCapacity: false)
+
+        let prevTurnID = activeTurnID
+        activeTurnID = nil
+        activeLink = nil
+        phase = .idle
+
+        if finishActiveTurnAsInterrupted, let prevTurnID {
+            let fb = Feedback("已打断", answer: "已打断", warning: true)
+            controller?.finishRealtimeTurn(id: prevTurnID, feedback: fb, fromPhone: true)
+        }
+        if notifyController {
+            controller?.interrupt()
+        }
+    }
+
+    private func clearTurnIfMatching(token: UInt64) {
+        guard turnGeneration == token else { return }
+        activeTask = nil
+        activeTurnID = nil
+        activeLink = nil
+        phase = .idle
+    }
+
+    private func finishTurnWithError(
+        turnID: UUID,
+        token: UInt64,
+        transcript: String?,
+        message: String,
+        link: RealtimeLink
+    ) {
+        guard turnGeneration == token else { return }
+        link.send(.error(message: message))
+        let fb = Feedback(
+            message,
+            transcript: transcript,
+            answer: message,
+            provider: controller?.activeModelLabel ?? "本地模式",
+            warning: true
+        )
+        controller?.finishRealtimeTurn(id: turnID, feedback: fb, fromPhone: true)
+        link.send(.turnDone(turnID: turnID, feedback: fb))
+        clearTurnIfMatching(token: token)
+    }
+}

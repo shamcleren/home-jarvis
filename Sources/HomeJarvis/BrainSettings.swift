@@ -47,12 +47,14 @@ enum BrainSettings {
         }
         let hasCloud = selection(defaults) != nil
         let realtimeExplicit = defaults.object(forKey: realtimeEnabledPreference) as? Bool
-        let hasOpenAIKey: Bool? = loadKey.map { loader in
-            !(loader(.luna) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        func checkOpenAIKey() -> Bool? {
+            loadKey.map { loader in
+                !(loader(.luna) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
         }
 
         if realtimeExplicit == true {
-            if let hasOpenAIKey {
+            if let hasOpenAIKey = checkOpenAIKey() {
                 if hasOpenAIKey { return .realtime }
                 return hasCloud ? .hybrid : .local
             }
@@ -60,10 +62,10 @@ enum BrainSettings {
         }
         if hasCloud {
             if realtimeExplicit == false { return .hybrid }
-            if hasOpenAIKey == true { return .realtime }
+            if checkOpenAIKey() == true { return .realtime }
             return .hybrid
         }
-        if realtimeExplicit != false, hasOpenAIKey == true {
+        if realtimeExplicit != false, checkOpenAIKey() == true {
             return .realtime
         }
         return .local
@@ -207,6 +209,7 @@ struct BrainPanel: View {
     let controller: Controller
     let defaults: UserDefaults
     let credentialStore: CompatibleSettings.CredentialStore
+    let speechCredentialStore: LocalSpeechSettings.CredentialStore
 
     @Environment(\.dismiss) private var dismiss
     @State private var dataPolicy: DataPolicy
@@ -219,6 +222,8 @@ struct BrainPanel: View {
     @State private var realtimeVoice: RealtimeVoice
     @State private var key = ""
     @State private var compatible: CompatibleSettings.Draft
+    @State private var asrDraft: LocalSpeechSettings.ASRDraft
+    @State private var ttsDraft: LocalSpeechSettings.TTSDraft
     @State private var summary = ""
     @State private var testing = false
     @State private var vision: Bool
@@ -243,11 +248,13 @@ struct BrainPanel: View {
         controller: Controller,
         defaults: UserDefaults = .standard,
         credentialStore: CompatibleSettings.CredentialStore = .keychain,
+        speechCredentialStore: LocalSpeechSettings.CredentialStore = .keychain,
         initialMode: Mode? = nil
     ) {
         self.controller = controller
         self.defaults = defaults
         self.credentialStore = credentialStore
+        self.speechCredentialStore = speechCredentialStore
 
         let savedCloud = BrainSettings.selection(defaults)
         let resolvedModel = controller.brain?.model ?? savedCloud?.0 ?? .luna
@@ -303,6 +310,8 @@ struct BrainPanel: View {
             address: activeCompatible?.endpoint.baseURL.absoluteString ?? savedCompatible.address,
             model: activeCompatible?.model ?? savedCompatible.model
         ))
+        _asrDraft = State(initialValue: LocalSpeechSettings.ASRDraft(from: LocalSpeechSettings.savedASR(in: defaults)))
+        _ttsDraft = State(initialValue: LocalSpeechSettings.TTSDraft(from: LocalSpeechSettings.savedTTS(in: defaults)))
         _geminiLimit = AppStorage(wrappedValue: 0, "jarvis.limit.Gemini", store: defaults)
         _openAILimit = AppStorage(wrappedValue: 0, "jarvis.limit.OpenAI", store: defaults)
     }
@@ -325,6 +334,126 @@ struct BrainPanel: View {
         return BrainSettings.brain(model:model,visual:visualModel,key:value)
     }
 
+    private func saveLocalSpeech(policy: DataPolicy, allowLAN: Bool) throws {
+        var activeASR: OpenAICompatibleASR?
+        if asrDraft.mode == .externalOpenAICompatible {
+            let provider = try LocalSpeechSettings.saveASR(
+                mode: .externalOpenAICompatible,
+                address: asrDraft.address,
+                model: asrDraft.model,
+                enteredKey: asrDraft.key,
+                clearSavedKey: asrDraft.clearSavedKey,
+                in: defaults,
+                store: speechCredentialStore,
+                policy: policy,
+                allowLAN: allowLAN
+            )
+            activeASR = provider
+            asrDraft.address = provider.endpoint.baseURL.absoluteString
+            asrDraft.model = provider.model
+            asrDraft.key = ""
+            asrDraft.clearSavedKey = false
+        } else {
+            LocalSpeechSettings.setASRMode(.appleOnDevice, in: defaults)
+        }
+
+        var activeTTS: OpenAICompatibleTTS?
+        if ttsDraft.mode == .externalOpenAICompatible {
+            let provider = try LocalSpeechSettings.saveTTS(
+                mode: .externalOpenAICompatible,
+                address: ttsDraft.address,
+                model: ttsDraft.model,
+                voice: ttsDraft.voice,
+                speed: ttsDraft.speed,
+                responseFormat: ttsDraft.responseFormat,
+                enteredKey: ttsDraft.key,
+                clearSavedKey: ttsDraft.clearSavedKey,
+                in: defaults,
+                store: speechCredentialStore,
+                policy: policy,
+                allowLAN: allowLAN
+            )
+            activeTTS = provider
+            ttsDraft.address = provider.endpoint.baseURL.absoluteString
+            ttsDraft.model = provider.model
+            ttsDraft.voice = provider.voice
+            ttsDraft.key = ""
+            ttsDraft.clearSavedKey = false
+        } else {
+            LocalSpeechSettings.setTTSMode(.appleSystem, in: defaults)
+        }
+
+        controller.configureLocalSpeech(
+            asrMode: asrDraft.mode,
+            externalASR: activeASR,
+            asrEndpoint: activeASR?.endpoint,
+            ttsMode: ttsDraft.mode,
+            externalTTS: activeTTS,
+            ttsEndpoint: activeTTS?.endpoint
+        )
+    }
+
+    private func probeASR() {
+        testing = true
+        Task {
+            defer { testing = false }
+            do {
+                if asrDraft.mode == .externalOpenAICompatible {
+                    let prepared = try LocalSpeechSettings.prepareASR(
+                        address: asrDraft.address,
+                        model: asrDraft.model,
+                        enteredKey: asrDraft.key,
+                        clearSavedKey: asrDraft.clearSavedKey,
+                        in: defaults,
+                        store: speechCredentialStore,
+                        policy: dataPolicy,
+                        allowLAN: allowLAN
+                    )
+                    summary = "正在发送 0.5 秒静音测试本地 ASR 连接…"
+                    summary = try await prepared.provider.probe()
+                } else {
+                    let ready = await Mandarin.ready
+                    summary = ready
+                        ? "Apple 设备端普通话听写已就绪"
+                        : "未检测到设备端普通话模型，请在首次设置或系统语音设置中安装"
+                }
+            } catch {
+                summary = "听写测试失败 · " + error.localizedDescription
+            }
+        }
+    }
+
+    private func probeTTS() {
+        testing = true
+        Task {
+            defer { testing = false }
+            do {
+                if ttsDraft.mode == .externalOpenAICompatible {
+                    let prepared = try LocalSpeechSettings.prepareTTS(
+                        address: ttsDraft.address,
+                        model: ttsDraft.model,
+                        voice: ttsDraft.voice,
+                        speed: ttsDraft.speed,
+                        responseFormat: ttsDraft.responseFormat,
+                        enteredKey: ttsDraft.key,
+                        clearSavedKey: ttsDraft.clearSavedKey,
+                        in: defaults,
+                        store: speechCredentialStore,
+                        policy: dataPolicy,
+                        allowLAN: allowLAN
+                    )
+                    summary = "正在测试本地 TTS 合成「已就绪」…"
+                    summary = try await prepared.provider.probe()
+                } else {
+                    summary = "正在测试 Apple 系统语音合成…"
+                    summary = try await AppleSystemTTSProvider().probe()
+                }
+            } catch {
+                summary = "播报测试失败 · " + error.localizedDescription
+            }
+        }
+    }
+
     private func applyCloud() {
         do {
             guard !controller.busy else { throw Problem.message("请等上一条请求完成") }
@@ -335,6 +464,7 @@ struct BrainPanel: View {
                 throw Problem.message("仅「原生实时 Realtime」数据策略允许启用云端实时语音，请切换数据策略或关闭实时语音")
             }
             let brain = try load()
+            try saveLocalSpeech(policy: dataPolicy, allowLAN: allowLAN)
             let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
             if !entered.isEmpty { try BrainSettings.save(entered, for: model) }
             CompatibleSettings.disable(in: defaults)
@@ -345,6 +475,7 @@ struct BrainPanel: View {
             defaults.set(effectiveRealtime, forKey: BrainSettings.realtimeEnabledPreference)
             defaults.set(realtimeModel.rawValue, forKey: BrainSettings.realtimeModelPreference)
             defaults.set(realtimeVoice.rawValue, forKey: BrainSettings.realtimeVoicePreference)
+            controller.applyDataPolicy(dataPolicy, allowLAN: allowLAN)
             controller.configure(brain, vision: vision)
             controller.configureRealtime(enabled: effectiveRealtime, model: realtimeModel, voice: realtimeVoice,
                                          apiKey: effectiveRealtime ? resolvedOpenAIKey() : "")
@@ -357,6 +488,7 @@ struct BrainPanel: View {
     private func applyCompatible() {
         do {
             guard !controller.busy else { throw Problem.message("请等上一条请求完成") }
+            try saveLocalSpeech(policy: dataPolicy, allowLAN: allowLAN)
             let brain = try CompatibleSettings.save(
                 address: compatible.address,
                 model: compatible.model,
@@ -368,6 +500,7 @@ struct BrainPanel: View {
                 allowLAN: allowLAN
             )
             BrainSettings.saveDataPolicy(dataPolicy, allowLAN: allowLAN, to: defaults)
+            controller.applyDataPolicy(dataPolicy, allowLAN: allowLAN)
             controller.configureCompatible(brain)
             saveExtensions()
             compatible.address = brain.endpoint.baseURL.absoluteString
@@ -381,15 +514,22 @@ struct BrainPanel: View {
     }
 
     private func useLocalMode() {
-        CompatibleSettings.disable(in: defaults)
-        dataPolicy = .local
-        BrainSettings.saveDataPolicy(.local, allowLAN: allowLAN, to: defaults)
-        defaults.removeObject(forKey: BrainSettings.preference)
-        defaults.removeObject(forKey: BrainSettings.visualPreference)
-        defaults.set(false, forKey: BrainSettings.realtimeEnabledPreference)
-        controller.configure(nil, vision: false)
-        controller.configureRealtime(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
-        dismiss()
+        do {
+            guard !controller.busy else { throw Problem.message("请等上一条请求完成") }
+            try saveLocalSpeech(policy: .local, allowLAN: allowLAN)
+            CompatibleSettings.disable(in: defaults)
+            dataPolicy = .local
+            BrainSettings.saveDataPolicy(.local, allowLAN: allowLAN, to: defaults)
+            defaults.removeObject(forKey: BrainSettings.preference)
+            defaults.removeObject(forKey: BrainSettings.visualPreference)
+            defaults.set(false, forKey: BrainSettings.realtimeEnabledPreference)
+            controller.applyDataPolicy(.local, allowLAN: allowLAN)
+            controller.configure(nil, vision: false)
+            controller.configureRealtime(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
+            dismiss()
+        } catch {
+            summary = error.localizedDescription
+        }
     }
 
     private func probeCompatible() {
@@ -595,6 +735,110 @@ struct BrainPanel: View {
         }
     }
 
+    private var localSpeechSection: some View {
+        let hasSavedASRKey = LocalSpeechSettings.hasSavedASRKey(for: asrDraft.address, in: defaults)
+        let reusingASRKey = hasSavedASRKey && !asrDraft.clearSavedKey
+        let hasSavedTTSKey = LocalSpeechSettings.hasSavedTTSKey(for: ttsDraft.address, in: defaults)
+        let reusingTTSKey = hasSavedTTSKey && !ttsDraft.clearSavedKey
+
+        return GroupBox("本地语音服务（ASR / TTS）") {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("语音识别（ASR）", selection: $asrDraft.mode) {
+                        Text("开源外部服务 (Whisper 等)").tag(LocalSpeechSettings.ASRMode.externalOpenAICompatible)
+                        Text("Apple 设备端听写").tag(LocalSpeechSettings.ASRMode.appleOnDevice)
+                    }
+                    if asrDraft.mode == .externalOpenAICompatible {
+                        HStack(spacing: 8) {
+                            TextField(LocalSpeechSettings.defaultASRAddress, text: Binding(
+                                get: { asrDraft.address },
+                                set: { asrDraft.updateAddress($0) }
+                            )).textFieldStyle(.roundedBorder)
+                            TextField(LocalSpeechSettings.defaultASRModel, text: $asrDraft.model)
+                                .textFieldStyle(.roundedBorder).frame(width: 140)
+                        }
+                        HStack(spacing: 8) {
+                            SecureField(
+                                reusingASRKey ? "留空沿用此 ASR 地址已保存密钥" : "ASR API Key（可选，本机通常留空）",
+                                text: Binding(get: { asrDraft.key }, set: { asrDraft.updateKey($0) })
+                            ).textFieldStyle(.roundedBorder)
+                            Button("测试听写") { probeASR() }.fixedSize()
+                        }
+                        if reusingASRKey {
+                            HStack {
+                                Text("已为当前 ASR 地址保存独立密钥").font(.caption2).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("清除 ASR 密钥", role: .destructive) { asrDraft.markClearSavedKey() }.controlSize(.mini)
+                            }
+                        } else if hasSavedASRKey && asrDraft.clearSavedKey && asrDraft.key.isEmpty {
+                            HStack {
+                                Text("保存时将移除当前 ASR 地址密钥").font(.caption2).foregroundStyle(.orange)
+                                Spacer()
+                                Button("撤销") { asrDraft.undoClearSavedKey() }.controlSize(.mini)
+                            }
+                        }
+                    } else {
+                        HStack {
+                            Text("使用 macOS 设备端普通话模型，无需额外服务。").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("测试听写") { probeASR() }.controlSize(.small)
+                        }
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("语音播报（TTS）", selection: $ttsDraft.mode) {
+                        Text("开源外部服务 (Kokoro 等)").tag(LocalSpeechSettings.TTSMode.externalOpenAICompatible)
+                        Text("Apple 系统语音").tag(LocalSpeechSettings.TTSMode.appleSystem)
+                    }
+                    if ttsDraft.mode == .externalOpenAICompatible {
+                        HStack(spacing: 8) {
+                            TextField(LocalSpeechSettings.defaultTTSAddress, text: Binding(
+                                get: { ttsDraft.address },
+                                set: { ttsDraft.updateAddress($0) }
+                            )).textFieldStyle(.roundedBorder)
+                            TextField(LocalSpeechSettings.defaultTTSModel, text: $ttsDraft.model)
+                                .textFieldStyle(.roundedBorder).frame(width: 96)
+                            TextField(LocalSpeechSettings.defaultTTSVoice, text: $ttsDraft.voice)
+                                .textFieldStyle(.roundedBorder).frame(width: 108)
+                        }
+                        HStack(spacing: 8) {
+                            SecureField(
+                                reusingTTSKey ? "留空沿用此 TTS 地址已保存密钥" : "TTS API Key（可选，本机通常留空）",
+                                text: Binding(get: { ttsDraft.key }, set: { ttsDraft.updateKey($0) })
+                            ).textFieldStyle(.roundedBorder)
+                            Button("测试播报") { probeTTS() }.fixedSize()
+                        }
+                        if reusingTTSKey {
+                            HStack {
+                                Text("已为当前 TTS 地址保存独立密钥").font(.caption2).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("清除 TTS 密钥", role: .destructive) { ttsDraft.markClearSavedKey() }.controlSize(.mini)
+                            }
+                        } else if hasSavedTTSKey && ttsDraft.clearSavedKey && ttsDraft.key.isEmpty {
+                            HStack {
+                                Text("保存时将移除当前 TTS 地址密钥").font(.caption2).foregroundStyle(.orange)
+                                Spacer()
+                                Button("撤销") { ttsDraft.undoClearSavedKey() }.controlSize(.mini)
+                            }
+                        }
+                    } else {
+                        HStack {
+                            Text("使用 macOS 原生系统语音合成 24 kHz 音频流回传 iPhone。").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("测试播报") { probeTTS() }.controlSize(.small)
+                        }
+                    }
+                }
+
+                Text("当未启用云端原生实时语音时，iPhone 按住说话将通过本地 ASR → 规划 → 本地 TTS 流式播报。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
     private var dataPolicySection: some View {
         GroupBox("数据边界与网络策略") {
             VStack(alignment: .leading, spacing: 8) {
@@ -725,6 +969,8 @@ struct BrainPanel: View {
                 } else {
                     cloudSection
                 }
+
+                localSpeechSection
 
                 GroupBox("本机长期记忆与成员（可选）") {
                     VStack(alignment: .leading, spacing: 8) {

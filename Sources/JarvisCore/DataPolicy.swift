@@ -132,6 +132,42 @@ public enum DataPolicy: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    /// Evaluates whether a `SpeechServiceEndpoint` (local/external ASR or TTS) is permitted under this policy.
+    public func allowsSpeechEndpoint(_ endpoint: SpeechServiceEndpoint, allowLAN: Bool = false) -> Bool {
+        let scheme = endpoint.baseURL.scheme?.lowercased()
+        guard scheme == "https" || (scheme == "http" && endpoint.isLoopback) else {
+            return false
+        }
+        switch self {
+        case .local:
+            if endpoint.isLoopback { return true }
+            if allowLAN, endpoint.isLAN { return true }
+            return false
+        case .hybrid, .realtime:
+            return true
+        }
+    }
+
+    /// Returns a clear Chinese rejection reason if a speech endpoint is blocked under this policy, or `nil` when allowed.
+    public func speechEndpointRejectionReason(_ endpoint: SpeechServiceEndpoint, allowLAN: Bool = false) -> String? {
+        if allowsSpeechEndpoint(endpoint, allowLAN: allowLAN) { return nil }
+        let host = endpoint.baseURL.host ?? endpoint.baseURL.absoluteString
+        if self == .local {
+            if endpoint.isLAN, !allowLAN {
+                return "当前为本地数据策略（Local），局域网语音服务端点「\(host)」未获明确授权，已阻止外连；请开启局域网授权或切换至混合模式"
+            }
+            return "当前为本地数据策略（Local），已阻止访问公网语音服务端点「\(host)」；请改用本机回环语音服务或切换至混合/原生实时模式"
+        }
+        return "语音服务端点「\(host)」不符合当前数据策略要求，仅本机回环地址允许 HTTP，其他服务须使用 HTTPS"
+    }
+
+    /// Throws `Problem.message` if a speech endpoint is disallowed under this policy.
+    public func validateSpeechEndpoint(_ endpoint: SpeechServiceEndpoint, allowLAN: Bool = false) throws {
+        if let reason = speechEndpointRejectionReason(endpoint, allowLAN: allowLAN) {
+            throw Problem.message(reason)
+        }
+    }
+
     /// Evaluates whether an MCP server transport is permitted under this policy.
     ///
     /// - Local stdio subprocesses (`isStdio == true`) are permitted across policies.

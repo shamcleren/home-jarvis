@@ -80,6 +80,26 @@ struct VoiceLevelBar: View {
     }
 }
 
+/// Compact status / error banner for disconnect/reconnect and local ASR/TTS/LLM error feedback.
+struct RemoteStatusBanner: View {
+    let message: String
+    let isError: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "waveform")
+                .font(.caption)
+            Text(message)
+                .font(.footnote)
+                .lineLimit(2)
+        }
+        .foregroundStyle(isError ? Color.orange : Palette.aqua)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background((isError ? Color.orange : Palette.aqua).opacity(0.10), in: Capsule())
+    }
+}
+
 struct RemoteThread: View {
     let history: Timeline
     var body: some View {

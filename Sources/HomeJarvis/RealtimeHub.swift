@@ -12,6 +12,7 @@ final class RealtimeHub {
     private let usageMeter: UsageMeter
     private let idleTimeout: Duration
 
+    let localVoicePipeline: LocalVoicePipeline
     private var session: RealtimeSession?
     private var links = [ObjectIdentifier: RealtimeLink]()
 
@@ -43,7 +44,14 @@ final class RealtimeHub {
     private var cachedMCPServerNames = [String]()
 
     var isRealtimeReady: Bool {
-        enabled && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && controller?.compatibleBrain == nil
+        enabled
+            && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && controller?.compatibleBrain == nil
+            && (controller?.dataPolicy.allowsRealtimeCloud ?? true)
+    }
+
+    var isLocalVoiceReady: Bool {
+        !isRealtimeReady && localVoicePipeline.isReady
     }
 
     var readyModelLabel: String {
@@ -62,6 +70,7 @@ final class RealtimeHub {
         transportFactory: @escaping @Sendable () -> any RealtimeTransport = { URLSessionRealtimeTransport() }
     ) {
         self.controller = controller
+        self.localVoicePipeline = LocalVoicePipeline(controller: controller)
         self.idleTimeout = idleTimeout
         self.metered = metered
         self.usageMeter = usageMeter
@@ -114,11 +123,11 @@ final class RealtimeHub {
                 )
             }
         }
-        broadcast(.ready(model: readyModelLabel, realtimeEnabled: isRealtimeReady))
+        broadcast(.ready(model: readyModelLabel, realtimeEnabled: isRealtimeReady, localVoiceEnabled: isLocalVoiceReady))
     }
 
     func notifyModelChanged() {
-        broadcast(.ready(model: readyModelLabel, realtimeEnabled: isRealtimeReady))
+        broadcast(.ready(model: readyModelLabel, realtimeEnabled: isRealtimeReady, localVoiceEnabled: isLocalVoiceReady))
     }
 
     func refreshSessionConfig() {
@@ -141,6 +150,7 @@ final class RealtimeHub {
     }
 
     func stopAll() {
+        localVoicePipeline.stopAll()
         prewarmTask?.cancel()
         prewarmTask = nil
         slowTask?.cancel()
@@ -159,7 +169,7 @@ final class RealtimeHub {
         links[link.id] = link
         controller?.showCode = false
         controller?.lastPhoneContact = Date()
-        link.send(.ready(model: readyModelLabel, realtimeEnabled: isRealtimeReady))
+        link.send(.ready(model: readyModelLabel, realtimeEnabled: isRealtimeReady, localVoiceEnabled: isLocalVoiceReady))
         triggerBackgroundPrewarm()
 
         for await frame in link.incoming {
@@ -176,6 +186,7 @@ final class RealtimeHub {
             }
         }
 
+        localVoicePipeline.linkDisconnected(link.id)
         links.removeValue(forKey: link.id)
         if activeTurnSourceLink == link.id {
             activeTurnSourceLink = nil
@@ -505,8 +516,14 @@ final class RealtimeHub {
     }
 
     private func handleAudioUp(_ pcm: Data, from link: RealtimeLink) async {
-        guard !pcm.isEmpty, activeTurnID != nil else { return }
-        guard isRealtimeReady else { return }
+        guard !pcm.isEmpty else { return }
+        if !isRealtimeReady {
+            if isLocalVoiceReady {
+                localVoicePipeline.appendAudioUp(pcm, from: link)
+            }
+            return
+        }
+        guard activeTurnID != nil else { return }
         if let session, session.isConnected {
             if !pendingAudioFrames.isEmpty {
                 await flushPendingAudioIfConnected()
@@ -535,7 +552,16 @@ final class RealtimeHub {
             link.send(.pong)
 
         case .startTalk(let turnID):
-            if responseInFlight || slowTask != nil {
+            if !isRealtimeReady && isLocalVoiceReady {
+                if responseInFlight || slowTask != nil {
+                    await interruptCurrentTurn(notifyLinks: true)
+                }
+                localVoicePipeline.startTalk(turnID: turnID, link: link) { [weak self] event in
+                    self?.broadcast(event)
+                }
+                return
+            }
+            if responseInFlight || slowTask != nil || localVoicePipeline.isActive {
                 await interruptCurrentTurn(notifyLinks: true)
             }
             activeTurnID = turnID
@@ -553,14 +579,16 @@ final class RealtimeHub {
                     triggerBackgroundPrewarm()
                 }
             } else {
-                let msg = controller?.compatibleBrain != nil
-                    ? "当前使用兼容模型，暂不支持原生实时语音，请使用文字输入"
-                    : "请在 Mac 大脑设置中启用实时语音并配置 OpenAI Key"
+                let msg = "语音服务未就绪，请在 Mac 大脑设置中配置本地语音或实时语音"
                 link.send(.error(message: msg))
                 finishTurnWithError(turnID: turnID, message: msg, to: link)
             }
 
         case .commitTalk(let turnID):
+            if !isRealtimeReady && isLocalVoiceReady {
+                localVoicePipeline.commitTalk(turnID: turnID, link: link)
+                return
+            }
             guard activeTurnID == turnID else { return }
             guard isRealtimeReady else {
                 finishTurnWithError(turnID: turnID, message: "实时语音未启用", to: link)
@@ -592,6 +620,10 @@ final class RealtimeHub {
             }
 
         case .cancelTalk(let turnID):
+            if !isRealtimeReady && isLocalVoiceReady {
+                localVoicePipeline.cancelTalk(turnID: turnID, link: link)
+                return
+            }
             guard activeTurnID == turnID else { return }
             audioBuffered = false
             pendingAudioFrames.removeAll()
@@ -610,7 +642,7 @@ final class RealtimeHub {
                 link.send(.error(message: "请输入 1 到 240 字以内的指令"))
                 return
             }
-            if responseInFlight || slowTask != nil {
+            if responseInFlight || slowTask != nil || localVoicePipeline.isActive {
                 await interruptCurrentTurn(notifyLinks: true)
             }
             activeTurnID = turnID
@@ -679,6 +711,9 @@ final class RealtimeHub {
     }
 
     func interruptCurrentTurn(notifyLinks: Bool) async {
+        if localVoicePipeline.isActive {
+            localVoicePipeline.interrupt(notifyLinks: false) { _ in }
+        }
         slowTaskToken = UUID()
         slowTask?.cancel()
         slowTask = nil

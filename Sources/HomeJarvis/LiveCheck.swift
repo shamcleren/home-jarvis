@@ -162,7 +162,7 @@ import JarvisLink
             }
             pClient.onEvent = { event in
                 switch event {
-                case .ready(let m, let enabled):
+                case .ready(let m, let enabled, _):
                     state.readyEvent = (m, enabled)
                 case .userTranscript(_, let text, _):
                     state.userTranscript = text

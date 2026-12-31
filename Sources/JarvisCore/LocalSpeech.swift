@@ -7,9 +7,18 @@ public struct SpeechServiceEndpoint: Equatable, Sendable {
     public let baseURL: URL
     public let isLoopback: Bool
 
+    public var isLAN: Bool { DataPolicy.isLANHost(baseURL.host ?? "") }
     public var transcriptionsURL: URL { baseURL.appending(path: "audio/transcriptions") }
     public var speechURL: URL { baseURL.appending(path: "audio/speech") }
     public var keychainService: String { "local.homejarvis.mac.speech." + baseURL.absoluteString }
+
+    public func isAllowed(by policy: DataPolicy, allowLAN: Bool = false) -> Bool {
+        policy.allowsSpeechEndpoint(self, allowLAN: allowLAN)
+    }
+
+    public func validate(against policy: DataPolicy, allowLAN: Bool = false) throws {
+        try policy.validateSpeechEndpoint(self, allowLAN: allowLAN)
+    }
 
     public func keychainService(role: String) -> String {
         let normalizedRole = role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -30,7 +39,7 @@ public struct SpeechServiceEndpoint: Equatable, Sendable {
         }
 
         let host = rawHost.lowercased()
-        isLoopback = ["127.0.0.1", "localhost", "[::1]", "::1"].contains(host)
+        isLoopback = DataPolicy.isLoopbackHost(host)
         guard scheme == "https" || (scheme == "http" && isLoopback) else {
             throw Problem.message("仅本机回环地址可使用 HTTP，其他语音服务请使用 HTTPS")
         }
@@ -307,12 +316,17 @@ public enum LocalAudioCodec {
 
 public protocol LocalASRProvider: Sendable {
     func transcribe(pcm16k: Data, language: String) async throws -> String
+    func transcribe(pcm16k: Data, language: String, prompt: String?) async throws -> String
     func probe() async throws -> String
 }
 
 public extension LocalASRProvider {
     func transcribe(pcm16k: Data) async throws -> String {
-        try await transcribe(pcm16k: pcm16k, language: "zh")
+        try await transcribe(pcm16k: pcm16k, language: "zh", prompt: nil)
+    }
+
+    func transcribe(pcm16k: Data, language: String, prompt: String?) async throws -> String {
+        try await transcribe(pcm16k: pcm16k, language: language)
     }
 }
 
@@ -327,6 +341,8 @@ public struct OpenAICompatibleASR: LocalASRProvider, Sendable {
     public let model: String
     public let defaultLanguage: String
     private let key: String
+    private let policy: DataPolicy?
+    private let allowLAN: Bool
     private let transport: CloudBrain.Transport?
 
     public init(
@@ -334,6 +350,8 @@ public struct OpenAICompatibleASR: LocalASRProvider, Sendable {
         model: String,
         key: String = "",
         language: String = "zh",
+        policy: DataPolicy? = nil,
+        allowLAN: Bool = false,
         transport: CloudBrain.Transport? = nil
     ) throws {
         let name = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -352,16 +370,25 @@ public struct OpenAICompatibleASR: LocalASRProvider, Sendable {
               !resolvedLang.contains("\"") else {
             throw Problem.message("语音识别语言参数无效")
         }
+        if let policy {
+            try endpoint.validate(against: policy, allowLAN: allowLAN)
+        }
 
         self.endpoint = endpoint
         self.model = name
         self.defaultLanguage = resolvedLang
         self.key = token
+        self.policy = policy
+        self.allowLAN = allowLAN
         self.transport = transport
     }
 
     public func transcribe(pcm16k: Data, language: String = "zh") async throws -> String {
-        try await sendTranscription(pcm16k: pcm16k, language: language, allowEmptyText: false)
+        try await transcribe(pcm16k: pcm16k, language: language, prompt: nil)
+    }
+
+    public func transcribe(pcm16k: Data, language: String = "zh", prompt: String?) async throws -> String {
+        try await sendTranscription(pcm16k: pcm16k, language: language, prompt: prompt, allowEmptyText: false)
     }
 
     /// Sends 0.5 s of synthetic 16 kHz silence to verify HTTP 200 reachability without sending real user speech.
@@ -369,7 +396,7 @@ public struct OpenAICompatibleASR: LocalASRProvider, Sendable {
         try Task.checkCancellation()
         let silence = Data(count: Self.probeSilenceBytes)
         let start = ContinuousClock.now
-        let text = try await sendTranscription(pcm16k: silence, language: defaultLanguage, allowEmptyText: true)
+        let text = try await sendTranscription(pcm16k: silence, language: defaultLanguage, prompt: nil, allowEmptyText: true)
         try Task.checkCancellation()
         let ms = Self.elapsedMilliseconds(since: start)
         if text.isEmpty {
@@ -379,8 +406,11 @@ public struct OpenAICompatibleASR: LocalASRProvider, Sendable {
         return "语音识别测试通过 · \(model) · \(ms) ms · \(preview)"
     }
 
-    private func sendTranscription(pcm16k: Data, language: String, allowEmptyText: Bool) async throws -> String {
+    private func sendTranscription(pcm16k: Data, language: String, prompt: String?, allowEmptyText: Bool) async throws -> String {
         try Task.checkCancellation()
+        if let policy {
+            try endpoint.validate(against: policy, allowLAN: allowLAN)
+        }
         guard !pcm16k.isEmpty, pcm16k.count.isMultiple(of: 2), pcm16k.count <= Self.maxAudioBytes else {
             throw Problem.message("待识别音频长度或格式无效")
         }
@@ -392,12 +422,14 @@ public struct OpenAICompatibleASR: LocalASRProvider, Sendable {
             throw Problem.message("语音识别语言参数无效")
         }
 
+        let sanitizedPrompt = Self.sanitizePrompt(prompt)
         let wav = LocalAudioCodec.encodeWAV(pcm: pcm16k, sampleRate: LocalAudioCodec.asrSampleRate, channels: 1)
         let boundary = "HomeJarvisBoundary-\(UUID().uuidString)"
         let body = Self.buildMultipartBody(
             boundary: boundary,
             model: model,
             language: resolvedLang,
+            prompt: sanitizedPrompt,
             wavData: wav
         )
 
@@ -414,10 +446,23 @@ public struct OpenAICompatibleASR: LocalASRProvider, Sendable {
         return try Self.parseTranscriptionResponse(data, allowEmptyText: allowEmptyText)
     }
 
+    private static func sanitizePrompt(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .unicodeScalars
+            .filter { !CharacterSet.controlCharacters.contains($0) }
+            .map(String.init)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        return String(cleaned.prefix(240))
+    }
+
     private static func buildMultipartBody(
         boundary: String,
         model: String,
         language: String,
+        prompt: String?,
         wavData: Data
     ) -> Data {
         var body = Data()
@@ -432,6 +477,9 @@ public struct OpenAICompatibleASR: LocalASRProvider, Sendable {
         appendField("model", value: model)
         appendField("language", value: language)
         appendField("response_format", value: "json")
+        if let prompt, !prompt.isEmpty {
+            appendField("prompt", value: prompt)
+        }
 
         body.append(Data("--\(boundary)\r\n".utf8))
         body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".utf8))
@@ -526,6 +574,8 @@ public struct OpenAICompatibleTTS: LocalTTSProvider, Sendable {
     public let speed: Double
     public let responseFormat: ResponseFormat
     private let key: String
+    private let policy: DataPolicy?
+    private let allowLAN: Bool
     private let streamTransport: StreamTransport?
 
     public init(
@@ -535,6 +585,8 @@ public struct OpenAICompatibleTTS: LocalTTSProvider, Sendable {
         speed: Double = 1.0,
         key: String = "",
         responseFormat: ResponseFormat = .pcm,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool = false,
         transport: StreamTransport? = nil
     ) throws {
         let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -551,6 +603,9 @@ public struct OpenAICompatibleTTS: LocalTTSProvider, Sendable {
               !cleanKey.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
             throw Problem.message("语音合成服务的 API Key 格式无效")
         }
+        if let policy {
+            try endpoint.validate(against: policy, allowLAN: allowLAN)
+        }
 
         self.endpoint = endpoint
         self.model = cleanModel
@@ -558,6 +613,8 @@ public struct OpenAICompatibleTTS: LocalTTSProvider, Sendable {
         self.speed = speed.isFinite ? min(2.0, max(0.5, speed)) : 1.0
         self.responseFormat = responseFormat
         self.key = cleanKey
+        self.policy = policy
+        self.allowLAN = allowLAN
         self.streamTransport = transport
     }
 
@@ -576,12 +633,17 @@ public struct OpenAICompatibleTTS: LocalTTSProvider, Sendable {
         let speed = self.speed
         let responseFormat = self.responseFormat
         let key = self.key
+        let policy = self.policy
+        let allowLAN = self.allowLAN
         let streamTransport = self.streamTransport
 
         return AsyncThrowingStream { continuation in
             let worker = Task {
                 do {
                     try Task.checkCancellation()
+                    if let policy {
+                        try endpoint.validate(against: policy, allowLAN: allowLAN)
+                    }
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty, trimmed.count <= Self.maxInputLength,
                           !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) && $0 != "\n" && $0 != "\r" && $0 != "\t" }) else {

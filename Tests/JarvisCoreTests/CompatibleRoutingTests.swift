@@ -359,10 +359,10 @@ private actor RoutingSignal {
         phone.onEvent = { events.append($0) }
         phone.connect(to: pair)
 
-        for _ in 0..<80 where !events.contains(.ready(model: "qwen2.5:7b", realtimeEnabled: false)) {
+        for _ in 0..<80 where !events.contains(.ready(model: "qwen2.5:7b", realtimeEnabled: false, localVoiceEnabled: true)) {
             try await Task.sleep(for: .milliseconds(30))
         }
-        #expect(events.contains(.ready(model: "qwen2.5:7b", realtimeEnabled: false)))
+        #expect(events.contains(.ready(model: "qwen2.5:7b", realtimeEnabled: false, localVoiceEnabled: true)))
 
         let turnID = UUID()
         phone.sendControl(.textTurn(turnID: turnID, text: "今天晚饭吃什么"))
@@ -393,10 +393,10 @@ private actor RoutingSignal {
             try chatTextResponse("新模型已接管。")
         }
         controller.configureCompatible(service2)
-        for _ in 0..<80 where !events.contains(.ready(model: "llama3.2:3b", realtimeEnabled: false)) {
+        for _ in 0..<80 where !events.contains(.ready(model: "llama3.2:3b", realtimeEnabled: false, localVoiceEnabled: true)) {
             try await Task.sleep(for: .milliseconds(30))
         }
-        #expect(events.contains(.ready(model: "llama3.2:3b", realtimeEnabled: false)))
+        #expect(events.contains(.ready(model: "llama3.2:3b", realtimeEnabled: false, localVoiceEnabled: true)))
     }
 
     @Test @MainActor func compatibleHomeStatusReadbackFollowUpAndMinimalContext() async throws {

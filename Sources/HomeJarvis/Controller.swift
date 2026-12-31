@@ -137,6 +137,8 @@ final class Controller {
     private(set) var brain: CloudBrain?
     private(set) var compatibleBrain: CompatibleBrain?
     private(set) var cloudVision = false
+    private(set) var dataPolicy: DataPolicy = .realtime
+    private(set) var allowLAN = false
 
     var activeModelLabel: String {
         compatibleBrain?.model ?? brain?.model.label ?? "本地模式"
@@ -250,9 +252,114 @@ final class Controller {
         realtimeHub.clearContext()
     }
 
+    func applyDataPolicy(_ policy: DataPolicy, allowLAN: Bool = false) {
+        self.dataPolicy = policy
+        self.allowLAN = allowLAN
+        Task { @MainActor in
+            await mcpRegistry.updatePolicy(policy, allowLAN: allowLAN)
+        }
+        if !policy.allowsRealtimeCloud && (realtimeEnabled || realtimeHub.isRealtimeReady) {
+            configureRealtime(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
+        }
+        if !policy.allowsCloudModels {
+            if brain != nil {
+                clearBrainSessionState()
+                brain = nil
+                cloudVision = false
+                status = compatibleBrain.map { "已选择 " + $0.model } ?? "本地模式"
+            }
+            if let existing = compatibleBrain, !existing.endpoint.isAllowed(by: policy, allowLAN: allowLAN) {
+                clearBrainSessionState()
+                compatibleBrain = nil
+                status = "当前数据策略已停用外部兼容模型，已切换为本地模式"
+            }
+        }
+        if let pair = pairing, pair.host != "127.0.0.1", pair.remoteHost != nil, !policy.allowsRemoteFallback {
+            start(pair.host, show: false)
+        }
+        realtimeHub.notifyModelChanged()
+    }
+
+    func configureLocalSpeech(
+        asrMode: LocalSpeechSettings.ASRMode,
+        externalASR: (any LocalASRProvider)?,
+        asrEndpoint: SpeechServiceEndpoint? = nil,
+        asrError: String? = nil,
+        ttsMode: LocalSpeechSettings.TTSMode,
+        externalTTS: (any LocalTTSProvider)?,
+        ttsEndpoint: SpeechServiceEndpoint? = nil,
+        ttsError: String? = nil
+    ) {
+        realtimeHub.localVoicePipeline.configure(
+            asrMode: asrMode,
+            externalASR: externalASR,
+            asrEndpoint: asrEndpoint,
+            asrError: asrError,
+            ttsMode: ttsMode,
+            externalTTS: externalTTS,
+            ttsEndpoint: ttsEndpoint,
+            ttsError: ttsError
+        )
+        realtimeHub.notifyModelChanged()
+    }
+
+    func restoreLocalSpeech(
+        defaults: UserDefaults = .standard,
+        speechStore: LocalSpeechSettings.CredentialStore = .keychain,
+        policy: DataPolicy? = nil,
+        allowLAN: Bool? = nil
+    ) {
+        let effectivePolicy = policy ?? self.dataPolicy
+        let effectiveAllowLAN = allowLAN ?? self.allowLAN
+        let asrMode = LocalSpeechSettings.asrMode(in: defaults)
+        let ttsMode = LocalSpeechSettings.ttsMode(in: defaults)
+
+        var restoredASR: OpenAICompatibleASR?
+        var asrError: String?
+        if asrMode == .externalOpenAICompatible {
+            do {
+                restoredASR = try LocalSpeechSettings.restoreASR(
+                    from: defaults,
+                    store: speechStore,
+                    policy: effectivePolicy,
+                    allowLAN: effectiveAllowLAN
+                )
+            } catch {
+                asrError = error.localizedDescription
+            }
+        }
+
+        var restoredTTS: OpenAICompatibleTTS?
+        var ttsError: String?
+        if ttsMode == .externalOpenAICompatible {
+            do {
+                restoredTTS = try LocalSpeechSettings.restoreTTS(
+                    from: defaults,
+                    store: speechStore,
+                    policy: effectivePolicy,
+                    allowLAN: effectiveAllowLAN
+                )
+            } catch {
+                ttsError = error.localizedDescription
+            }
+        }
+
+        configureLocalSpeech(
+            asrMode: asrMode,
+            externalASR: restoredASR,
+            asrEndpoint: restoredASR?.endpoint,
+            asrError: asrError,
+            ttsMode: ttsMode,
+            externalTTS: restoredTTS,
+            ttsEndpoint: restoredTTS?.endpoint,
+            ttsError: ttsError
+        )
+    }
+
     func restoreBrain(
         defaults: UserDefaults = .standard,
         compatibleStore: CompatibleSettings.CredentialStore = .keychain,
+        speechStore: LocalSpeechSettings.CredentialStore = .keychain,
         cloudKeyLoader: (CloudModel) -> String? = BrainSettings.load
     ) {
         guard !restored else { return }
@@ -260,10 +367,33 @@ final class Controller {
         userDefaults = defaults
         movieFullScreen = defaults.object(forKey:"jarvis.movieFullScreen") as? Bool ?? true
         automatic = defaults.object(forKey:"jarvis.autoDesktop") as? Bool ?? true
+
+        let resolvedPolicy = withoutActuallyEscaping(cloudKeyLoader) { escapingLoader in
+            BrainSettings.dataPolicy(defaults, loadKey: escapingLoader)
+        }
+        let resolvedAllowLAN = BrainSettings.allowLAN(defaults)
+        dataPolicy = resolvedPolicy
+        allowLAN = resolvedAllowLAN
+        Task { @MainActor in
+            await mcpRegistry.updatePolicy(resolvedPolicy, allowLAN: resolvedAllowLAN)
+        }
+
+        restoreLocalSpeech(
+            defaults: defaults,
+            speechStore: speechStore,
+            policy: resolvedPolicy,
+            allowLAN: resolvedAllowLAN
+        )
+
         if CompatibleSettings.enabled(in: defaults) {
             desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? false
             do {
-                let service = try CompatibleSettings.restore(from: defaults, store: compatibleStore)
+                let service = try CompatibleSettings.restore(
+                    from: defaults,
+                    store: compatibleStore,
+                    policy: resolvedPolicy,
+                    allowLAN: resolvedAllowLAN
+                )
                 configureCompatible(service)
             } catch {
                 clearBrainSessionState()
@@ -276,6 +406,17 @@ final class Controller {
             }
             return
         }
+
+        guard resolvedPolicy.allowsCloudModels else {
+            desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? false
+            brain = nil
+            compatibleBrain = nil
+            cloudVision = false
+            realtimeEnabled = false
+            realtimeHub.configure(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
+            return
+        }
+
         let selection = BrainSettings.selection(defaults)
         desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? (selection != nil)
         if let (model,visual) = selection {
@@ -289,16 +430,19 @@ final class Controller {
                 vision: defaults.object(forKey:"jarvis.cloudVision") as? Bool ?? true
             )
         }
-        if defaults === UserDefaults.standard || defaults.object(forKey: BrainSettings.realtimeEnabledPreference) != nil {
+        if resolvedPolicy.allowsRealtimeCloud,
+           defaults === UserDefaults.standard || defaults.object(forKey: BrainSettings.realtimeEnabledPreference) != nil {
             let rt = BrainSettings.realtimeSelection(defaults, loadKey: cloudKeyLoader)
             configureRealtime(enabled: rt.enabled, model: rt.model, voice: rt.voice,
                               apiKey: rt.enabled ? (cloudKeyLoader(.luna) ?? "") : "")
+        } else {
+            configureRealtime(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
         }
     }
 
     func configureRealtime(enabled: Bool, model: RealtimeModel, voice: RealtimeVoice, apiKey: String) {
         let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        realtimeEnabled = enabled && hasKey && compatibleBrain == nil
+        realtimeEnabled = enabled && hasKey && compatibleBrain == nil && dataPolicy.allowsRealtimeCloud
         realtimeModel = model
         realtimeVoice = voice
         realtimeHub.configure(enabled: realtimeEnabled, model: model, voice: voice,
@@ -410,7 +554,9 @@ final class Controller {
             let port: UInt16 = (1024...65535).contains(configured) && configured != 8787 ? UInt16(configured) : 8788
             let configuredRemote = loopback ? nil : (UserDefaults.standard.string(forKey: "jarvis.remoteHost") ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let activeRemote = configuredRemote.flatMap { Pairing.isValidRemoteHost($0) ? $0 : nil }
+            let activeRemote = dataPolicy.allowsRemoteFallback
+                ? configuredRemote.flatMap { Pairing.isValidRemoteHost($0) ? $0 : nil }
+                : nil
             connectionStatus = "正在连接"
             revealNextCode = revealNextCode || show
             remote.dictation = { [weak self] id,input,progress in
@@ -521,7 +667,7 @@ final class Controller {
         onFeedback?(Feedback(status,warning:true))
     }
 
-    func handle(_ request: Request? = nil, text: String = "", shortcut: Bool = false, progress: Remote.Progress? = nil, input:Remote.Voice? = nil) async -> Feedback {
+    func handle(_ request: Request? = nil, text: String = "", shortcut: Bool = false, turnID: UUID? = nil, progress: Remote.Progress? = nil, input:Remote.Voice? = nil) async -> Feedback {
         if case .interrupt(let id) = request {
             guard activeTurn == id else { return Feedback("原任务已结束",warning:true) }
             interrupt(keepListening:true)
@@ -538,7 +684,7 @@ final class Controller {
         }
         let task = Task { @MainActor in
             guard !Task.isCancelled else { return Feedback("已停止",warning:true) }
-            return await self.process(request,text:text,shortcut:shortcut,progress:progress,input:input)
+            return await self.process(request,text:text,shortcut:shortcut,turnID:turnID,progress:progress,input:input)
         }
         job = task
         defer { job = nil; activeTurn = nil }
@@ -549,7 +695,7 @@ final class Controller {
         }
     }
 
-    private func process(_ request: Request?,text: String,shortcut: Bool,progress: Remote.Progress?,input:Remote.Voice?) async -> Feedback {
+    private func process(_ request: Request?,text: String,shortcut: Bool,turnID: UUID?,progress: Remote.Progress?,input:Remote.Voice?) async -> Feedback {
         guard !busy, !shortcut || pending == nil else {
             return Feedback((shortcut ? Self.received(text) : "") + "正在处理上一条指令")
         }
@@ -557,13 +703,20 @@ final class Controller {
         if case .dictation = request { handsFreeTurn = true }
         if talk.enabled && (activeTurn == nil || localTurn != activeTurn) { talk.stop() }
         defer { handsFreeTurn = false }
+        func beginHistoryTurn(_ title: String) {
+            if let turnID {
+                history.beginTurn(id: turnID, request: title, stage: "稍等一下…", activity: .thinking)
+            } else {
+                history.begin(title)
+            }
+        }
         switch request {
         case .ping, .stop, .interrupt, .realtimeSession: return Feedback("已连接")
-        case .audio, .live, .dictation: history.begin("语音指令")
-        case .text(let original), .conversation(let original): history.begin(String(original.prefix(240)))
-        case .confirm: history.begin("确认这一步")
-        case .cancel: history.begin("取消这一步")
-        case nil: history.begin(String(text.prefix(240)))
+        case .audio, .live, .dictation: beginHistoryTurn("语音指令")
+        case .text(let original), .conversation(let original): beginHistoryTurn(String(original.prefix(240)))
+        case .confirm: beginHistoryTurn("确认这一步")
+        case .cancel: beginHistoryTurn("取消这一步")
+        case nil: beginHistoryTurn(String(text.prefix(240)))
         }
         busy = true
         defer {
