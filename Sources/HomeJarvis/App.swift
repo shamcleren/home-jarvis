@@ -53,6 +53,7 @@ import JarvisLink
         model.refreshPermissions()
         model.restoreBrain()
         model.enableListener()
+        model.scheduleCatalog()
         model.showConsole = { [weak self] in self?.present() }
         companion = Companion(model)
         let args = CommandLine.arguments
@@ -72,6 +73,7 @@ import JarvisLink
                 do { try await Task.sleep(for:.seconds(2)) } catch { break }
                 model.refreshPermissions()
                 model.maintainListener()
+                model.scheduleCatalog()
             }
         }
     }

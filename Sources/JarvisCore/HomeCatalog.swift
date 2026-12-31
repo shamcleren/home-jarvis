@@ -1,0 +1,264 @@
+import Foundation
+
+/// Keep registry metadata local. Only approved types of control can become planner aliases.
+public struct HomeCatalog: Sendable {
+    struct Result<T:Decodable>: Decodable { let result:[T] }
+    struct DeviceRow: Decodable {
+        let id:String
+        let name,name_by_user,area_id,model,disabled_by:String?
+        let identifiers:[[String]]?
+    }
+    struct EntityRow: Decodable {
+        let device_id,original_name,name,disabled_by:String?
+        let entity_id,platform:String
+    }
+    struct AreaRow: Decodable { let area_id,name:String }
+    public struct Device: Sendable, Identifiable {
+        public let id,name,area,model:String
+        public let entities:[String]
+        public let controls:[HomeBinding]
+    }
+    public let devices:[Device]
+    public var entityCount:Int { devices.reduce(0) { $0 + $1.entities.count } }
+
+    init(devices:Data,entities:Data,areas:Data) throws {
+        let decoder = JSONDecoder()
+        let rows = try decoder.decode(Result<DeviceRow>.self,from:devices).result
+        let members = try decoder.decode(Result<EntityRow>.self,from:entities).result
+        let byID = Dictionary(grouping:members.filter { $0.platform == "xiaomi_home" },by:{$0.device_id})
+        let rooms = try decoder.decode(Result<AreaRow>.self,from:areas).result
+        self.devices = rows.compactMap { row -> Device? in
+            let entries = byID[row.id] ?? []
+            guard !entries.isEmpty || row.identifiers?.contains(where:{$0.first == "xiaomi_home"}) == true else { return nil }
+            let name = (row.name_by_user ?? row.name ?? "未命名").trimmingCharacters(in:.whitespacesAndNewlines)
+            let area = rooms.first(where:{$0.area_id == row.area_id})?.name ?? "未分区"
+            let model = row.model ?? ""
+            let controls = row.disabled_by == nil ? entries.compactMap { Self.control($0,name:name,model:model) } : []
+            let labels = entries.map { item in
+                let kind = String(item.entity_id.prefix(while:{$0 != "."}))
+                let label = (item.name ?? item.original_name ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+                return (label.isEmpty ? kind : label + " · " + kind) + (item.disabled_by == nil ? "" : "（未启用）")
+            }
+            return Device(id:row.id,name:name,area:area,model:model,entities:labels.sorted(),controls:controls)
+        }.sorted { ($0.area + $0.name).localizedStandardCompare($1.area + $1.name) == .orderedAscending }
+    }
+
+    private static func control(_ item:EntityRow,name:String,model:String) -> HomeBinding? {
+        let id = item.entity_id
+        guard item.disabled_by == nil, HomeBinding.validID(id), !name.isEmpty else { return nil }
+        let feature = (item.original_name ?? "").trimmingCharacters(in:.whitespaces)
+        let alias:String
+        if id.hasPrefix("light."), ["Light","灯","灯光","照明"].contains(feature),
+           model.contains(".light.") || model.contains(".ceiling.") || model.contains(".lamp.") {
+            alias = name.hasSuffix("灯") ? name : name + "智能灯"
+        } else if id.hasPrefix("switch."), model.contains(".switch.") || model.contains(".ctrl_") {
+            if feature == "开关 开关" { alias = name }
+            else if feature == "Left Switch Service 开关" || (feature.hasPrefix("左键-") && feature.hasSuffix(" 开关")) { alias = name + "左键" }
+            else if feature == "Right Switch Service 开关" || (feature.hasPrefix("右键-") && feature.hasSuffix(" 开关")) { alias = name + "右键" }
+            else { return nil }
+        } else { return nil }
+        guard !alias.contains("="), !alias.contains(where:\.isNewline) else { return nil }
+        return try? HomeBinding.parse(alias + "=" + id).first
+    }
+
+    /// Never replace a manually named circuit or guess between duplicate names.
+    public func merged(with manual:[HomeBinding]) -> [HomeBinding] {
+        let used = Set(manual.map(\.entity))
+        let names = Set(manual.map(\.name))
+        let proposed = devices.flatMap(\.controls)
+        let groups = Dictionary(grouping:proposed,by:\.name)
+        return manual + proposed.filter { !used.contains($0.entity) && !names.contains($0.name) && groups[$0.name]?.count == 1 }
+    }
+}
+
+extension HomeHub {
+    public func catalog() async throws -> HomeCatalog {
+        let results = try await registry()
+        return try HomeCatalog(devices:results.devices,entities:results.entities,areas:results.areas)
+    }
+}
+
+/// These are user-selected fixture aliases. The planner still decides the
+/// operation, negation, corrections and whether to ask a follow-up question.
+public enum RoomLighting:String,CaseIterable,Sendable {
+    case bedroom, dressing
+    public var label:String {
+        self == .bedroom ? "房间 / 卧室 / 主卧" : "小房间 / 衣帽间"
+    }
+    public var preference:String { "jarvis.home.room." + rawValue }
+    var place:String {
+        self == .bedroom ? #"(?<![小大客书次儿])(?:房间|卧室|主卧)"# : #"(?:小房间|衣帽间)"#
+    }
+    var fixture:String { place + #"(?:里面|里|那边)?的?(?:那盏|这盏|大|主)?灯"# }
+}
+
+public struct HomeTargets:Sendable {
+    public let devices:[HomeBinding]
+    private var displayNames = [String:String]()
+    public let current:String
+    public let focused:Bool
+    public private(set) var statusFollowUp = false
+    public init(_ sentence:String,bindings:[HomeBinding],rooms:[RoomLighting:String],afterQuery:Bool = false) throws {
+        // Never rewrite quoted text, dictation payloads or communication requests.
+        let literal = ["发送","消息","输入","说","打字","写","记录","提醒","搜索","搜一下","复制","翻译","「","“","\"","给他","发给","告诉","如果","假如","例如"]
+        guard !literal.contains(where:sentence.contains) else {
+            devices = bindings; current = sentence; focused = false; return
+        }
+        var line = sentence.filter { !$0.isWhitespace }
+        if afterQuery {
+            let short = line.filter { !$0.isPunctuation }
+            for room in RoomLighting.allCases where rooms[room]?.isEmpty == false {
+                if short.range(of:"^那?" + room.place + "(?:里|里面)?的?呢$",options:.regularExpression) != nil {
+                    line = String(short.dropFirst(short.hasPrefix("那") ? 1 : 0).dropLast()) + "灯开着吗"
+                    statusFollowUp = true
+                    break
+                }
+            }
+        }
+        var selected = Set<String>()
+        for room in RoomLighting.allCases {
+            guard let id = rooms[room], !id.isEmpty else { continue }
+            let pattern = room.fixture
+            guard line.range(of:pattern,options:.regularExpression) != nil else { continue }
+            guard let target = bindings.first(where:{$0.entity == id && !$0.isScene}) else {
+                throw Problem.message("正在等待「" + room.label + "」的设备同步，请在米家清单核对默认灯。")
+            }
+            selected.insert(id)
+            line = line.replacingOccurrences(of:pattern,with:target.name,options:.regularExpression)
+        }
+        // A specifically named fixture takes precedence over the room default.
+        for room in RoomLighting.allCases {
+            guard let id = rooms[room], let target = bindings.first(where:{$0.entity == id}) else { continue }
+            let names = room.label.components(separatedBy:" / ")
+            guard let prefix = names.first(where:target.name.hasPrefix) else { continue }
+            for item in bindings where item.name.hasPrefix(prefix) {
+                let suffix = String(item.name.dropFirst(prefix.count))
+                guard !suffix.isEmpty, suffix.contains("灯") || suffix.contains("开关") else { continue }
+                let pattern = room.place + "的?" + NSRegularExpression.escapedPattern(for:suffix)
+                guard line.range(of:pattern,options:.regularExpression) != nil else { continue }
+                line = line.replacingOccurrences(of:pattern,with:item.name,options:.regularExpression)
+                selected.insert(item.entity)
+            }
+        }
+        // Narrow an explicit fixture name even outside the two room defaults.
+        // Keep compound phrases such as “厨房和过道的灯” available to the full planner.
+        let coordinated = ["和","跟","以及","与","还有","、"].contains(where:line.contains)
+        if !coordinated {
+            for item in bindings where !item.isScene && item.name.hasSuffix("灯") && item.name.count > 1 {
+                let stem = NSRegularExpression.escapedPattern(for:String(item.name.dropLast()))
+                let pattern = stem + #"(?:里面|里)?的?灯(?!左键|右键)"#
+                guard line.range(of:pattern,options:.regularExpression) != nil else { continue }
+                line = line.replacingOccurrences(of:pattern,with:item.name,options:.regularExpression)
+                selected.insert(item.entity)
+            }
+        }
+        focused = !selected.isEmpty
+        devices = focused ? bindings.filter { selected.contains($0.entity) || line.contains($0.name) } : bindings
+        // Let the model see a light, not a keyboard "right key". Physical
+        // switch names are restored before approval, validation and execution.
+        if focused {
+            for room in RoomLighting.allCases {
+                guard let id = rooms[room], let device = devices.first(where:{$0.entity == id}) else { continue }
+                let alias = room == .bedroom ? "卧室灯" : "衣帽间主灯"
+                guard !bindings.contains(where:{$0.name == alias && $0.entity != id}) else { continue }
+                displayNames[device.name] = alias
+                line = line.replacingOccurrences(of:device.name,with:alias)
+            }
+        }
+        current = focused ? line : sentence
+    }
+    public var allowedNames:[String]? {
+        focused ? devices.map { displayNames[$0.name] ?? $0.name } : nil
+    }
+    public var context:String {
+        if let allowedNames {
+            let entries = zip(devices,allowedNames).map { item,name in
+                "「" + name + "」" + (item.isSwitch ? "可开关、查询" : "可开关、查询、调光")
+            }
+            return "照明工具支持的目标和动作 " + entries.joined(separator:"，")
+        }
+        let names = devices.map(\.plannerLabel)
+        return " · 家庭别名 " + (names.isEmpty ? "未配置" : names.joined(separator:"、"))
+    }
+    public func resolve(_ plan:Plan) throws -> Plan {
+        guard focused else { return plan }
+        let steps = try plan.steps.map { step -> ToolCall in
+            guard step.action.household, !statusFollowUp || step.action == .homeStatus,
+                  let device = devices.first(where:{(displayNames[$0.name] ?? $0.name) == step.text}) else {
+                throw Problem.message("未能确认灯具，未执行。目标为" + devices.map(\.name).joined(separator:"、"))
+            }
+            return ToolCall(step.action,value:step.value,text:device.name)
+        }
+        return Plan(reply:plan.reply,steps:steps)
+    }
+}
+
+extension HomeTargets {
+    /// The model chooses the plan. Independently require the complete utterance
+    /// to support each proposed light and direction, with no unexplained words.
+    public func allowsImmediateLighting(_ steps:[ToolCall]) -> Bool {
+        guard !statusFollowUp, (1...6).contains(steps.count),
+              !current.contains(where:{"?？「」“”\"‘’『』".contains($0)}) else { return false }
+        var text = current.filter { !$0.isWhitespace && !"，,。！!、；;.".contains($0) }
+        let verbs:[Tool:String] = [
+            .homeOn:"(?:打开|开启|点亮|开起来|开上|开了|开)",
+            .homeOff:"(?:关闭|关掉|关上|关了|熄灭|关)"
+        ]
+        var names = [String]()
+        for step in steps {
+            guard verbs[step.action] != nil, step.valid,
+                  let device = devices.first(where:{$0.name == step.text}), !device.isScene else { return false }
+            let name = displayNames[device.name] ?? device.name
+            // A switch may be a camera setting or appliance. Only lighting aliases
+            // and the owner's explicitly selected room fixtures are eligible.
+            guard !device.isSwitch || name.hasSuffix("灯") || name.hasSuffix("灯左键") || name.hasSuffix("灯右键") else { return false }
+            let compact = name.filter { !$0.isWhitespace }
+            guard !compact.isEmpty else { return false }
+            names.append(compact)
+        }
+        guard Set(names).count == names.count else { return false }
+        // Preserve mention order even when the planner reorders independent tools.
+        let prefix = #"(?:请|麻烦|帮忙|帮我|给我|替我|把|将|先|再|然后|顺便|现在|给|也|都|一起|全部|一下|下)*"#
+        let suffix = #"(?:一下|下|吧|啊|呀|啦|谢谢)*"#
+        let join = #"(?:还有|以及|和|跟|与|并且|并)?"#
+        var remaining = Set(names.indices)
+        var shared:Tool?
+        var waiting = [Tool]()
+        func take(_ pattern:String) -> Bool {
+            guard let match = text.range(of:"^" + pattern,options:.regularExpression), !match.isEmpty else { return false }
+            text.removeSubrange(match)
+            return true
+        }
+        while !remaining.isEmpty {
+            if remaining.count != names.count { _ = take(join) }
+            _ = take(prefix)
+            let leading = verbs.first { take($0.value) }?.key
+            _ = take(prefix)
+            guard let i = remaining.sorted(by:{names[$0].count > names[$1].count}).first(where:{ index in
+                let name = NSRegularExpression.escapedPattern(for:names[index])
+                let pattern = name.replacingOccurrences(of:"灯",with:"(?:里|里面)?的?灯")
+                if take(pattern) { return true }
+                // “厨房和过道的灯” shares the final noun.
+                return remaining.count > 1 && name.hasSuffix("灯") && name.count > 1 &&
+                    take(String(name.dropLast()) + "(?=和|跟|与|以及)")
+            }) else { return false }
+            remaining.remove(i)
+            let action = steps[i].action
+            if let leading {
+                guard waiting.isEmpty, leading == action else { return false }
+                shared = leading
+            } else if let shared {
+                guard shared == action else { return false }
+            } else {
+                waiting.append(action)
+                _ = take(prefix)
+                if let trailing = verbs.first(where:{ take($0.value) })?.key {
+                    guard waiting.allSatisfy({$0 == trailing}) else { return false }
+                    waiting.removeAll()
+                }
+            }
+            _ = take(suffix)
+        }
+        return text.isEmpty && waiting.isEmpty
+    }
+}

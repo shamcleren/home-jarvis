@@ -7,7 +7,7 @@ enum BrainSettings {
     static let visualPreference = "jarvis.cloud.visualModel"
     static func selection(_ defaults: UserDefaults) -> (CloudModel,CloudModel)? {
         guard let name = defaults.string(forKey:preference) else { return nil }
-        let retired = ["gpt-6-luna","gemini-4-hydrogen"]
+        let retired = ["gemini-4-hydrogen"]
         let previous = defaults.string(forKey:visualPreference)
         if retired.contains(name) {
             defaults.set(CloudModel.helium.rawValue,forKey:preference)
@@ -84,8 +84,8 @@ enum BrainSettings {
 struct BrainPanel: View {
     let controller: Controller
     @Environment(\.dismiss) private var dismiss
-    @State private var model: CloudModel = .helium
-    @State private var visualModel: CloudModel = .helium
+    @State private var model: CloudModel = .luna
+    @State private var visualModel: CloudModel = .terra
     @State private var key = ""
     @State private var summary = ""
     @State private var testing = false
@@ -124,7 +124,7 @@ struct BrainPanel: View {
             Text("家庭助手 · 大脑设置").font(.title2.bold())
             Picker("日常对话与工具", selection: Binding(get: { model }, set: { next in
                 if next.isGoogle != model.isGoogle { key = "" }
-                if visualModel == model { visualModel = next.visualDefault }
+                if visualModel == model.visualDefault { visualModel = next.visualDefault }
                 model = next
                 summary = ""
             })) {
@@ -187,7 +187,7 @@ struct BrainPanel: View {
         }.padding(24).frame(width: 550).disabled(testing)
         .interactiveDismissDisabled(testing)
         .onAppear {
-            model = controller.brain?.model ?? .helium
+            model = controller.brain?.model ?? .luna
             visualModel = controller.brain?.visualModel ?? model.visualDefault
             vision = controller.brain == nil ? (UserDefaults.standard.object(forKey:"jarvis.cloudVision") as? Bool ?? true) : controller.cloudVision
         }

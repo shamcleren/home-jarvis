@@ -37,6 +37,23 @@ import JarvisLink
             }
             return
         }
+        if CommandLine.arguments.contains("--catalog-check") {
+            do {
+                guard let hub = HomeSettings.load() else { report("no hub"); return }
+                let catalog = try await hub.catalog()
+                let manual = HomeSettings.bindings()
+                let bindings = catalog.merged(with:manual)
+                report("devices=\(catalog.devices.count) entities=\(catalog.entityCount) bindings=\(bindings.count)")
+                for device in catalog.devices {
+                    report(device.area + " " + device.name + " " + device.model + " " + String(device.entities.count) + " " + device.controls.map(\.name).joined(separator:"、"))
+                }
+                for item in bindings where !item.isScene {
+                    do { report(try await hub.check(item)) }
+                    catch { report(item.name + " " + error.localizedDescription) }
+                }
+            } catch { report("sync " + error.localizedDescription) }
+            return
+        }
         if CommandLine.arguments.contains("--home-check") {
             do {
                 try await HomeHub.probe(HomeSettings.address)
@@ -50,22 +67,29 @@ import JarvisLink
             return
         }
         if CommandLine.arguments.contains("--household-plan") {
-            guard let key = BrainSettings.load(.helium) else { report("unavailable"); return }
-            let planner = BrainSettings.brain(model:.helium,visual:.helium,key:key)
-            let examples:[(String,[ToolCall])] = [
-                ("帮忙把客厅的灯打开", [.init(.homeOn,text:"客厅灯")]),
-                ("客厅的灯调到百分之三十", [.init(.homeBrightness,value:30,text:"客厅灯")]),
-                ("关一下客厅灯", [.init(.homeOff,text:"客厅灯")]),
-                ("先别关客厅灯", []),
-                ("我要看电影，切到观影模式", [.init(.homeScene,text:"观影模式")])
-            ]
+            guard let (model,visual) = BrainSettings.selection(.standard),
+                  let key = BrainSettings.load(model) else { report("unavailable"); return }
+            let planner = BrainSettings.brain(model:model,visual:visual,key:key)
             // Fixtures only. No HA endpoint, client, desktop or device action.
-            for (text,expected) in examples {
+            guard let fixtures = try? HomeBinding.parse("客厅灯=light.demo\n床头开关=switch.demo\n观影模式=scene.movie") else { return }
+            let examples:[(String,[ToolCall],Bool)] = [
+                ("帮忙把客厅的灯打开", [.init(.homeOn,text:"客厅灯")],true),
+                ("打开房间的灯", [.init(.homeOn,text:"床头开关")],true),
+                ("把卧室的灯关掉", [.init(.homeOff,text:"床头开关")],true),
+                ("先别关客厅灯", [],false),
+                ("卧室灯开着吗", [.init(.homeStatus,text:"床头开关")],false),
+                ("客厅的灯调到百分之三十", [.init(.homeBrightness,value:30,text:"客厅灯")],false),
+                ("切到观影模式", [.init(.homeScene,text:"观影模式")],false)
+            ]
+            for (text,expected,immediate) in examples {
                 let start = ContinuousClock.now
                 do {
-                    let plan = try await planner.plan(text,context:[],state:"家庭别名 灯 客厅灯、场景 观影模式",mediaOnly:false)
-                        .checked(mediaOnly:false,desktop:true)
-                    report("plan-only \(text) matched=\(plan.steps == expected) \(start.duration(to:.now))")
+                    let targets = try HomeTargets(text,bindings:fixtures,rooms:[.bedroom:"switch.demo"])
+                    let proposed = try await planner.plan(targets.current,context:[],state:targets.context,
+                        mediaOnly:false,fixtures:targets.allowedNames)
+                    let plan = try targets.resolve(proposed).checked(mediaOnly:false,desktop:true)
+                    let direct = targets.allowsImmediateLighting(plan.steps)
+                    report("plan-only \(model.label) \(text) matched=\(plan.steps == expected && direct == immediate) direct=\(direct) actions=\(plan.steps.map { $0.action.rawValue }) \(start.duration(to:.now))")
                 } catch { report("plan-only \(text) failed") }
             }
             return
@@ -90,9 +114,12 @@ import JarvisLink
             report("\(label) \(elapsed) updates=\(updates) \(reply.provider ?? "") \(reply.transcript ?? "") \(reply.confidence ?? "") \(reply.answer ?? "") \(actions)")
             return true
         }
-        if CommandLine.arguments.contains("--home-control-check") {
-            // The test client has no path to approve a device write.
-            for query in ["家里哪些灯开着","打开客厅灯，关掉厨房灯","先别开过道灯"] {
+        if CommandLine.arguments.contains("--home-control-check") || CommandLine.arguments.contains("--room-check") {
+            // Read-only prompts only. Explicit lighting commands now bypass approval.
+            let queries = CommandLine.arguments.contains("--room-check")
+                ? ["卧室灯现在开着吗","那小房间呢","那卧室的呢"]
+                : ["客厅灯开着吗","厨房和过道的灯现在亮着吗"]
+            for query in queries {
                 let start = ContinuousClock.now
                 let result: Feedback? = await withCheckedContinuation { done in
                     client.send(.text(query),to:original) { done.resume(returning:$0) }
@@ -140,6 +167,9 @@ import JarvisLink
             var watched = false
             let result:Feedback? = await withCheckedContinuation { done in
                 client.send(.dictation(id),to:original) { update in
+                    if movie && !update.message.contains("正在看") && !update.message.hasPrefix("边听边做") {
+                        report("stage \(start.duration(to:.now)) \(update.message)")
+                    }
                     if update.message.contains("正在看"), !watched {
                         watched = true
                         report("watch \(start.duration(to:.now))")
@@ -277,9 +307,9 @@ import JarvisLink
         @objc func play(_ sender: NSButton) { played = true }
     }
 
-    // Exercise both visual providers with real AppKit controls, without sharing any desktop pixels.
+    // Exercise the selected visual provider with real AppKit controls, without sharing any desktop pixels.
     static func visual(_ report: (String) -> Void) async {
-        for model: CloudModel in [.helium] {
+        for model: CloudModel in [BrainSettings.selection(.standard)?.1 ?? .terra] {
             guard let bytes = CloudSetup.keychain(model), let key = String(data:bytes, encoding:.utf8) else {
                 report(model.rawValue + " unavailable"); continue
             }

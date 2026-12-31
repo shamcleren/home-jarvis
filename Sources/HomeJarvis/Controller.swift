@@ -100,7 +100,9 @@ final class Controller {
         guard let last = lastTurn[channel], last.duration(to:.now) < .seconds(120) else { return [] }
         return conversations[channel] ?? []
     }
-    private func remember(_ memory:String, channel:Channel) {
+    private var lastWasHomeQuery = false
+    private func remember(_ memory:String, channel:Channel,homeQuery:Bool = false) {
+        if channel == .native { lastWasHomeQuery = homeQuery }
         conversations[channel] = Array((recent(channel) + [String(memory.prefix(440))]).suffix(2))
         lastTurn[channel] = .now
     }
@@ -217,6 +219,12 @@ final class Controller {
         }
     }
     var homeSettingsVisible = false
+    var catalog:HomeCatalog?
+    var catalogNotice = "尚未同步"
+    var catalogSyncing = false
+    @ObservationIgnored var catalogRevision = UUID()
+    @ObservationIgnored var syncDue = Date.distantPast
+    var rooms = HomeSettings.rooms()
     var bindings = HomeSettings.bindings()
     var hub:HomeHub? = HomeSettings.load()
     enum Approval {
@@ -465,6 +473,25 @@ final class Controller {
             onFeedback?(response)
             return response
         }
+        func executeHome(_ home:HomeApproval) async throws -> Feedback {
+            guard ContinuousClock.now < home.expires, let hub,
+                  home.items.allSatisfy({ bindings.contains($0.device) }) else {
+                throw Problem.message("家居确认已失效")
+            }
+            reportStep?("正在核对家居设备…",false)
+            try await hub.validateBatch(home.items.map(\.device))
+            for item in home.items {
+                try Task.checkCancellation()
+                guard session == generation, bindings.contains(item.device), ContinuousClock.now < home.expires
+                else { throw Problem.message("家居确认已失效") }
+                reportStep?("正在" + item.description + "…",false)
+                let outcome = try await hub.executeConfirmed(item.call,device:item.device)
+                guard session == generation else { return Feedback("已停止",warning:true) }
+                reportStep?(outcome,true)
+            }
+            remember(home.sentence + " → " + home.summary,channel:channel)
+            return reply(actions.joined(separator:"，"))
+        }
         do {
             switch request {
             case .ping, .stop, .interrupt: return Feedback("已连接")
@@ -476,23 +503,7 @@ final class Controller {
             case .confirm(let id):
                 if case .home(let home) = pending, home.id == id {
                     pending = nil
-                    guard ContinuousClock.now < home.expires, let hub,
-                          home.items.allSatisfy({ bindings.contains($0.device) }) else {
-                        throw Problem.message("家居确认已失效")
-                    }
-                    reportStep?("正在核对家居设备…",false)
-                    try await hub.validateBatch(home.items.map(\.device))
-                    for item in home.items {
-                        try Task.checkCancellation()
-                        guard session == generation, bindings.contains(item.device), ContinuousClock.now < home.expires
-                        else { throw Problem.message("家居确认已失效") }
-                        reportStep?("正在" + item.description + "…",false)
-                        let outcome = try await hub.executeConfirmed(item.call,device:item.device)
-                        guard session == generation else { return Feedback("已停止",warning:true) }
-                        reportStep?(outcome,true)
-                    }
-                    remember(home.sentence + " → " + home.summary,channel:channel)
-                    return reply(actions.joined(separator:"，"))
+                    return try await executeHome(home)
                 }
                 guard desktopEnabled, case .desktop(let action) = pending, id == action.id else { throw Problem.message("确认已失效") }
                 pending = nil
@@ -578,22 +589,27 @@ final class Controller {
                     target = foreground
                 }
                 if let brain {
-                    reportStep?("正在理解意图（" + provider + "）…",false)
-                    let previous = recent(channel)
-                    var state = "全局媒体键，播放状态未知"
-                    if !shortcut && desktopEnabled { state += " · 目标应用 " + (target?.localizedName ?? "未选择") }
-                    if !shortcut {
-                        let names = bindings.map(\.plannerLabel)
-                        state += " · 家庭别名 " + (names.isEmpty ? "未配置" : names.joined(separator:"、"))
-                    }
-                    if let opened = live.opened { state += " · 已提前打开" + (opened.localizedName ?? "播放器") + "，仍需返回完整动作" }
-                    let plan = try await brain.plan(sentence, context:previous, state:state, mediaOnly:shortcut)
-                    guard generation == session, !shortcut || shortSession == shortcutID else { return Feedback("已停止",warning:true) }
                     guard !Self.veto(sentence) else {
                         conversations[channel] = nil
                         return reply("好的，保持不变。")
                     }
-                    _ = try plan.checked(mediaOnly:shortcut, desktop:desktopEnabled)
+                    reportStep?("正在理解意图（" + provider + "）…",false)
+                    let previous = recent(channel)
+                    var state = "全局媒体键，播放状态未知"
+                    if !shortcut && desktopEnabled { state += " · 目标应用 " + (target?.localizedName ?? "未选择") }
+                    let targets = shortcut ? nil : try HomeTargets(sentence,bindings:bindings,rooms:rooms,
+                        afterQuery:lastWasHomeQuery && !previous.isEmpty)
+                    // Keep the home inventory out of a standalone film search.
+                    if let targets, !(sentence.contains("腾讯视频") && sentence.contains("搜") &&
+                        !["灯","开关","场景","模式","家电","米家"].contains(where:sentence.contains) &&
+                        !bindings.contains(where:{sentence.contains($0.name)})) {
+                        state = targets.focused ? targets.context : state + targets.context
+                    }
+                    if let opened = live.opened { state += " · 已提前打开" + (opened.localizedName ?? "播放器") + "，仍需返回完整动作" }
+                    let proposal = try await brain.plan(targets?.current ?? sentence, context:previous, state:state,
+                                                    mediaOnly:shortcut,fixtures:targets?.allowedNames)
+                    guard generation == session, !shortcut || shortSession == shortcutID else { return Feedback("已停止",warning:true) }
+                    let plan = try (targets?.resolve(proposal) ?? proposal).checked(mediaOnly:shortcut, desktop:desktopEnabled)
                     // Resolve all named apps before starting a multi-step request.
                     if plan.steps.count > 1 {
                         for step in plan.steps where step.action == .openApp {
@@ -627,19 +643,20 @@ final class Controller {
                         }
                         guard let hub else { throw Problem.message("请在「米家」中连接 Home Assistant") }
                         if step.action == .homeStatus {
-                            for item in items {
-                                reportStep?("正在" + item.description + "…",false)
-                                let result = try await hub.check(item.device)
-                                guard session == generation else { return Feedback("已停止",warning:true) }
-                                reportStep?(result,true)
-                            }
+                            reportStep?("正在查询" + items.map { $0.device.name }.joined(separator:"、") + "…",false)
+                            let results = try await hub.readStatuses(items.map(\.device))
+                            guard session == generation else { return Feedback("已停止",warning:true) }
+                            for result in results { reportStep?(result,true) }
                             // Retain referents only, never HA identifiers, addresses or physical state.
-                            remember(sentence + " → 已查询" + items.map { $0.device.name }.joined(separator:"、"),channel:channel)
+                            remember(sentence + " → 已查询" + items.map { $0.device.name }.joined(separator:"、"),channel:channel,homeQuery:true)
                             return reply(actions.joined(separator:"；"))
+                        }
+                        let approval = HomeApproval(items:items,sentence:sentence)
+                        if targets?.allowsImmediateLighting(plan.steps) == true {
+                            return try await executeHome(approval)
                         }
                         try await hub.validateBatch(items.map(\.device))
                         guard session == generation else { return Feedback("已停止",warning:true) }
-                        let approval = HomeApproval(items:items,sentence:sentence)
                         present(.home(approval))
                         return reply("请确认是否" + approval.summary)
                     }
@@ -728,7 +745,7 @@ final class Controller {
         }
     }
 
-    // A final veto for unambiguous cancellations even if a model returns a positive action.
+    // Unambiguous vetoes are immediate and never require a cloud round trip.
     private static func veto(_ raw: String) -> Bool {
         let s = raw.filter { !$0.isWhitespace && !$0.isPunctuation }
         return ["不要暂停","别暂停","先别暂停","不用暂停","先不要暂停","别动","算了","算了别动",
@@ -867,6 +884,8 @@ final class Controller {
             else { reportStep?("已执行 · " + proposal.summary,true) }
             if remaining.count > 1 {
                 if step == .enter && searchTitle != nil && cloudVision { try await watch.waitForSearch(target) }
+                // The AX search-field value was already read back after typing.
+                else if searchTitle != nil, case .type = step { try Task.checkCancellation() }
                 else { try await Task.sleep(for:.milliseconds(step == .enter ? 1300 : searchTitle == nil ? 420 : 120)) }
             }
         }

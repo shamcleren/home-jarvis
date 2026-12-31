@@ -112,9 +112,9 @@ extension Command {
 
     public static func checkPlayback(_ app: NSRunningApplication, watch:WindowWatch? = nil) async throws -> Playback {
         let name = app.localizedName ?? "视频"
-        for _ in 0..<7 {
+        for _ in 0..<14 {
             if isMovieWindow(app) { break }
-            try await Task.sleep(for:.milliseconds(300))
+            try await Task.sleep(for:.milliseconds(150))
         }
         let unknown = Playback("已发出播放操作，暂时无法确认播放窗口。")
         guard isMovieWindow(app), let id = Desktop.frontWindow(app) else { return unknown }
@@ -131,7 +131,7 @@ extension Command {
         }
         guard var previous = videoRegion(first.image) else { return unknown }
         var changed = 0
-        for interval in [300,320,460,700,900] {
+        for interval in [210,240,320,420,600,900] {
             try await Task.sleep(for:.milliseconds(interval))
             guard let frame = try await sample(),
                   let current = videoRegion(frame.image),

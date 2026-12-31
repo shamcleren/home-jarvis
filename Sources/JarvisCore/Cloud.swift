@@ -3,17 +3,21 @@ import Foundation
 public enum CloudModel: String, CaseIterable, Sendable {
     case helium = "gemini-4-helium"
     case neon = "gemini-4-neon"
+    case luna = "gpt-6-luna"
+    case terra = "gpt-6.1-terra"
     case astra = "gpt-6.3-astra"
 
     public var label: String {
         switch self {
         case .helium: "Gemini 4 Helium"
         case .neon: "Gemini 4 Neon"
+        case .luna: "GPT-6 Luna"
+        case .terra: "GPT-6.1 Terra"
         case .astra: "GPT-6.3 Astra"
         }
     }
     public var isGoogle: Bool { self == .helium || self == .neon }
-    public var visualDefault: Self { self }
+    public var visualDefault: Self { self == .luna ? .terra : self }
     public var visualOptions: [Self] { Self.allCases }
     public var service: String { "local.homejarvis.mac." + (isGoogle ? "gemini" : "openai") }
     public var environment: [String] {
@@ -211,7 +215,7 @@ public struct CloudBrain: Sendable {
                 "input":[["role":"user","content":parts] as Object],
                 "tools":[function], "tool_choice":["type":"function","name":name],
                 "parallel_tool_calls":false,"store":false,"max_output_tokens":2048,
-                "reasoning":["effort":"low"]
+                "reasoning":["effort":selected == .astra ? "low" : "none"]
             ]
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -262,23 +266,29 @@ public struct CloudBrain: Sendable {
         return "请求未被接受，请检查模型和服务状态"
     }
 
-    public func plan(_ text: String, context: [String], state: String, mediaOnly: Bool) async throws -> Plan {
-        let actions = Tool.allCases.filter { !mediaOnly || $0.media }.map(\.rawValue)
+    public func plan(_ text: String, context: [String], state: String, mediaOnly: Bool, fixtures: [String]? = nil) async throws -> Plan {
+        let householdOnly = fixtures?.isEmpty == false && !mediaOnly
+        var textSchema:Object = ["type":"string"]
+        if householdOnly { textSchema["enum"] = fixtures }
+        let actions = Tool.allCases.filter { (!mediaOnly || $0.media) && (!householdOnly || $0.household) }.map(\.rawValue)
         let item: [String: Any] = [
             "type":"object", "additionalProperties":false, "required":["action","value","text"],
             "properties":["action":["type":"string","enum":actions] as [String:Any],
-                          "value":["type":"integer"], "text":["type":"string"]]
+                          "value":["type":"integer"], "text":textSchema]
         ]
         let schema: [String: Any] = [
             "type":"object", "additionalProperties":false, "required":["reply","steps"],
             "properties":["reply":["type":"string"],"steps":["type":"array","items":item] as [String:Any]]
         ]
-        let prompt = """
-        中文 Mac 管家。只处理 current，history 已结束不可重放。闲聊和纯知识问答用空 steps 自然回答。追问时结合最近两轮理解“它、刚才那个、那…呢”。改口只执行更正后的部分，不重复之前动作。纠正明显同音错字，保留否定，外发原文不改。仅执行最终明确意图，引用、取消、假设、歧义、超出工具范围均不操作，必要时追问。只调用一次 home_plan。reply 简短中文，不预报成功。最多六步，未用参数填0或空串。
-        播放暂停是切换键。seek 整数秒后退为负，仅发一次方向键。系统音量0到100，小一点默认-10。systemStatus 查音量。看进度用 inspect 不猜。
-        家电只用家庭工具，text 必须是已配置的别名。可一次查询多盏灯和开关 homeStatus，也可一次控制多盏 homeOn、homeOff、homeBrightness（仅调光灯，1到100）。查询与控制分开。已有场景 homeScene 必须单独调用。组和组内左右键不要重复操作。问哪些灯亮着时查询已配置的灯和照明开关。只执行明确要求的范围，纠正口误后每个目标最多一次，否定的动作不要调用。缺少范围时先追问，未配置的设备提示到「米家」添加，禁止代换、桌面操作或声称已执行。
+        let prompt = householdOnly ? """
+        中文家居管家。只理解 current，state 列出的灯均已接入，可以开、关和查询。用户的房间别称已替换成准确设备名。history 仅供追问，不能重放。只调用一次 home_plan，reply 简短非空单行，不预报成功。只按最终明确意图操作，取消、否定、引用、假设、歧义、未配置或超出范围时返回空 steps 并说明，不代换设备。每个设备单独一步，最多六步，text 精确复制「」内别名，value 固定 0。开灯用 homeOn，关灯 homeOff，问是否开着用 homeStatus。明确调光时对可调光目标用 homeBrightness，value 为百分比整数 1 到 100。查询和控制分开。
+        """ : """
+        中文 Mac 管家。只处理 current，history 已结束不可重放。闲聊和纯知识问答用空 steps 自然回答。追问时结合最近两轮理解“它、刚才那个、那…呢”。改口只执行更正后的部分，不重复之前动作。纠正明显同音错字，保留否定，外发原文不改。仅执行最终明确意图，引用、取消、假设、歧义、超出工具范围均不操作，必要时追问。只调用一次 home_plan。reply 必须为非空、单行、简短中文，不预报成功。最多六步。动作参数严格遵守以下格式。
+        非数值动作 value 固定为 0。只有 seek、adjustSystemVolume、systemVolume、homeBrightness 有数值。媒体键、音量、seek、systemStatus 的 text 必须为空字符串。
+        播放暂停是切换键。seek 整数秒后退为负，仅发一次方向键。绝对音量用 systemVolume，0到100。调大调小用 adjustSystemVolume，调小一点 value=-10。systemStatus 查音量。看进度用 inspect 不猜。
+        家电只用家庭工具。每个设备单独一个 step，text 必须精确复制一个「」内的别名，去掉括号，禁止包括类别或合并多个名字。查询多个设备必须分别生成多个 homeStatus。控制用 homeOn、homeOff、homeBrightness（仅调光灯，1到100）。查询与控制分开。已有场景 homeScene 必须单独调用。组和组内左右键不要重复操作。问哪些灯亮着时查询已配置的灯和照明开关。只执行明确要求的范围，纠正口误后每个目标最多一次，否定的动作不要调用。缺少范围时先追问，未配置的设备提示到「米家」添加，禁止代换、桌面操作或声称已执行。
         通用窗口和导航用 macAction，text 只填以下一个英文操作名：\(MacAction.names)。操作指定应用时先 openApp；还原最小化用 restore，最大化用 maximize。切回上一个应用只用 previousApp。用户纠正窗口位置时只用 leftHalf 或 rightHalf，不重复打开应用。切换标签是 nextTab 或 previousTab，翻页用 pageDown 或 pageUp。读前台应用用 frontApp。不要用键盘输入模拟快捷键。
-        openApp 写应用名。窗口操作放最后，inspect 写问题，click 写控件，type 写原文，enter 必须最后。发送、提交、删除需用户确认。orcaMessage 仅填消息。腾讯视频搜片或播放只用一个 tencentSearch 或 tencentPlay，text 仅片名，默认原版正片，不付费。播放后全屏由本机处理，别追加步骤。单独要求全屏或退出全屏用 macAction 的 fullScreen 或 exitFullScreen。
+        openApp 写应用名。窗口操作放最后，inspect 写问题，click 写控件，type 写原文，enter 必须最后。发送、提交、删除需用户确认。orcaMessage 仅填消息。腾讯视频搜片并播放时 steps 只有一项 tencentPlay；只搜索时只有一项 tencentSearch。它们已包含打开应用、搜索、点击，不另加 openApp、play、click 或其他步骤。text 仅为片名，value=0，默认原版正片，不付费。播放后全屏由本机处理，别追加步骤。单独要求全屏或退出全屏用 macAction 的 fullScreen 或 exitFullScreen。
         """
         let input = try JSONSerialization.data(withJSONObject: ["current":text,"history":context,"state":state] as [String:Any])
         return try await invoke(Plan.self, name:"home_plan", instructions:prompt,

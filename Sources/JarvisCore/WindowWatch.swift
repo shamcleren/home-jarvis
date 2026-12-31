@@ -9,6 +9,7 @@ import Observation
     public private(set) var name: String?
     @ObservationIgnored private var task:Task<Void,Never>?
     @ObservationIgnored private var latest:Desktop.Frame?
+    private var searching = false
     private var pid:pid_t?
     private var updated = ContinuousClock.now
     private var revision = UUID()
@@ -53,7 +54,7 @@ import Observation
                         self.name = app.localizedName
                     } else { self.latest = nil; self.name = nil }
                 } else { self.latest = nil; self.name = nil }
-                do { try await Task.sleep(for:.milliseconds(215)) } catch { return }
+                do { try await Task.sleep(for:.milliseconds(self.searching ? 110 : 215)) } catch { return }
             }
         }
     }
@@ -66,6 +67,8 @@ import Observation
 
     /// Observe a transition then a stable frame. Bound the wait for animated results.
     public func waitForSearch(_ app:NSRunningApplication) async throws {
+        searching = true
+        defer { searching = false }
         let baseline = changes
         let before = frames
         var lastChange = changes
@@ -76,7 +79,7 @@ import Observation
             guard app.isActive else { throw Problem.message("目标已切换，已停止") }
             guard frames > lastFrame, recent(app) != nil else { continue }
             lastFrame = frames
-            if frames >= before + 3, changes > baseline, changes == lastChange, start.duration(to:.now) >= .milliseconds(650) { return }
+            if frames >= before + 4, changes > baseline, changes == lastChange, start.duration(to:.now) >= .milliseconds(520) { return }
             lastChange = changes
         }
     }

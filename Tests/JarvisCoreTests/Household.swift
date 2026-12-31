@@ -137,7 +137,7 @@ private actor FakeHA {
 
 @Test func wallSwitches() async throws {
     let wall = try #require(HomeBinding.parse("客厅开关一左键=switch.wall_left").first)
-    #expect(wall.plannerLabel == "开关 客厅开关一左键")
+    #expect(wall.plannerLabel == "开关「客厅开关一左键」")
     let hub = try HomeHub(address:"http://127.0.0.1:8123",key:"fixture") { request in
         switch request.url?.path {
         case "/api/states":
@@ -181,4 +181,30 @@ private actor FakeHA {
     await #expect(throws:Problem.self) {
         try await hub.executeConfirmed(.init(.homeOn,text:group.name),device:group)
     }
+}
+
+@Test @MainActor func automaticLightRoundTrip() async throws {
+    let hub = FakeHA()
+    let controller = Controller()
+    controller.bindings = try HomeBinding.parse("客厅灯=light.living_room")
+    controller.hub = try HomeHub(address:"http://localhost:8123",key:"fixture") { try await hub.send($0) }
+    func command(_ sentence:String,action:Tool) async throws -> Feedback {
+        let plan = Plan(reply:"好的",steps:[ToolCall(action,text:"客厅灯")])
+        let args = String(decoding:try JSONEncoder().encode(plan),as:UTF8.self)
+        let tool = ["type":"function_call","status":"completed","name":"home_plan","arguments":args]
+        let data = try JSONSerialization.data(withJSONObject:["status":"completed","output":[tool]] as [String:Any])
+        controller.configure(CloudBrain(model:.luna,key:"fixture"){ _ in (data,200) },vision:false)
+        return await controller.handle(.conversation(sentence))
+    }
+    for (sentence,action) in [("帮我把客厅的灯打开",Tool.homeOn),("关一下客厅灯",Tool.homeOff)] {
+        let result = try await command(sentence,action:action)
+        #expect(result.pending == nil && result.warning == false)
+        #expect(result.answer?.contains("已核实") == true)
+        #expect(result.actions?.count == 1)
+    }
+    for sentence in ["别打开客厅灯","客厅灯开着吗","打开它","关掉客厅灯"] {
+        let result = try await command(sentence,action:.homeOn)
+        #expect(result.actions?.isEmpty == true)
+    }
+    #expect(await hub.posts == ["/api/services/light/turn_on","/api/services/light/turn_off"])
 }

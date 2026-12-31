@@ -49,6 +49,9 @@ enum HomeSettings {
         guard load() != nil else { throw Problem.message("无法回读家庭连接") }
         return entries.count
     }
+    static func rooms() -> [RoomLighting:String] {
+        Dictionary(uniqueKeysWithValues:RoomLighting.allCases.map { ($0,UserDefaults.standard.string(forKey:$0.preference) ?? "") })
+    }
     static var lines:String { UserDefaults.standard.string(forKey:"jarvis.home.bindings") ?? "" }
     static var address:String { UserDefaults.standard.string(forKey:"jarvis.home.address") ?? "" }
     static func bindings() -> [HomeBinding] { (try? HomeBinding.parse(lines)) ?? [] }
@@ -94,6 +97,7 @@ struct HomePanel: View {
     @State private var result = ""
     @State private var checking = false
     @State private var trusted = false
+    @State private var showCatalog = false
     @State private var choices = [HomeBinding]()
 
     private func configure(save:Bool, discover:Bool = false) async {
@@ -105,7 +109,7 @@ struct HomePanel: View {
             let address = address.trimmingCharacters(in:.whitespacesAndNewlines)
             let key = token.trimmingCharacters(in:.whitespacesAndNewlines)
             var hub:HomeHub?
-            if discover || !devices.isEmpty {
+            if discover || !devices.isEmpty || !address.isEmpty {
                 let url = try HomeHub.endpoint(address)
                 if url.scheme == "http" && !trusted {
                     throw Problem.message("HTTP 会明文传输令牌，请使用 HTTPS 或确认信任此局域网")
@@ -121,13 +125,28 @@ struct HomePanel: View {
                 }
                 var reports = [String]()
                 for device in devices { reports.append(try await hub.check(device)) }
-                result = reports.joined(separator:" · ")
+                if reports.isEmpty {
+                    let list = try await hub.catalog()
+                    result = "已发现 " + String(list.devices.count) + " 台米家设备"
+                } else { result = reports.joined(separator:" · ") }
             } else { result = "手机上的快捷指令需在 iPhone 上核对，Mac 不会试运行。" }
             if save {
                 guard !controller.busy, controller.pending == nil else { throw Problem.message("请等当前操作结束") }
-                try HomeSettings.save(devices.isEmpty ? "" : address,token:key,lines:lines)
+                let newAddress = devices.isEmpty && hub == nil ? "" : address
+                let changed = HomeSettings.address != newAddress
+                try HomeSettings.save(newAddress,token:key,lines:lines)
+                if changed {
+                    for room in RoomLighting.allCases { UserDefaults.standard.removeObject(forKey:room.preference) }
+                    controller.rooms = [:]
+                }
+                controller.catalogRevision = UUID()
+                controller.catalogSyncing = false
+                controller.catalog = nil
+                controller.catalogNotice = "尚未同步"
+                controller.syncDue = .distantPast
                 controller.bindings = bindings
                 controller.hub = hub
+                controller.scheduleCatalog()
                 token = ""
                 dismiss()
             }
@@ -135,7 +154,12 @@ struct HomePanel: View {
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
-            Label("米家与家庭场景",systemImage:"house").font(.title2.bold())
+            HStack {
+                Label("米家与家庭场景",systemImage:"house").font(.title2.bold())
+                Spacer()
+                Button(controller.catalogSyncing ? "同步中…" : "设备清单 · " + controller.catalogNotice) { showCatalog = true }
+                    .disabled(controller.hub == nil || address != HomeSettings.address)
+            }.sheet(isPresented:$showCatalog) { CatalogPanel(controller:controller) }
             Text("在 Home Assistant 添加小米官方 Xiaomi Home，登录并选择家庭。填入实际实体 ID，保存时仅读取状态，不执行场景。")
             HStack {
                 TextField("Home Assistant 地址，例如 https://ha.example.org",text:$address)
@@ -185,7 +209,7 @@ struct HomePanel: View {
             }
             Text("客厅灯=light.living_room\n客厅开关左键=switch.living_left\n观影模式=scene.movie\n关掉所有灯=iphone.关掉所有灯").font(.callout.monospaced()).textSelection(.enabled)
             TextEditor(text:$lines).font(.body.monospaced()).frame(height:100)
-            Text("云端规划只使用别名，不发送实体 ID 和访问令牌。手机快捷指令需点按确认。灯光写入或运行场景同样需确认。").font(.caption).foregroundStyle(.secondary)
+            Text("云端规划只使用别名，不发送实体 ID 和访问令牌。明确指定的灯直接开关并核对结果。调光、场景和手机快捷指令仍需确认。").font(.caption).foregroundStyle(.secondary)
             if !result.isEmpty { Text(result).lineLimit(4).textSelection(.enabled) }
             HStack {
                 Button("只读检查") { Task { await configure(save:false) } }
@@ -194,5 +218,95 @@ struct HomePanel: View {
                 Button("检查并保存") { Task { await configure(save:true) } }.buttonStyle(.borderedProminent)
             }
         }.textFieldStyle(.roundedBorder).padding(22).frame(width:540).disabled(checking).interactiveDismissDisabled(checking)
+    }
+}
+
+extension Controller {
+    func refreshCatalog() async {
+        guard let hub, !catalogSyncing else { return }
+        let revision = catalogRevision
+        catalogSyncing = true
+        defer { if revision == catalogRevision { catalogSyncing = false } }
+        do {
+            let next = try await hub.catalog()
+            guard revision == catalogRevision, !Task.isCancelled else { return }
+            let merged = next.merged(with:HomeSettings.bindings())
+            guard !busy, pending == nil else {
+                syncDue = .now.addingTimeInterval(5)
+                return
+            }
+            catalog = next
+            bindings = merged
+            catalogNotice = "已同步 " + String(next.devices.count) + " 台 · " + String(next.entityCount) + " 个实体"
+            syncDue = .now.addingTimeInterval(300)
+            if CommandLine.arguments.contains("--device-status") {
+                print("catalog devices=\(next.devices.count) entities=\(next.entityCount) bindings=\(merged.count) rooms=\(rooms.values.filter { !$0.isEmpty }.count)")
+                fflush(stdout)
+            }
+        } catch {
+            guard revision == catalogRevision else { return }
+            catalogNotice = catalog == nil ? "设备同步失败，请检查家庭连接" : "刷新失败，显示上次清单"
+            syncDue = .now.addingTimeInterval(30)
+        }
+    }
+
+    func scheduleCatalog() {
+        guard hub != nil, !catalogSyncing, !busy, pending == nil, Date() >= syncDue else { return }
+        syncDue = .now.addingTimeInterval(30)
+        Task { await refreshCatalog() }
+    }
+}
+
+struct CatalogPanel: View {
+    let controller:Controller
+    @State private var query = ""
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack {
+                Text("米家设备").font(.title2.bold())
+                Spacer()
+                Button("立即同步") { Task { await controller.refreshCatalog() } }
+                    .disabled(controller.catalogSyncing || controller.busy || controller.pending != nil)
+            }
+            Text(controller.catalogSyncing ? "正在从 Home Assistant 同步…" : controller.catalogNotice)
+            TextField("查找房间或设备",text:$query)
+            List {
+                ForEach(controller.catalog?.devices ?? []) { item in
+                    if query.isEmpty || (item.area + item.name).localizedCaseInsensitiveContains(query) {
+                        DisclosureGroup {
+                            ForEach(Array(item.entities.enumerated()),id:\.offset) { _, name in
+                                Text(name).foregroundStyle(.secondary)
+                            }
+                        } label: {
+                            VStack(alignment:.leading) {
+                                Text(item.area + " · " + item.name)
+                                let aliases = controller.bindings.filter { binding in
+                                    item.controls.contains { $0.entity == binding.entity }
+                                }.map(\.name)
+                                Text(aliases.isEmpty ? "仅清单" : "已绑定 · " + aliases.joined(separator:"、"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            ForEach(RoomLighting.allCases,id:\.self) { room in
+                Picker(room.label,selection:Binding(get:{controller.rooms[room] ?? ""},set:{
+                    controller.rooms[room] = $0
+                    UserDefaults.standard.set($0,forKey:room.preference)
+                })) {
+                    Text("未指定").tag("")
+                    if let saved = controller.rooms[room], !saved.isEmpty, !controller.bindings.contains(where:{$0.entity == saved}) {
+                        Text("等待同步").tag(saved)
+                    }
+                    ForEach(controller.bindings.filter{ !$0.isScene },id:\.name) { device in
+                        Text(device.name).tag(device.entity)
+                    }
+                }.disabled(controller.busy || controller.pending != nil)
+            }
+            Text("每 5 分钟同步一次。清单保留在 Mac，语音控制只使用照明、墙壁开关和手动绑定的别名。").font(.caption)
+            HStack { Spacer(); Button("完成") { dismiss() } }
+        }.padding(20).frame(width:520,height:500)
     }
 }

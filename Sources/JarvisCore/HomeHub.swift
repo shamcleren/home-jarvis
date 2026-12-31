@@ -9,7 +9,7 @@ public struct HomeBinding: Equatable, Sendable {
     public var phoneName:String? { entity.hasPrefix("iphone.") ? String(entity.dropFirst(7)) : nil }
     public var isScene:Bool { entity.hasPrefix("scene.") || phoneName != nil }
     public var isSwitch:Bool { entity.hasPrefix("switch.") }
-    public var plannerLabel:String { (isScene ? "场景 " : isSwitch ? "开关 " : "灯 ") + name }
+    public var plannerLabel:String { (isScene ? "场景" : isSwitch ? "开关" : "灯") + "「" + name + "」" }
     private static let supported = #"^(light|scene|switch)\.[a-z0-9_]{1,128}$"#
     static func validID(_ id:String) -> Bool {
         !id.contains(where:\.isNewline) && id.range(of:supported,options:.regularExpression) != nil
@@ -123,9 +123,14 @@ public struct HomeHub: Sendable {
     }
     private func state(_ device:HomeBinding) async throws -> State {
         let data = try await request("states/" + device.entity)
-        guard let status = try? JSONDecoder().decode(State.self,from:data),status.entity_id == device.entity,
-              status.state != "unavailable", device.isScene || status.state != "unknown"
-        else { throw Problem.message("该设备不可用或状态未知") }
+        guard let status = try? JSONDecoder().decode(State.self,from:data),status.entity_id == device.entity
+        else { throw Problem.message("无法核对「" + device.name + "」的状态") }
+        if status.state == "unavailable" {
+            throw Problem.message("「" + device.name + "」在 Home Assistant 中不可用，请检查供电和米家在线状态。")
+        }
+        if !device.isScene && status.state == "unknown" {
+            throw Problem.message("「" + device.name + "」还没有上报开关状态，请稍后再试。")
+        }
         return status
     }
     // A switch group normally reports "on" if even one member is on.
@@ -146,7 +151,10 @@ public struct HomeHub: Sendable {
     }
     /// Resolve groups locally so a group and its members cannot both be written.
     public func validateBatch(_ devices:[HomeBinding]) async throws {
-        guard devices.count > 1 else { return }
+        if devices.count == 1, let first = devices.first {
+            if !first.isScene { _ = try await check(first) }
+            return
+        }
         var seen = Set<String>()
         for device in devices {
             guard !device.isScene else { throw Problem.message("请单独运行场景") }
@@ -219,5 +227,62 @@ public struct HomeHub: Sendable {
             }
         }
         throw Problem.message("已请求「" + description + "」，状态未达到目标，未重复发送")
+    }
+}
+
+extension HomeHub {
+    // Use the same pinned HA endpoint and credential as REST. Never forward credentials on redirect.
+    func registry() async throws -> (devices:Data,entities:Data,areas:Data) {
+        guard var url = URLComponents(url:root,resolvingAgainstBaseURL:false) else { throw Problem.message("家庭地址无效") }
+        url.scheme = root.scheme == "https" ? "wss" : "ws"
+        url.path = "/api/websocket"
+        guard let ws = url.url else { throw Problem.message("家庭地址无效") }
+        let socket = Self.session.webSocketTask(with:URLRequest(url:ws,timeoutInterval:8))
+        socket.maximumMessageSize = 16 * 1024 * 1024
+        socket.resume()
+        defer { socket.cancel(with:.normalClosure,reason:nil) }
+        let deadline = Task {
+            try await Task.sleep(for:.seconds(12))
+            socket.cancel()
+        }
+        defer { deadline.cancel() }
+        func receive() async throws -> Data {
+            switch try await socket.receive() {
+            case .string(let text): return Data(text.utf8)
+            case .data(let data): return data
+            @unknown default: throw Problem.message("设备清单响应异常")
+            }
+        }
+        struct Auth:Decodable { let type:String }
+        guard try JSONDecoder().decode(Auth.self,from:await receive()).type == "auth_required" else { throw Problem.message("家庭服务未就绪") }
+        let auth = try JSONEncoder().encode(["type":"auth","access_token":key])
+        try await socket.send(.string(String(decoding:auth,as:UTF8.self)))
+        guard try JSONDecoder().decode(Auth.self,from:await receive()).type == "auth_ok" else { throw Problem.message("家庭服务认证失败") }
+        struct Message:Encodable { let id:Int; let type:String }
+        struct Reply:Decodable { let id:Int; let success:Bool }
+        func fetch(_ id:Int,_ type:String) async throws -> Data {
+            let msg = try JSONEncoder().encode(Message(id:id,type:type))
+            try await socket.send(.string(String(decoding:msg,as:UTF8.self)))
+            let data = try await receive()
+            let reply = try JSONDecoder().decode(Reply.self,from:data)
+            guard reply.id == id, reply.success else { throw Problem.message("无法读取 " + type) }
+            return data
+        }
+        return try await (fetch(1,"config/device_registry/list"),fetch(2,"config/entity_registry/list"),fetch(3,"config/area_registry/list"))
+    }
+}
+
+extension HomeHub {
+    /// Independent reads overlap but the response follows the user's original ordering.
+    public func readStatuses(_ devices:[HomeBinding]) async throws -> [String] {
+        guard devices.count <= 6 else { throw Problem.message("一次最多查询六个目标") }
+        return try await withThrowingTaskGroup(of:(Int,String).self) { group in
+            for (index,item) in devices.enumerated() {
+                group.addTask { (index,try await self.check(item)) }
+            }
+            var result = Array(repeating:"",count:devices.count)
+            for try await (index,value) in group { result[index] = value }
+            return result
+        }
     }
 }

@@ -30,6 +30,8 @@ public struct TokenUsage: Sendable, Codable {
         let rates: (Double,Double,Double) = switch model {
         case .helium: (1.50,7.50,0.075)
         case .neon: (3,15,0.15)
+        case .luna: (0.1,0.5,0.01)
+        case .terra: (1,5,0.05)
         case .astra: (8,40,0.40)
         }
         result.dollars = (Double(prompt-result.cached)*rates.0 + Double(result.output)*rates.1 +

@@ -64,7 +64,7 @@ func providerRequests(_ model: CloudModel) async throws {
             #expect(body["store"] as? Bool == false)
             #expect(tools.first?["strict"] as? Bool == true)
             #expect(tools.first?["name"] as? String == "home_plan")
-            #expect((body["reasoning"] as? Object)?["effort"] as? String == "low")
+            #expect((body["reasoning"] as? Object)?["effort"] as? String == (model == .astra ? "low" : "none"))
             #expect(body["max_output_tokens"] != nil && body["max_completion_tokens"] == nil)
         }
         return try respond([ToolCall(.seek, value:-15)],model:model)
@@ -124,7 +124,7 @@ func cloudWindowCoordinates(_ visual: CloudModel) async throws {
     #expect(CloudBrain(model:.helium,key:"fixture").visualModel == .helium)
     #expect(CloudBrain(model:.helium,visualModel:.astra,key:"fixture").visualModel == .astra)
     #expect(CloudBrain(model:.astra,visualModel:.neon,key:"fixture").visualModel == .neon)
-    #expect(CloudModel.allCases == [.helium,.neon,.astra])
+    #expect(CloudModel.allCases == [.helium,.neon,.luna,.terra,.astra])
     #expect(CloudModel.neon.service == CloudModel.helium.service)
     #expect(CloudModel.neon.service != CloudModel.astra.service)
 }
@@ -253,7 +253,7 @@ func cloudWindowCoordinates(_ visual: CloudModel) async throws {
     let defaults = try #require(UserDefaults(suiteName:suite))
     defer { defaults.removePersistentDomain(forName:suite) }
     #expect(BrainSettings.selection(defaults) == nil)
-    for previous in ["gemini-4-hydrogen","gpt-6-luna"] {
+    for previous in ["gemini-4-hydrogen"] {
         defaults.set(previous,forKey:BrainSettings.preference)
         defaults.set(CloudModel.astra.rawValue,forKey:BrainSettings.visualPreference)
         let result = try #require(BrainSettings.selection(defaults))
@@ -261,6 +261,12 @@ func cloudWindowCoordinates(_ visual: CloudModel) async throws {
         #expect(defaults.string(forKey:BrainSettings.visualPreference) == "gemini-4-helium")
     }
     defaults.set(CloudModel.astra.rawValue,forKey:BrainSettings.visualPreference)
+    #expect(BrainSettings.selection(defaults)?.1 == .astra)
+    defaults.set("gpt-6-luna",forKey:BrainSettings.preference)
+    defaults.removeObject(forKey:BrainSettings.visualPreference)
+    #expect(BrainSettings.selection(defaults)?.0 == .luna)
+    #expect(BrainSettings.selection(defaults)?.1 == .terra)
+    defaults.set("gpt-6.3-astra",forKey:BrainSettings.visualPreference)
     #expect(BrainSettings.selection(defaults)?.1 == .astra)
 }
 

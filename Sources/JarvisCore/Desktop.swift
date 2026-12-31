@@ -51,6 +51,22 @@ public enum Desktop {
     public struct Frame {
         public let window: SCWindow
         public let image: CGImage
+        // The movie picker needs large posters, not small desktop text. Keep
+        // the original for the independent pixel check immediately before clicking.
+        func moviePreview() throws -> Data {
+            let longest = max(image.width,image.height)
+            guard longest > 960 else { return try jpeg }
+            let width = image.width * 960 / longest
+            let height = image.height * 960 / longest
+            guard let ctx = CGContext(data:nil,width:width,height:height,bitsPerComponent:8,
+                bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)
+            else { return try jpeg }
+            ctx.interpolationQuality = .high
+            ctx.draw(image,in:CGRect(x:0,y:0,width:width,height:height))
+            guard let scaled = ctx.makeImage() else { return try jpeg }
+            return try Frame(window:window,image:scaled).jpeg
+        }
+
         public var jpeg: Data {
             get throws {
                 guard let data = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.84])
@@ -175,7 +191,8 @@ extension Desktop {
         var point: CGPoint?
         if case .click(let target) = step {
             if let cloud {
-                point = try await cloud.locate(target, jpeg: frame.jpeg)
+                let movie = app.bundleIdentifier == "com.tencent.tenvideo" && target.hasPrefix("片名完全等于「")
+                point = try await cloud.locate(target, jpeg:movie ? frame.moviePreview() : frame.jpeg)
             } else if app.bundleIdentifier == "com.tencent.tenvideo", ["顶部搜索框", "搜索框"].contains(target) {
                 let height = max(1, frame.image.height / 5)
                 let bounds = CGRect(x: 0, y: 0, width: frame.image.width, height: height)
