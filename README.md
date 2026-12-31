@@ -58,6 +58,10 @@ Scripts/phone.sh
 
 语音测试使用 macOS 的 Tingting 语音、ffmpeg 和设备端普通话模型。可选的 `JARVIS_VISION=1` 和 `JARVIS_TENCENT=1` 测试需要本机 Ollama、`qwen3-vl:4b-instruct` 和可用的本地视觉服务端口 12453。后者还需要腾讯视频已打开并允许读取窗口。家居自动化测试使用模拟设备。
 
+## 架构演进设计
+
+下一阶段（Build 14）将把语音链路升级为「OpenAI Realtime API 原生实时语音 + Mac 本地执行中枢」混合架构，重点解决手机按下延迟、语音识别准确度与交互自然度，详见 [Realtime 实时语音与混合中枢架构设计](Docs/RealtimeArchitecture.md)。
+
 ## 开源许可
 
 项目使用 [Apache License 2.0](LICENSE)。悬浮条、快捷键和部分交互组件来自 [MiniSkydive](ThirdParty/MiniSkydive.md)，保留[上游许可](ThirdParty/MiniSkydiveKit/LICENSE)和[署名](NOTICE)。
