@@ -3,7 +3,7 @@ import SwiftUI
 /// A bounded UI history, separate from the much smaller context sent to the planner.
 public struct Timeline: Sendable {
     public struct Turn: Identifiable, Sendable {
-        public let id = UUID()
+        public let id: UUID
         let time = Date()
         public var request: String
         public var actions: [String] = []
@@ -16,6 +16,25 @@ public struct Timeline: Sendable {
         public var usage: String?
         public var warning = false
         public var pending = false
+
+        public init(id: UUID = UUID(), request: String, actions: [String] = [],
+                    answer: String? = nil, stage: String? = nil,
+                    activity: JarvisActivity? = nil, observing: String? = nil,
+                    provider: String? = nil, confidence: String? = nil,
+                    usage: String? = nil, warning: Bool = false, pending: Bool = false) {
+            self.id = id
+            self.request = request
+            self.actions = actions
+            self.answer = answer
+            self.stage = stage
+            self.activity = activity
+            self.observing = observing
+            self.provider = provider
+            self.confidence = confidence
+            self.usage = usage
+            self.warning = warning
+            self.pending = pending
+        }
     }
     public private(set) var turns: [Turn] = []
     public private(set) var revision = 0
@@ -28,6 +47,73 @@ public struct Timeline: Sendable {
         }
         turns.append(Turn(request:text,stage:"稍等一下…"))
         if turns.count > 30 { turns.removeFirst() }
+        revision += 1
+    }
+
+    public mutating func beginTurn(id: UUID, request: String = "正在听…", stage: String = "我在听…",
+                                   activity: JarvisActivity = .listening) {
+        if !turns.isEmpty && turns[turns.count-1].pending {
+            turns[turns.count-1].pending = false
+            turns[turns.count-1].answer = "确认已结束"
+        }
+        if let idx = turns.firstIndex(where: { $0.id == id }) {
+            turns[idx].request = request
+            turns[idx].stage = stage
+            turns[idx].activity = activity
+        } else {
+            turns.append(Turn(id: id, request: request, stage: stage, activity: activity))
+            if turns.count > 30 { turns.removeFirst() }
+        }
+        revision += 1
+    }
+
+    public mutating func updateUserTranscript(id: UUID, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = turns.firstIndex(where: { $0.id == id }) else { return }
+        turns[idx].request = trimmed
+        revision += 1
+    }
+
+    public mutating func appendAssistantDelta(id: UUID, delta: String) {
+        guard !delta.isEmpty, let idx = turns.firstIndex(where: { $0.id == id }) else { return }
+        turns[idx].answer = (turns[idx].answer ?? "") + delta
+        if turns[idx].activity == .listening || turns[idx].activity == .thinking {
+            turns[idx].stage = nil
+            turns[idx].activity = nil
+        }
+        revision += 1
+    }
+
+    public mutating func recordToolStatus(id: UUID, label: String, activity: JarvisActivity,
+                                          completed: Bool, observing: String? = nil) {
+        guard let idx = turns.firstIndex(where: { $0.id == id }) else { return }
+        turns[idx].activity = activity
+        turns[idx].observing = observing
+        if completed {
+            if turns[idx].actions.last != label {
+                turns[idx].actions.append(label)
+            }
+        }
+        turns[idx].stage = label
+        revision += 1
+    }
+
+    public mutating func finishTurn(id: UUID, feedback: Feedback) {
+        guard let idx = turns.firstIndex(where: { $0.id == id }) else { return }
+        var turn = turns[idx]
+        if let original = feedback.transcript, !original.isEmpty { turn.request = original }
+        if let confidence = feedback.confidence { turn.confidence = confidence }
+        if let actions = feedback.actions, !actions.isEmpty { turn.actions = actions }
+        turn.usage = feedback.usage ?? turn.usage
+        turn.provider = feedback.provider ?? turn.provider
+        turn.stage = nil
+        turn.activity = nil
+        turn.observing = nil
+        let finalAnswer = feedback.answer ?? turn.answer ?? feedback.message
+        if !finalAnswer.isEmpty { turn.answer = finalAnswer }
+        turn.pending = feedback.pending != nil
+        turn.warning = feedback.warning == true
+        turns[idx] = turn
         revision += 1
     }
 

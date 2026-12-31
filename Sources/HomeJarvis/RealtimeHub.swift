@@ -1,0 +1,946 @@
+import AppKit
+import Foundation
+import JarvisCore
+import JarvisLink
+
+/// Bridges persistent iPhone TLS-PSK frame streams to OpenAI Realtime GA and local fast/slow tools.
+@MainActor
+final class RealtimeHub {
+    private weak var controller: Controller?
+    private let transportFactory: @Sendable () -> any RealtimeTransport
+    private let metered: Bool
+    private let usageMeter: UsageMeter
+    private let idleTimeout: Duration
+
+    private var session: RealtimeSession?
+    private var links = [ObjectIdentifier: RealtimeLink]()
+
+    // Active turn state
+    private var activeTurnID: UUID?
+    private var activeTurnSourceLink: ObjectIdentifier?
+    private var lastAudioTurnID: UUID?
+    private var turnUserTranscript = [UUID: String]()
+    private var turnAssistantTranscript = [UUID: String]()
+    private var turnActions = [UUID: [String]]()
+    private var turnUsage = [UUID: [RealtimeTokenUsage]]()
+    private var audioBuffered = false
+    private var responseInFlight = false
+    private var slowTask: Task<Void, Never>?
+    private var slowTaskToken = UUID()
+
+    var enabled = false
+    var model: RealtimeModel = .mini
+    var voice: RealtimeVoice = .marin
+    private var apiKey = ""
+
+    var isRealtimeReady: Bool {
+        enabled && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    init(
+        controller: Controller,
+        idleTimeout: Duration = .seconds(105),
+        metered: Bool = true,
+        usageMeter: UsageMeter = .shared,
+        transportFactory: @escaping @Sendable () -> any RealtimeTransport = { URLSessionRealtimeTransport() }
+    ) {
+        self.controller = controller
+        self.idleTimeout = idleTimeout
+        self.metered = metered
+        self.usageMeter = usageMeter
+        self.transportFactory = transportFactory
+    }
+
+    func configure(enabled: Bool, model: RealtimeModel, voice: RealtimeVoice, apiKey: String) {
+        self.enabled = enabled
+        self.model = model
+        self.voice = voice
+        self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !isRealtimeReady {
+            session?.disconnect()
+            session = nil
+        } else if let session {
+            Task { @MainActor in
+                try? await session.updateSession(
+                    model: model,
+                    voice: voice,
+                    apiKey: self.apiKey,
+                    instructions: self.buildInstructions(),
+                    tools: self.buildTools()
+                )
+            }
+        }
+        broadcast(.ready(model: isRealtimeReady ? model.label : (controller?.brain?.model.label ?? "本地模式"),
+                         realtimeEnabled: isRealtimeReady))
+    }
+
+    func refreshSessionConfig() {
+        guard isRealtimeReady, let session else { return }
+        let instructions = buildInstructions()
+        let tools = buildTools()
+        let voice = self.voice
+        Task { @MainActor in
+            try? await session.updateSession(voice: voice, instructions: instructions, tools: tools)
+        }
+    }
+
+    func clearContext() {
+        session?.clearSummaries()
+    }
+
+    func stopAll() {
+        slowTask?.cancel()
+        slowTask = nil
+        session?.disconnect()
+        session = nil
+        for link in links.values { link.close() }
+        links.removeAll()
+        activeTurnID = nil
+        responseInFlight = false
+        audioBuffered = false
+    }
+
+    func attach(_ link: RealtimeLink) async {
+        links[link.id] = link
+        controller?.showCode = false
+        controller?.lastPhoneContact = Date()
+        let label = isRealtimeReady ? model.label : (controller?.brain?.model.label ?? "本地模式")
+        link.send(.ready(model: label, realtimeEnabled: isRealtimeReady))
+
+        for await frame in link.incoming {
+            controller?.lastPhoneContact = Date()
+            switch frame.kind {
+            case .audioUp:
+                await handleAudioUp(frame.payload, from: link)
+            case .control:
+                if let control = frame.decodeControl() {
+                    await handleControl(control, from: link)
+                }
+            case .audioDown, .event:
+                break
+            }
+        }
+
+        links.removeValue(forKey: link.id)
+        if activeTurnSourceLink == link.id {
+            activeTurnSourceLink = nil
+        }
+    }
+
+    // MARK: - Dynamic Prompt & Tool Schemas
+
+    func buildInstructions() -> String {
+        guard let controller else {
+            return "你是中文家庭管家 Jarvis。回复自然、简短、口语化，不念技术实体 ID。"
+        }
+        let bindingLines: [String] = controller.bindings.map { item in
+            if item.phoneName != nil {
+                return "「\(item.name)」（手机快捷指令场景）"
+            } else if item.isScene {
+                return "「\(item.name)」（家庭场景）"
+            } else if item.isSwitch {
+                return "「\(item.name)」（开关，仅支持查询/开/关，不支持调光）"
+            } else {
+                return "「\(item.name)」（灯具，支持查询/开/关/调光）"
+            }
+        }
+        var roomLines = [String]()
+        for room in RoomLighting.allCases {
+            if let entityID = controller.rooms[room], !entityID.isEmpty,
+               let target = controller.bindings.first(where: { $0.entity == entityID }) {
+                roomLines.append("\(room.label) 默认对应「\(target.name)」")
+            }
+        }
+
+        var parts = [
+            "你是住在家里的中文语音管家 Jarvis，运行在用户的 Mac 上，通过 iPhone 实时对话。",
+            "说话风格：自然、简短、口语化，像贴心家人一样直接回答，每次尽量 1 到 2 句话；绝不念出 light.xxx、switch.xxx、scene.xxx 等技术实体 ID，也不要机械复述工具 JSON。",
+            "支持自然闲聊、生活问答与多轮追问（结合上下文理解「那厨房呢」「把它关了」「调暗一点」）。",
+            "安全与诚实原则：只操作用户明确要求的设备；如果用户提到的设备不在下面清单里，诚实告知未找到并给出相近候选设备名请用户确认，绝不猜测或擅自代换其他设备；否定或取消（如「算了」「别关」）时绝对不要调用控制工具。",
+            "家庭米家设备清单：" + (bindingLines.isEmpty ? "当前未绑定任何米家设备（如用户询问请提醒在 Mac「米家」面板同步）。" : bindingLines.joined(separator: "、"))
+        ]
+        if !roomLines.isEmpty {
+            parts.append("房间别称映射：" + roomLines.joined(separator: "；") + "。用户说卧室/主卧/房间灯或小房间/衣帽间灯时，请使用对应的标准别名调用 control_home。")
+        }
+        parts.append("查询或控制米家设备必须调用 control_home 工具，可在 operations 数组中一次组合多个查询或控制动作（例如同时查询客厅灯并打开主卧灯）。")
+        parts.append("播放控制与系统音量使用 media_control。")
+        if controller.desktopEnabled {
+            parts.append("打开应用和窗口布局/翻页/切标签使用 mac_control。")
+            if controller.cloudVision {
+                parts.append("腾讯视频搜片与播放、解读当前屏幕、点击界面元素、给 Orca 发消息属于较慢的视觉/自动化任务，请调用 desktop_task；该工具会立即返回 started，你先用一句自然的话告诉用户已开始处理，等后台完成后系统会把结果发给你再播报。")
+            } else {
+                parts.append("当前未开启云端视觉，若用户需要看屏幕或搜播视频，请提示在 Mac 大脑设置中开启「允许云端识别所选应用窗口」。")
+            }
+        } else {
+            parts.append("当前未开启桌面控制，若用户要求控制 Mac 应用或窗口，请提示在 Mac 控制台开启「桌面控制」。")
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    func buildTools() -> [RealtimeTool] {
+        var list = [RealtimeTool]()
+
+        if let home = try? RealtimeTool(
+            name: "control_home",
+            description: "查询或控制米家灯光、墙壁开关和场景。支持单次调用在 operations 数组中同时查询与控制多个设备。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "operations": [
+                        "type": "array",
+                        "description": "要执行的家居操作列表，可包含查询和控制混合动作",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "op": [
+                                    "type": "string",
+                                    "enum": ["status", "on", "off", "brightness", "scene"],
+                                    "description": "status 查询状态，on 打开，off 关闭，brightness 调光，scene 运行场景"
+                                ],
+                                "device": [
+                                    "type": "string",
+                                    "description": "设备别名（优先使用清单中的准确别名或房间名）"
+                                ],
+                                "brightness": [
+                                    "type": "integer",
+                                    "description": "仅当 op=brightness 时必填，1 到 100 的亮度百分比"
+                                ]
+                            ] as [String: Any],
+                            "required": ["op", "device"]
+                        ] as [String: Any]
+                    ] as [String: Any]
+                ] as [String: Any],
+                "required": ["operations"]
+            ]
+        ) {
+            list.append(home)
+        }
+
+        if let media = try? RealtimeTool(
+            name: "media_control",
+            description: "控制 Mac 媒体播放和系统音量。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["play", "pause", "seek", "next", "previous", "set_volume", "adjust_volume", "mute", "unmute", "status"]
+                    ],
+                    "value": [
+                        "type": "integer",
+                        "description": "seek 时为整数秒（负值后退）；set_volume 为 0-100；adjust_volume 为相对变化（如 -10 调小）"
+                    ]
+                ] as [String: Any],
+                "required": ["action"]
+            ]
+        ) {
+            list.append(media)
+        }
+
+        if let mac = try? RealtimeTool(
+            name: "mac_control",
+            description: "打开 Mac 应用或执行窗口排布、切换标签、翻页、查看前台应用等操作。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["open_app"] + MacAction.allCases.map(\.rawValue)
+                    ],
+                    "app": [
+                        "type": "string",
+                        "description": "当 action=open_app 时必填，例如「腾讯视频」「计算器」「文本编辑」"
+                    ]
+                ] as [String: Any],
+                "required": ["action"]
+            ]
+        ) {
+            list.append(mac)
+        }
+
+        if let slow = try? RealtimeTool(
+            name: "desktop_task",
+            description: "启动较耗时的 Mac 视觉与自动化任务（腾讯视频搜片/播放、屏幕内容解读、界面点击、Orca 发消息）。调用后立即返回 started，后台异步执行。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "task": [
+                        "type": "string",
+                        "enum": ["tencent_play", "tencent_search", "inspect_screen", "click_element", "orca_message"]
+                    ],
+                    "argument": [
+                        "type": "string",
+                        "description": "片名、屏幕问题、控件名称或要发送的消息内容"
+                    ]
+                ] as [String: Any],
+                "required": ["task", "argument"]
+            ]
+        ) {
+            list.append(slow)
+        }
+
+        return list
+    }
+
+    // MARK: - Inbound Control & Audio
+
+    private func ensureSession() async throws -> RealtimeSession {
+        guard isRealtimeReady else {
+            throw Problem.message("实时语音未启用或未配置 OpenAI Key")
+        }
+        if let existing = session {
+            try await existing.ensureConnected()
+            return existing
+        }
+        let created = RealtimeSession(
+            model: model,
+            voice: voice,
+            apiKey: apiKey,
+            instructions: buildInstructions(),
+            tools: buildTools(),
+            idleTimeout: idleTimeout,
+            metered: metered,
+            usageMeter: usageMeter,
+            transportFactory: transportFactory
+        )
+        created.onEvent = { [weak self] event in
+            self?.handleRealtimeEvent(event)
+        }
+        session = created
+        try await created.ensureConnected()
+        return created
+    }
+
+    private func handleAudioUp(_ pcm: Data, from link: RealtimeLink) async {
+        guard !pcm.isEmpty, activeTurnID != nil else { return }
+        guard isRealtimeReady else { return }
+        do {
+            let s = try await ensureSession()
+            audioBuffered = true
+            try await s.appendAudio(pcm)
+        } catch {
+            link.send(.error(message: error.localizedDescription))
+        }
+    }
+
+    private func handleControl(_ control: StreamControl, from link: RealtimeLink) async {
+        switch control {
+        case .ping:
+            link.send(.pong)
+
+        case .startTalk(let turnID):
+            if responseInFlight || slowTask != nil {
+                await interruptCurrentTurn(notifyLinks: true)
+            }
+            activeTurnID = turnID
+            activeTurnSourceLink = link.id
+            lastAudioTurnID = turnID
+            audioBuffered = false
+            turnUserTranscript[turnID] = ""
+            turnAssistantTranscript[turnID] = ""
+            turnActions[turnID] = []
+            turnUsage[turnID] = []
+            controller?.beginRealtimeTurn(id: turnID, request: "正在听…")
+            if isRealtimeReady {
+                do {
+                    _ = try await ensureSession()
+                } catch {
+                    let msg = error.localizedDescription
+                    link.send(.error(message: msg))
+                    finishTurnWithError(turnID: turnID, message: msg, to: link)
+                }
+            } else {
+                let msg = "请在 Mac 大脑设置中启用实时语音并配置 OpenAI Key"
+                link.send(.error(message: msg))
+                finishTurnWithError(turnID: turnID, message: msg, to: link)
+            }
+
+        case .commitTalk(let turnID):
+            guard activeTurnID == turnID else { return }
+            guard isRealtimeReady else {
+                finishTurnWithError(turnID: turnID, message: "实时语音未启用", to: link)
+                return
+            }
+            guard audioBuffered else {
+                finishTurnWithError(turnID: turnID, message: "没有收到有效语音，请按住后再说话", to: link)
+                return
+            }
+            audioBuffered = false
+            responseInFlight = true
+            controller?.recordRealtimeStatus(id: turnID, label: "我想想…", activity: .thinking, completed: false)
+            link.send(.toolStatus(turnID: turnID, label: "我想想…", activity: .thinking, completed: false, observing: nil))
+            do {
+                let s = try await ensureSession()
+                try await s.commitAudioAndCreateResponse()
+            } catch {
+                responseInFlight = false
+                link.send(.error(message: error.localizedDescription))
+                finishTurnWithError(turnID: turnID, message: error.localizedDescription, to: link)
+            }
+
+        case .cancelTalk(let turnID):
+            guard activeTurnID == turnID else { return }
+            audioBuffered = false
+            activeTurnID = nil
+            try? await session?.clearAudioBuffer()
+            let feedback = Feedback("已取消收音", warning: true)
+            controller?.finishRealtimeTurn(id: turnID, feedback: feedback, fromPhone: true)
+            link.send(.turnDone(turnID: turnID, feedback: feedback))
+
+        case .interrupt:
+            await interruptCurrentTurn(notifyLinks: true)
+
+        case .textTurn(let turnID, let text):
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 240 else {
+                link.send(.error(message: "请输入 1 到 240 字以内的指令"))
+                return
+            }
+            if responseInFlight || slowTask != nil {
+                await interruptCurrentTurn(notifyLinks: true)
+            }
+            activeTurnID = turnID
+            activeTurnSourceLink = link.id
+            turnUserTranscript[turnID] = trimmed
+            turnAssistantTranscript[turnID] = ""
+            turnActions[turnID] = []
+            turnUsage[turnID] = []
+            controller?.beginRealtimeTurn(id: turnID, request: trimmed, stage: "我想想…", activity: .thinking)
+
+            if isRealtimeReady {
+                responseInFlight = true
+                link.send(.toolStatus(turnID: turnID, label: "我想想…", activity: .thinking, completed: false, observing: nil))
+                do {
+                    let s = try await ensureSession()
+                    try await s.sendUserText(trimmed, createResponse: true)
+                } catch {
+                    responseInFlight = false
+                    // Fallback seamlessly to existing CloudBrain / local pipeline on Realtime error.
+                    await runFallbackTextTurn(turnID: turnID, text: trimmed, link: link)
+                }
+            } else {
+                await runFallbackTextTurn(turnID: turnID, text: trimmed, link: link)
+            }
+
+        case .confirm(let id):
+            guard let controller else { return }
+            let turnID = UUID()
+            let reply = await controller.handle(.confirm(id)) { update in
+                link.send(.toolStatus(turnID: turnID, label: update.message,
+                                      activity: update.activity ?? .acting, completed: false, observing: update.observing))
+            }
+            link.send(.turnDone(turnID: turnID, feedback: reply))
+
+        case .cancelPending(let id):
+            guard let controller else { return }
+            let turnID = UUID()
+            let reply = await controller.handle(.cancel(id))
+            link.send(.turnDone(turnID: turnID, feedback: reply))
+        }
+    }
+
+    private func runFallbackTextTurn(turnID: UUID, text: String, link: RealtimeLink) async {
+        guard let controller else { return }
+        let reply = await controller.handle(.text(text), progress: { update in
+            link.send(.toolStatus(
+                turnID: turnID,
+                label: update.message,
+                activity: update.activity ?? .acting,
+                completed: false,
+                observing: update.observing
+            ))
+        })
+        if let pendingID = reply.pending {
+            link.send(.pending(id: pendingID, summary: reply.answer ?? reply.message))
+        }
+        if let scene = reply.phoneScene {
+            link.send(.phoneScene(name: scene))
+        }
+        if activeTurnID == turnID { activeTurnID = nil }
+        controller.finishRealtimeTurn(id: turnID, feedback: reply, fromPhone: true)
+        link.send(.turnDone(turnID: turnID, feedback: reply))
+    }
+
+    func interruptCurrentTurn(notifyLinks: Bool) async {
+        slowTaskToken = UUID()
+        slowTask?.cancel()
+        slowTask = nil
+        if audioBuffered {
+            audioBuffered = false
+            try? await session?.clearAudioBuffer()
+        }
+        if responseInFlight {
+            responseInFlight = false
+            try? await session?.cancelResponse()
+        }
+        if let turnID = activeTurnID {
+            let partial = turnAssistantTranscript[turnID] ?? ""
+            let fb = Feedback(partial.isEmpty ? "已打断" : partial, answer: partial.isEmpty ? "已打断" : partial, warning: true)
+            controller?.finishRealtimeTurn(id: turnID, feedback: fb, fromPhone: true)
+            activeTurnID = nil
+        }
+        controller?.interrupt()
+        if notifyLinks {
+            broadcast(.interrupted)
+        }
+    }
+
+    // MARK: - Realtime Server Events
+
+    private func handleRealtimeEvent(_ event: RealtimeEvent) {
+        switch event {
+        case .sessionCreated, .sessionUpdated:
+            break
+
+        case .inputAudioTranscriptionDelta(_, let delta):
+            guard let turnID = lastAudioTurnID ?? activeTurnID, !delta.isEmpty else { return }
+            let combined = (turnUserTranscript[turnID] ?? "") + delta
+            turnUserTranscript[turnID] = combined
+            controller?.updateRealtimeUserTranscript(id: turnID, text: combined)
+            broadcast(.userTranscript(turnID: turnID, text: combined, isFinal: false))
+
+        case .inputAudioTranscriptionCompleted(_, let transcript):
+            guard let turnID = lastAudioTurnID ?? activeTurnID, !transcript.isEmpty else { return }
+            turnUserTranscript[turnID] = transcript
+            controller?.updateRealtimeUserTranscript(id: turnID, text: transcript)
+            broadcast(.userTranscript(turnID: turnID, text: transcript, isFinal: true))
+
+        case .outputAudioDelta(_, let pcm):
+            guard activeTurnID != nil else { return }
+            for link in links.values {
+                link.sendAudioDown(pcm)
+            }
+
+        case .outputAudioDone:
+            guard let turnID = activeTurnID else { return }
+            broadcast(.assistantAudioDone(turnID: turnID))
+
+        case .outputAudioTranscriptDelta(_, let delta):
+            guard let turnID = activeTurnID, !delta.isEmpty else { return }
+            turnAssistantTranscript[turnID, default: ""] += delta
+            controller?.appendRealtimeAssistantDelta(id: turnID, delta: delta)
+            broadcast(.assistantTranscriptDelta(turnID: turnID, delta: delta))
+
+        case .outputAudioTranscriptDone(_, let transcript):
+            guard let turnID = activeTurnID, !transcript.isEmpty else { return }
+            if (turnAssistantTranscript[turnID] ?? "").isEmpty {
+                turnAssistantTranscript[turnID] = transcript
+                controller?.appendRealtimeAssistantDelta(id: turnID, delta: transcript)
+                broadcast(.assistantTranscriptDelta(turnID: turnID, delta: transcript))
+            }
+
+        case .functionCallArgumentsDone:
+            break
+
+        case .responseDone(_, let status, let calls, let usage):
+            guard let turnID = activeTurnID else {
+                responseInFlight = false
+                return
+            }
+            if let usage {
+                turnUsage[turnID, default: []].append(usage)
+            }
+            if status == "cancelled" {
+                responseInFlight = false
+                return
+            }
+            if !calls.isEmpty {
+                Task { @MainActor [weak self] in
+                    await self?.executeToolCalls(calls, for: turnID)
+                }
+                return
+            }
+            responseInFlight = false
+            finalizeTurn(turnID: turnID)
+
+        case .error(_, let message):
+            responseInFlight = false
+            broadcast(.error(message: message))
+            if let turnID = activeTurnID {
+                let fb = Feedback(message, answer: message, provider: model.label, warning: true)
+                controller?.finishRealtimeTurn(id: turnID, feedback: fb, fromPhone: true)
+                broadcast(.turnDone(turnID: turnID, feedback: fb))
+                activeTurnID = nil
+            }
+
+        case .disconnected(let reason):
+            responseInFlight = false
+            if let turnID = activeTurnID {
+                let msg = "实时语音连接中断" + (reason.map { "：\($0)" } ?? "")
+                let fb = Feedback(msg, answer: msg, provider: model.label, warning: true)
+                controller?.finishRealtimeTurn(id: turnID, feedback: fb, fromPhone: true)
+                broadcast(.turnDone(turnID: turnID, feedback: fb))
+                activeTurnID = nil
+            }
+        }
+    }
+
+    private func finalizeTurn(turnID: UUID) {
+        let userText = turnUserTranscript[turnID] ?? ""
+        let answerText = (turnAssistantTranscript[turnID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let actions = turnActions[turnID] ?? []
+        let usages = turnUsage[turnID] ?? []
+        let usageText: String? = usages.isEmpty ? nil : {
+            let inTok = usages.reduce(0) { $0 + $1.inputTokens }
+            let outTok = usages.reduce(0) { $0 + $1.outputTokens }
+            let inAudio = usages.reduce(0) { $0 + $1.inputAudioTokens }
+            let outAudio = usages.reduce(0) { $0 + $1.outputAudioTokens }
+            let dollars = usages.reduce(0.0) { $0 + $1.dollars }
+            return String(format: "%@ · %d 入(%d音) / %d 出(%d音) · 约 $%.4f",
+                          model.label, inTok, inAudio, outTok, outAudio, dollars)
+        }()
+
+        if !userText.isEmpty || !answerText.isEmpty {
+            session?.recordSummary(user: userText.isEmpty ? "语音指令" : userText, assistant: answerText)
+        }
+
+        let finalMessage = answerText.isEmpty ? (actions.last ?? "已完成") : answerText
+        let feedback = Feedback(
+            finalMessage,
+            transcript: userText.isEmpty ? nil : userText,
+            answer: finalMessage,
+            actions: actions.isEmpty ? nil : actions,
+            provider: model.label,
+            usage: usageText
+        )
+        controller?.finishRealtimeTurn(id: turnID, feedback: feedback, fromPhone: true)
+        broadcast(.turnDone(turnID: turnID, feedback: feedback))
+        activeTurnID = nil
+    }
+
+    private func finishTurnWithError(turnID: UUID, message: String, to link: RealtimeLink) {
+        let fb = Feedback(message, answer: message, provider: model.label, warning: true)
+        controller?.finishRealtimeTurn(id: turnID, feedback: fb, fromPhone: true)
+        link.send(.turnDone(turnID: turnID, feedback: fb))
+        if activeTurnID == turnID { activeTurnID = nil }
+    }
+
+    // MARK: - Hybrid Fast / Slow Tool Execution
+
+    private func executeToolCalls(_ calls: [RealtimeFunctionCall], for turnID: UUID) async {
+        var outputs = [(callID: String, output: String)]()
+        for call in calls {
+            guard activeTurnID == turnID else { return }
+            let result = await runSingleTool(call, turnID: turnID)
+            outputs.append((callID: call.callID, output: result))
+        }
+        guard activeTurnID == turnID else { return }
+        do {
+            let s = try await ensureSession()
+            try await s.submitFunctionCallOutputs(outputs, createResponse: true)
+        } catch {
+            responseInFlight = false
+            let fb = Feedback(error.localizedDescription, answer: error.localizedDescription, provider: model.label, warning: true)
+            controller?.finishRealtimeTurn(id: turnID, feedback: fb, fromPhone: true)
+            broadcast(.turnDone(turnID: turnID, feedback: fb))
+            activeTurnID = nil
+        }
+    }
+
+    /// Exposed internally so unit tests can directly verify fast/slow tool dispatch and safety clarifications.
+    func runSingleTool(_ call: RealtimeFunctionCall, turnID: UUID) async -> String {
+        let args = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? [String: Any]) ?? [:]
+        switch call.name {
+        case "control_home":
+            return await executeHomeTool(args: args, turnID: turnID)
+        case "media_control":
+            return await executeMediaTool(args: args, turnID: turnID)
+        case "mac_control":
+            return await executeMacTool(args: args, turnID: turnID)
+        case "desktop_task":
+            return startSlowDesktopTool(args: args, turnID: turnID)
+        default:
+            return Self.json(["ok": false, "error": "未知工具：\(call.name)"])
+        }
+    }
+
+    private func emitToolStatus(turnID: UUID, label: String, activity: JarvisActivity, completed: Bool, observing: String? = nil) {
+        if completed {
+            if turnActions[turnID]?.last != label {
+                turnActions[turnID, default: []].append(label)
+            }
+        }
+        controller?.recordRealtimeStatus(id: turnID, label: label, activity: activity, completed: completed, observing: observing)
+        broadcast(.toolStatus(turnID: turnID, label: label, activity: activity, completed: completed, observing: observing))
+    }
+
+    private func resolveHomeBinding(_ rawName: String, in bindings: [HomeBinding], rooms: [RoomLighting: String]) -> HomeBinding? {
+        let cleaned = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "「", with: "")
+            .replacingOccurrences(of: "」", with: "")
+        if let exact = bindings.first(where: { $0.name == cleaned }) {
+            return exact
+        }
+        let compact = cleaned.filter { !$0.isWhitespace }
+        // Room aliases
+        for room in RoomLighting.allCases {
+            guard let id = rooms[room], !id.isEmpty,
+                  let target = bindings.first(where: { $0.entity == id && !$0.isScene }) else { continue }
+            let roomWords: [String] = room == .bedroom
+                ? ["卧室", "卧室灯", "主卧", "主卧灯", "房间", "房间灯", "卧室主灯", "主卧主灯"]
+                : ["小房间", "小房间灯", "衣帽间", "衣帽间灯", "衣帽间主灯"]
+            if roomWords.contains(compact) {
+                return target
+            }
+        }
+        // Tolerate minor "的" particle ("客厅的灯" -> "客厅灯") only if exact single match exists.
+        let withoutDe = compact.replacingOccurrences(of: "的", with: "")
+        let matches = bindings.filter { $0.name.filter { !$0.isWhitespace } == withoutDe }
+        if matches.count == 1 { return matches[0] }
+        return nil
+    }
+
+    private func executeHomeTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        guard let ops = args["operations"] as? [[String: Any]], !ops.isEmpty else {
+            return Self.json(["ok": false, "error": "缺少 operations 参数"])
+        }
+        guard ops.count <= 6 else {
+            return Self.json(["ok": false, "error": "一次最多执行 6 项米家操作"])
+        }
+
+        let bindings = controller.bindings
+        let rooms = controller.rooms
+        let allAliases = bindings.map(\.name)
+
+        // Pre-resolve every target before mutating any device.
+        struct ParsedOp {
+            let op: String
+            let device: HomeBinding
+            let call: ToolCall
+        }
+        var parsed = [ParsedOp]()
+        var writeDevices = [HomeBinding]()
+        var results = [[String: Any]]()
+
+        for item in ops {
+            let op = (item["op"] as? String ?? "").lowercased()
+            let name = item["device"] as? String ?? ""
+            guard let binding = resolveHomeBinding(name, in: bindings, rooms: rooms) else {
+                let candidates = allAliases.filter { alias in
+                    !name.isEmpty && (alias.contains(name) || name.contains(alias))
+                }
+                return Self.json([
+                    "ok": false,
+                    "error": "未找到名为「\(name)」的已绑定设备，请向用户澄清，不要自行代换。",
+                    "candidates": candidates.isEmpty ? Array(allAliases.prefix(10)) : candidates
+                ])
+            }
+            if let phoneShortcut = binding.phoneName {
+                broadcast(.phoneScene(name: phoneShortcut))
+                emitToolStatus(turnID: turnID, label: "提示手机快捷指令「\(phoneShortcut)」", activity: .acting, completed: true)
+                results.append([
+                    "device": binding.name,
+                    "op": op,
+                    "ok": true,
+                    "requires_phone_confirmation": true,
+                    "shortcut": phoneShortcut,
+                    "detail": "已发送手机快捷指令提示，请用户在 iPhone 上确认运行"
+                ])
+                continue
+            }
+            let call: ToolCall
+            switch op {
+            case "status":
+                call = ToolCall(.homeStatus, text: binding.name)
+            case "on":
+                call = ToolCall(.homeOn, text: binding.name)
+            case "off":
+                call = ToolCall(.homeOff, text: binding.name)
+            case "brightness":
+                let val = item["brightness"] as? Int ?? 0
+                guard (1...100).contains(val) else {
+                    return Self.json(["ok": false, "error": "调光亮度必须在 1 到 100 之间", "device": binding.name])
+                }
+                call = ToolCall(.homeBrightness, value: val, text: binding.name)
+            case "scene":
+                call = ToolCall(.homeScene, text: binding.name)
+            default:
+                return Self.json(["ok": false, "error": "不支持的家居动作：\(op)"])
+            }
+            do {
+                _ = try binding.describe(call)
+            } catch {
+                return Self.json(["ok": false, "device": binding.name, "error": error.localizedDescription])
+            }
+            parsed.append(ParsedOp(op: op, device: binding, call: call))
+            if op != "status" && op != "scene" {
+                writeDevices.append(binding)
+            }
+        }
+
+        if parsed.isEmpty {
+            return Self.json(["ok": true, "results": results])
+        }
+        guard let hub = controller.hub else {
+            return Self.json(["ok": false, "error": "尚未在 Mac「米家」面板连接 Home Assistant"])
+        }
+
+        if writeDevices.count > 1 {
+            do {
+                emitToolStatus(turnID: turnID, label: "核对目标设备在线状态…", activity: .looking, completed: false)
+                try await hub.validateBatch(writeDevices)
+            } catch {
+                return Self.json(["ok": false, "error": error.localizedDescription])
+            }
+        }
+
+        for entry in parsed {
+            do {
+                if entry.op == "status" {
+                    emitToolStatus(turnID: turnID, label: "查询\(entry.device.name)…", activity: .looking, completed: false)
+                    let state = try await hub.check(entry.device)
+                    emitToolStatus(turnID: turnID, label: state, activity: .looking, completed: true)
+                    results.append(["device": entry.device.name, "op": "status", "ok": true, "detail": state])
+                } else {
+                    let desc = try entry.device.describe(entry.call)
+                    emitToolStatus(turnID: turnID, label: desc + "…", activity: .acting, completed: false)
+                    let outcome = try await hub.executeConfirmed(entry.call, device: entry.device)
+                    emitToolStatus(turnID: turnID, label: outcome, activity: .acting, completed: true)
+                    results.append(["device": entry.device.name, "op": entry.op, "ok": true, "detail": outcome])
+                }
+            } catch {
+                emitToolStatus(turnID: turnID, label: "\(entry.device.name)：\(error.localizedDescription)", activity: .acting, completed: true)
+                results.append(["device": entry.device.name, "op": entry.op, "ok": false, "error": error.localizedDescription])
+            }
+        }
+        let allOK = results.allSatisfy { ($0["ok"] as? Bool) == true }
+        return Self.json(["ok": allOK, "results": results])
+    }
+
+    private func executeMediaTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let action = (args["action"] as? String ?? "").lowercased()
+        let value = args["value"] as? Int ?? 0
+        let call: ToolCall
+        switch action {
+        case "play": call = ToolCall(.play)
+        case "pause": call = ToolCall(.pause)
+        case "seek": call = ToolCall(.seek, value: value == 0 ? 15 : value)
+        case "next": call = ToolCall(.nextTrack)
+        case "previous": call = ToolCall(.previousTrack)
+        case "set_volume": call = ToolCall(.systemVolume, value: value)
+        case "adjust_volume": call = ToolCall(.adjustSystemVolume, value: value == 0 ? -10 : value)
+        case "mute": call = ToolCall(.muteSystem)
+        case "unmute": call = ToolCall(.unmuteSystem)
+        case "status": call = ToolCall(.systemStatus)
+        default:
+            return Self.json(["ok": false, "error": "不支持的媒体动作：\(action)"])
+        }
+        emitToolStatus(turnID: turnID, label: "处理媒体控制…", activity: .acting, completed: false)
+        do {
+            let output = try await controller.performMediaTool(call)
+            emitToolStatus(turnID: turnID, label: output, activity: .acting, completed: true)
+            return Self.json(["ok": true, "detail": output])
+        } catch {
+            return Self.json(["ok": false, "error": error.localizedDescription])
+        }
+    }
+
+    private func executeMacTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let action = args["action"] as? String ?? ""
+        let app = args["app"] as? String
+        emitToolStatus(turnID: turnID, label: action == "open_app" ? "打开\(app ?? "应用")…" : "调整窗口…", activity: .acting, completed: false)
+        do {
+            let output = try await controller.performMacTool(action: action, app: app)
+            emitToolStatus(turnID: turnID, label: output, activity: .acting, completed: true)
+            return Self.json(["ok": true, "detail": output])
+        } catch {
+            return Self.json(["ok": false, "error": error.localizedDescription])
+        }
+    }
+
+    private func startSlowDesktopTool(args: [String: Any], turnID: UUID) -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let taskName = args["task"] as? String ?? ""
+        let argument = (args["argument"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ["tencent_play", "tencent_search", "inspect_screen", "click_element", "orca_message"].contains(taskName),
+              !argument.isEmpty else {
+            return Self.json(["ok": false, "error": "无效的桌面视觉任务参数"])
+        }
+        guard controller.desktopEnabled else {
+            return Self.json(["ok": false, "error": "请先在 Mac 控制台开启「桌面控制」"])
+        }
+        guard controller.cloudVision else {
+            return Self.json(["ok": false, "error": "请先在 Mac 大脑设置中开启「允许云端识别所选应用窗口」"])
+        }
+
+        slowTask?.cancel()
+        let token = UUID()
+        slowTaskToken = token
+        emitToolStatus(turnID: turnID, label: "已启动后台视觉任务…", activity: .looking, completed: false)
+
+        slowTask = Task { @MainActor [weak self] in
+            guard let self, let controller = self.controller else { return }
+            do {
+                let outcome = try await controller.runSlowDesktopTask(task: taskName, argument: argument) { [weak self] label, activity, completed, observing in
+                    guard let self, self.slowTaskToken == token else { return }
+                    self.emitToolStatus(turnID: turnID, label: label, activity: activity, completed: completed, observing: observing)
+                }
+                guard self.slowTaskToken == token, !Task.isCancelled else { return }
+                self.slowTask = nil
+                self.emitToolStatus(turnID: turnID, label: outcome, activity: .acting, completed: true)
+                await self.injectSlowTaskResult(outcome, isError: false)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.slowTaskToken == token else { return }
+                self.slowTask = nil
+                let errText = error.localizedDescription
+                self.emitToolStatus(turnID: turnID, label: errText, activity: .acting, completed: true)
+                await self.injectSlowTaskResult(errText, isError: true)
+            }
+        }
+
+        return Self.json([
+            "status": "started",
+            "task": taskName,
+            "argument": argument,
+            "message": "后台任务已开始执行，请先简短告知用户正在处理，完成后会自动通知。"
+        ])
+    }
+
+    /// Injects completed async visual/desktop task outcome back into Realtime for spoken announcement.
+    private func injectSlowTaskResult(_ outcome: String, isError: Bool) async {
+        guard isRealtimeReady, !links.isEmpty else { return }
+        // Wait briefly if the initial commentary response is still finishing.
+        for _ in 0..<40 where responseInFlight {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard !responseInFlight else { return }
+        let reportTurnID = UUID()
+        activeTurnID = reportTurnID
+        turnUserTranscript[reportTurnID] = isError ? "后台任务未完成" : "后台任务已完成"
+        turnAssistantTranscript[reportTurnID] = ""
+        turnActions[reportTurnID] = [outcome]
+        turnUsage[reportTurnID] = []
+        controller?.beginRealtimeTurn(id: reportTurnID, request: isError ? "后台任务状态" : "后台任务结果", stage: outcome, activity: .acting)
+        responseInFlight = true
+        let prompt = isError
+            ? "【系统通知】刚才的后台桌面任务执行失败：\(outcome)。请用一句简短自然的中文向用户说明情况。"
+            : "【系统通知】刚才的后台桌面任务已完成：\(outcome)。请用一句简短自然的中文向用户播报结果。"
+        do {
+            let s = try await ensureSession()
+            try await s.sendUserText(prompt, createResponse: true)
+        } catch {
+            responseInFlight = false
+            let fb = Feedback(outcome, answer: outcome, provider: model.label, warning: isError)
+            controller?.finishRealtimeTurn(id: reportTurnID, feedback: fb, fromPhone: true)
+            broadcast(.turnDone(turnID: reportTurnID, feedback: fb))
+            activeTurnID = nil
+        }
+    }
+
+    private func broadcast(_ event: StreamEvent) {
+        for link in links.values {
+            link.send(event)
+        }
+    }
+
+    private static func json(_ object: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return "{\"ok\":false}" }
+        return String(decoding: data, as: UTF8.self)
+    }
+}

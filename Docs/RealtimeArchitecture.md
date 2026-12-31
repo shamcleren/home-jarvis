@@ -201,11 +201,11 @@ flowchart LR
 
 ## 6. 分阶段实施与验证 Checklist
 
-- [ ] **阶段 1 · 链路层**：实现 `JarvisLink` 持久双向帧流与 `Timeline` 流式更新，补充 `LinkTests.swift` 持久帧收发与断线重连测试，运行 `Scripts/check.sh` 保持全绿。
-- [ ] **阶段 2 · Realtime 客户端与计费**：实现 `RealtimeClient.swift` 与 `Usage.swift` 实时计费，新增 `RealtimeProtocolTests.swift`（覆盖 GA 握手、音频/字幕/工具解析、`response.cancel` 打断、闲置超时休眠与摘要重连、audio/text/cached 计费），运行 `Scripts/check.sh`。
-- [ ] **阶段 3 · Mac 中枢与设置**：实现 `RealtimeHub.swift`（动态米家语境、快慢工具混合执行含单句查询+控制、异步视觉任务结果回注），接入 `Controller` / `BrainSettings` / `App`，补充工具回调与安全澄清单测，运行 `Scripts/check.sh`。
-- [ ] **阶段 4 · iPhone 端低延迟音频与 UI**：实现 `Phone/VoiceEngine.swift`，接入 `Remote.swift` / `RemoteViews.swift` 与 `project.pbxproj`，版本升至 Build 14，运行 `Scripts/phone.sh` 确认模拟器与真机签名编译通过。
-- [ ] **阶段 5 · 实测与真机部署**：
+- [x] **阶段 1 · 链路层**：实现 `JarvisLink` 持久双向帧流与 `Timeline` 流式更新，补充 `LinkTests.swift` 持久帧收发与断线重连测试，运行 `Scripts/check.sh` 保持全绿。
+- [x] **阶段 2 · Realtime 客户端与计费**：实现 `RealtimeClient.swift` 与 `Usage.swift` 实时计费，新增 `RealtimeProtocolTests.swift`（覆盖 GA 握手、音频/字幕/工具解析、`response.cancel` 打断、闲置超时休眠与摘要重连、audio/text/cached 计费），运行 `Scripts/check.sh`。
+- [x] **阶段 3 · Mac 中枢与设置**：实现 `RealtimeHub.swift`（动态米家语境、快慢工具混合执行含单句查询+控制、异步视觉任务结果回注），接入 `Controller` / `BrainSettings` / `App`，补充工具回调与安全澄清单测，运行 `Scripts/check.sh`。
+- [x] **阶段 4 · iPhone 端低延迟音频与 UI**：实现 `Phone/VoiceEngine.swift`，接入 `Remote.swift` / `RemoteViews.swift` 与 `project.pbxproj`，版本升至 Build 14，运行 `Scripts/phone.sh` 确认模拟器与真机签名编译通过。
+- [x] **阶段 5 · 实测与真机部署**：
   - 使用已签名 `HomeJarvis` 实测真实 OpenAI Realtime 语音链路、米家**只读**查询（不误开关家里灯光）与打断测试，测算按下到首帧发送延迟与松手到首包语音回复延迟及用量估算。
   - 运行 `Scripts/build.sh` 更新并重启 `/Applications/HomeJarvis.app`。
   - 运行 `Scripts/install-phone.sh` 通过局域网 Wi-Fi 编译安装 Build 14 到已配对 iPhone 真机，并回读确认 Mac 与 iPhone 双端版本号均为 Build 14。

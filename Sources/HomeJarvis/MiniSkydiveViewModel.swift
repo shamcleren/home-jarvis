@@ -75,7 +75,7 @@ import MiniSkydiveKit
                      inFlight ? reply : "Jarvis  " + reply].compactMap { $0 }
         let useCaption = !inFlight && routeRepliesToCaptions && event.pending == nil
         if useCaption { overlay.showCaption(reply) }
-        if !controller.handsFreeTurn && !inFlight && ttsEnabled && event.pending == nil && event.warning != true {
+        if !controller.handsFreeTurn && !controller.realtimePhoneTurn && !inFlight && ttsEnabled && event.pending == nil && event.warning != true {
             speech.speakNative(text:reply)
         }
         presentBubble(LiveBubble(text:lines.joined(separator:"\n"),isTranscript:inFlight,

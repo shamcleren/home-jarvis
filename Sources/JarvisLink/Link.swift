@@ -75,13 +75,14 @@ public enum Packet {
     }
 
     public static func receive(on link: NWConnection, limit: Int,
+                               onClose: (@Sendable () -> Void)? = nil,
                                then: @escaping @Sendable (Data) -> Void) {
         link.receive(minimumIncompleteLength: 4, maximumLength: 4) { bytes, _, _, error in
-            guard error == nil, let bytes, bytes.count == 4 else { link.cancel(); return }
+            guard error == nil, let bytes, bytes.count == 4 else { link.cancel(); onClose?(); return }
             let n = bytes.reduce(0) { ($0 << 8) | Int($1) }
-            guard (1...limit).contains(n) else { link.cancel(); return }
+            guard (1...limit).contains(n) else { link.cancel(); onClose?(); return }
             link.receive(minimumIncompleteLength: n, maximumLength: n) { data, _, _, error in
-                guard error == nil, let data, data.count == n else { link.cancel(); return }
+                guard error == nil, let data, data.count == n else { link.cancel(); onClose?(); return }
                 then(data)
             }
         }
@@ -99,6 +100,7 @@ public enum Request: Codable, Sendable {
     case conversation(String)
     case confirm(UUID)
     case cancel(UUID)
+    case realtimeSession
 }
 
 /// Activity drives the UI and diagnostics independently of localized phrases.
@@ -106,7 +108,7 @@ public enum JarvisActivity: String, Codable, Sendable {
     case listening, thinking, looking, acting, preview, searchReady
 }
 
-public struct Feedback: Codable, Sendable {
+public struct Feedback: Codable, Equatable, Sendable {
     public let message: String
     public let pending: UUID?
     public let transcript: String?
@@ -140,12 +142,131 @@ public struct Feedback: Codable, Sendable {
     }
 }
 
+// MARK: - Persistent Realtime Binary Frame Protocol
+
+public enum StreamFrameKind: UInt8, Sendable, Equatable {
+    case audioUp = 0x01
+    case audioDown = 0x02
+    case control = 0x03
+    case event = 0x04
+}
+
+public enum StreamControl: Codable, Equatable, Sendable {
+    case startTalk(turnID: UUID)
+    case commitTalk(turnID: UUID)
+    case cancelTalk(turnID: UUID)
+    case interrupt
+    case textTurn(turnID: UUID, text: String)
+    case confirm(id: UUID)
+    case cancelPending(id: UUID)
+    case ping
+}
+
+public enum StreamEvent: Codable, Equatable, Sendable {
+    case pong
+    case ready(model: String, realtimeEnabled: Bool)
+    case userTranscript(turnID: UUID, text: String, isFinal: Bool)
+    case assistantTranscriptDelta(turnID: UUID, delta: String)
+    case assistantAudioDone(turnID: UUID)
+    case toolStatus(turnID: UUID, label: String, activity: JarvisActivity, completed: Bool, observing: String?)
+    case turnDone(turnID: UUID, feedback: Feedback)
+    case pending(id: UUID, summary: String)
+    case phoneScene(name: String)
+    case interrupted
+    case error(message: String)
+}
+
+public struct StreamFrame: Equatable, Sendable {
+    public let kind: StreamFrameKind
+    public let payload: Data
+
+    public init(kind: StreamFrameKind, payload: Data) {
+        self.kind = kind
+        self.payload = payload
+    }
+
+    public init?(wireData: Data) {
+        guard let first = wireData.first, let kind = StreamFrameKind(rawValue: first) else { return nil }
+        self.kind = kind
+        self.payload = wireData.count > 1 ? wireData.subdata(in: 1..<wireData.count) : Data()
+    }
+
+    public func encode() -> Data {
+        var bytes = Data(capacity: 1 + payload.count)
+        bytes.append(kind.rawValue)
+        bytes.append(payload)
+        return bytes
+    }
+
+    public static func audioUp(_ pcm: Data) -> Self { Self(kind: .audioUp, payload: pcm) }
+    public static func audioDown(_ pcm: Data) -> Self { Self(kind: .audioDown, payload: pcm) }
+
+    public static func control(_ value: StreamControl) throws -> Self {
+        Self(kind: .control, payload: try JSONEncoder().encode(value))
+    }
+
+    public static func event(_ value: StreamEvent) throws -> Self {
+        Self(kind: .event, payload: try JSONEncoder().encode(value))
+    }
+
+    public func decodeControl() -> StreamControl? {
+        guard kind == .control else { return nil }
+        return try? JSONDecoder().decode(StreamControl.self, from: payload)
+    }
+
+    public func decodeEvent() -> StreamEvent? {
+        guard kind == .event else { return nil }
+        return try? JSONDecoder().decode(StreamEvent.self, from: payload)
+    }
+}
+
+/// Server-side handle for an upgraded persistent TLS-PSK frame stream.
+public final class RealtimeLink: @unchecked Sendable {
+    public let id: ObjectIdentifier
+    public let incoming: AsyncStream<StreamFrame>
+    private let sendRaw: @Sendable (Data) -> Void
+    private let closeLink: @Sendable () -> Void
+
+    init(id: ObjectIdentifier, incoming: AsyncStream<StreamFrame>,
+         sendRaw: @escaping @Sendable (Data) -> Void,
+         closeLink: @escaping @Sendable () -> Void) {
+        self.id = id
+        self.incoming = incoming
+        self.sendRaw = sendRaw
+        self.closeLink = closeLink
+    }
+
+    public func send(_ frame: StreamFrame) {
+        sendRaw(frame.encode())
+    }
+
+    public func sendAudioDown(_ pcm: Data) {
+        guard !pcm.isEmpty else { return }
+        send(.audioDown(pcm))
+    }
+
+    public func send(_ event: StreamEvent) {
+        guard let frame = try? StreamFrame.event(event) else { return }
+        send(frame)
+    }
+
+    public func close() {
+        closeLink()
+    }
+}
+
 @MainActor
 public final class Remote {
     public typealias Voice = AsyncThrowingStream<Data, Error>
     public var live: (@MainActor (Voice, @escaping Progress) async -> Feedback)?
     public var dictation: (@MainActor (UUID, Voice, @escaping Progress) async -> Feedback)?
+    public var realtimeSession: (@MainActor (RealtimeLink) async -> Void)?
     private var streams = [ObjectIdentifier: Voice.Continuation]()
+    private var persistentStreams = [ObjectIdentifier: AsyncStream<StreamFrame>.Continuation]()
+    private var persistentDeadlines = [ObjectIdentifier: Task<Void, Never>]()
+    private var shortDeadlines = [ObjectIdentifier: Task<Void, Never>]()
+    private let frameQueue = DispatchQueue(label: "local.homejarvis.remote.frames")
+    public var persistentIdleTimeout: Duration = .seconds(65)
 
     // The authenticated connection carries raw 16 kHz PCM in even-sized frames.
     // Only an explicit single zero commits. A disconnect or timeout discards it.
@@ -204,10 +325,89 @@ public final class Remote {
     public func stop() {
         for stream in streams.values { stream.finish(throwing:CancellationError()) }
         streams.removeAll()
+        for stream in persistentStreams.values { stream.finish() }
+        persistentStreams.removeAll()
+        for task in persistentDeadlines.values { task.cancel() }
+        persistentDeadlines.removeAll()
+        for task in shortDeadlines.values { task.cancel() }
+        shortDeadlines.removeAll()
         listener?.cancel()
         listener = nil
         for link in connections.values { link.cancel() }
         connections.removeAll()
+    }
+
+    private func armPersistentWatchdog(_ link: NWConnection) {
+        let id = ObjectIdentifier(link)
+        persistentDeadlines[id]?.cancel()
+        let timeout = persistentIdleTimeout
+        persistentDeadlines[id] = Task { @MainActor [weak self, weak link] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard let self, let link, self.connections[id] === link else { return }
+            link.cancel()
+        }
+    }
+
+    private func readPersistentFrames(_ link: NWConnection) {
+        let id = ObjectIdentifier(link)
+        Packet.receive(on: link, limit: 65536, onClose: { [weak self] in
+            Task { @MainActor in
+                self?.persistentDeadlines.removeValue(forKey: id)?.cancel()
+                self?.persistentStreams.removeValue(forKey: id)?.finish()
+            }
+        }) { [weak self] bytes in
+            Task { @MainActor in
+                guard let self, let input = self.persistentStreams[id] else { return }
+                guard let frame = StreamFrame(wireData: bytes) else {
+                    link.cancel()
+                    return
+                }
+                self.armPersistentWatchdog(link)
+                if frame.kind == .control, frame.decodeControl() == .ping {
+                    if let pong = try? StreamFrame.event(.pong).encode() {
+                        self.frameQueue.async { Packet.send(pong, on: link) {} }
+                    }
+                } else {
+                    input.yield(frame)
+                }
+                self.readPersistentFrames(link)
+            }
+        }
+    }
+
+    private func upgradePersistent(_ link: NWConnection) {
+        let id = ObjectIdentifier(link)
+        shortDeadlines.removeValue(forKey: id)?.cancel()
+        guard let handler = realtimeSession else {
+            if let err = try? StreamFrame.event(.error(message: "实时语音服务未就绪")).encode() {
+                Packet.send(err, on: link) { link.cancel() }
+            } else {
+                link.cancel()
+            }
+            return
+        }
+        let (stream, input) = AsyncStream<StreamFrame>.makeStream(bufferingPolicy: .bufferingOldest(256))
+        persistentStreams[id] = input
+        armPersistentWatchdog(link)
+        readPersistentFrames(link)
+        let queue = frameQueue
+        let handle = RealtimeLink(
+            id: id,
+            incoming: stream,
+            sendRaw: { [weak link] data in
+                guard let link else { return }
+                queue.async { Packet.send(data, on: link) {} }
+            },
+            closeLink: { [weak link] in
+                link?.cancel()
+            }
+        )
+        Task { @MainActor [weak self] in
+            await handler(handle)
+            self?.persistentDeadlines.removeValue(forKey: id)?.cancel()
+            self?.persistentStreams.removeValue(forKey: id)?.finish()
+            link.cancel()
+        }
     }
 
     public typealias Progress = @MainActor @Sendable (Feedback) -> Void
@@ -245,7 +445,7 @@ public final class Remote {
         }
         server.newConnectionHandler = { [weak self, weak server] link in
             Task { @MainActor in
-                guard let self, let server, self.listener === server, self.connections.count < 4 else {
+                guard let self, let server, self.listener === server, self.connections.count < 8 else {
                     link.cancel(); return
                 }
                 let id = ObjectIdentifier(link)
@@ -254,19 +454,30 @@ public final class Remote {
                     switch state {
                     case .cancelled, .failed:
                         Task { @MainActor in
+                            self?.shortDeadlines.removeValue(forKey: id)?.cancel()
+                            self?.persistentDeadlines.removeValue(forKey: id)?.cancel()
                             self?.streams.removeValue(forKey:id)?.finish(throwing:CancellationError())
+                            self?.persistentStreams.removeValue(forKey: id)?.finish()
                             self?.connections[id] = nil
                         }
                     default: break
                     }
                 }
                 link.start(queue: .main)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 120) { link.cancel() }
+                let weakLink = link
+                self.shortDeadlines[id] = Task { @MainActor [weak weakLink] in
+                    do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                    weakLink?.cancel()
+                }
                 Packet.receive(on: link, limit: 520000) { [weak self, weak server] data in
                     Task { @MainActor in
                         guard let self, let server, self.listener === server,
                               let request = try? JSONDecoder().decode(Request.self, from: data) else {
                             link.cancel(); return
+                        }
+                        if case .realtimeSession = request {
+                            self.upgradePersistent(link)
+                            return
                         }
                         let progress: Progress = { [weak self, weak server] update in
                             guard let self, let server, self.listener === server, update.inProgress == true,
@@ -403,6 +614,291 @@ public final class Client {
                     self.receive(connection,progress:progress,complete:complete)
                 } else { complete(feedback,nil) }
             }
+        }
+    }
+}
+
+/// Persistent bidirectional TLS-PSK frame client with heartbeat and exponential backoff reconnect.
+/// Audio and control frames flow through a single serial queue so startTalk -> audioUp -> commitTalk
+/// remain strictly ordered without bouncing through the main actor.
+@MainActor
+public final class PersistentClient {
+    public enum State: Equatable, Sendable {
+        case disconnected
+        case connecting
+        case connected
+    }
+
+    private final class Wire: @unchecked Sendable {
+        let queue = DispatchQueue(label: "local.homejarvis.link.persistent")
+        private var connection: NWConnection?
+        private var ready = false
+        private var pendingControl: [Data] = []
+        private var audioDownHandler: (@Sendable (Data) -> Void)?
+
+        func setAudioDownHandler(_ handler: (@Sendable (Data) -> Void)?) {
+            queue.async { self.audioDownHandler = handler }
+        }
+
+        func activate(_ conn: NWConnection) {
+            queue.async {
+                self.connection = conn
+                self.ready = true
+                let queued = self.pendingControl
+                self.pendingControl.removeAll()
+                for bytes in queued {
+                    Packet.send(bytes, on: conn) {}
+                }
+            }
+        }
+
+        func deactivate(_ conn: NWConnection?) {
+            queue.async {
+                if let conn, self.connection !== conn { return }
+                self.connection = nil
+                self.ready = false
+                self.pendingControl.removeAll()
+            }
+        }
+
+        func sendAudioUp(_ pcm: Data) {
+            guard !pcm.isEmpty else { return }
+            let encoded = StreamFrame.audioUp(pcm).encode()
+            queue.async {
+                guard self.ready, let conn = self.connection else { return }
+                Packet.send(encoded, on: conn) {}
+            }
+        }
+
+        func sendControl(_ control: StreamControl, queueIfConnecting: Bool = false) {
+            guard let encoded = try? StreamFrame.control(control).encode() else { return }
+            queue.async {
+                if self.ready, let conn = self.connection {
+                    Packet.send(encoded, on: conn) {}
+                } else if queueIfConnecting && self.pendingControl.count < 8 {
+                    self.pendingControl.append(encoded)
+                }
+            }
+        }
+
+        func dispatchAudioDown(_ pcm: Data) {
+            // Already running on or forwarded to wire queue.
+            audioDownHandler?(pcm)
+        }
+    }
+
+    private let wire = Wire()
+    private var pairing: Pairing?
+    private var connection: NWConnection?
+    private var heartbeatTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var connectTimeoutTask: Task<Void, Never>?
+    private var lastReceivedAt = ContinuousClock.now
+    private var retryAttempt = 0
+    private var shouldRun = false
+
+    public var heartbeatInterval: Duration = .seconds(20)
+    public var staleTimeout: Duration = .seconds(45)
+    public var reconnectBaseDelay: Duration = .milliseconds(500)
+    public var reconnectMaxDelay: Duration = .seconds(15)
+
+    public private(set) var state: State = .disconnected {
+        didSet {
+            if oldValue != state { onStateChange?(state) }
+        }
+    }
+    public private(set) var lastError: String?
+
+    public var onStateChange: (@MainActor @Sendable (State) -> Void)?
+    public var onEvent: (@MainActor @Sendable (StreamEvent) -> Void)?
+    public var onAudioDown: (@MainActor @Sendable (Data) -> Void)?
+
+    public init() {}
+
+    /// High-priority background callback for 24 kHz downlink PCM, avoiding main-actor hops.
+    public func setAudioDownHandler(_ handler: (@Sendable (Data) -> Void)?) {
+        wire.setAudioDownHandler(handler)
+    }
+
+    public func connect(to pair: Pairing) {
+        guard pair.key.count == 32, pair.port > 0, NWEndpoint.Port(rawValue: pair.port) != nil else {
+            lastError = "配对信息无效，请重新扫码"
+            disconnect()
+            return
+        }
+        pairing = pair
+        shouldRun = true
+        retryAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        openConnection()
+    }
+
+    public func reconnectNow() {
+        guard shouldRun, pairing != nil else { return }
+        if state == .connected { return }
+        retryAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        openConnection()
+    }
+
+    public func disconnect() {
+        shouldRun = false
+        retryAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        teardownConnection()
+        state = .disconnected
+    }
+
+    /// Sends raw 24 kHz mono Int16 PCM directly on the serial wire queue.
+    public nonisolated func sendAudioUp(_ pcm: Data) {
+        wire.sendAudioUp(pcm)
+    }
+
+    /// Sends a control frame on the same serial wire queue as audio frames to preserve FIFO ordering.
+    public nonisolated func sendControl(_ control: StreamControl, queueIfConnecting: Bool = false) {
+        wire.sendControl(control, queueIfConnecting: queueIfConnecting)
+    }
+
+    private func teardownConnection() {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        connectTimeoutTask?.cancel()
+        connectTimeoutTask = nil
+        let old = connection
+        connection = nil
+        wire.deactivate(old)
+        old?.cancel()
+    }
+
+    private func openConnection() {
+        teardownConnection()
+        guard shouldRun, let pair = pairing,
+              let port = NWEndpoint.Port(rawValue: pair.port),
+              let upgradeBytes = try? JSONEncoder().encode(Request.realtimeSession) else {
+            state = .disconnected
+            return
+        }
+        state = .connecting
+        lastError = nil
+        let conn = NWConnection(host: .init(pair.host), port: port, using: Pairing.parameters(key: pair.key))
+        connection = conn
+
+        connectTimeoutTask = Task { @MainActor [weak self, weak conn] in
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            guard let self, let conn, self.connection === conn, self.state == .connecting else { return }
+            self.lastError = "连接 Mac 超时"
+            self.handleDrop(conn)
+        }
+
+        conn.stateUpdateHandler = { [weak self, weak conn] newState in
+            Task { @MainActor in
+                guard let self, let conn, self.connection === conn else { return }
+                switch newState {
+                case .ready:
+                    self.connectTimeoutTask?.cancel()
+                    self.connectTimeoutTask = nil
+                    self.retryAttempt = 0
+                    self.lastReceivedAt = .now
+                    let wire = self.wire
+                    wire.queue.async { [weak self, weak conn] in
+                        guard let conn else { return }
+                        Packet.send(upgradeBytes, on: conn) {
+                            Task { @MainActor in
+                                guard let self, self.connection === conn else { return }
+                                self.wire.activate(conn)
+                                self.state = .connected
+                                self.startHeartbeat(for: conn)
+                                self.receiveLoop(conn)
+                            }
+                        }
+                    }
+                case .failed(let error):
+                    if case .tls = error {
+                        self.lastError = "配对验证失败，请在 Mac 打开配对码并重新扫码。"
+                    } else {
+                        self.lastError = "与 Mac 断开连接，正在重连…"
+                    }
+                    self.handleDrop(conn)
+                case .cancelled:
+                    self.handleDrop(conn)
+                default:
+                    break
+                }
+            }
+        }
+        conn.start(queue: wire.queue)
+    }
+
+    private func startHeartbeat(for conn: NWConnection) {
+        heartbeatTask?.cancel()
+        let interval = heartbeatInterval
+        let stale = staleTimeout
+        heartbeatTask = Task { @MainActor [weak self, weak conn] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: interval) } catch { return }
+                guard let self, let conn, self.connection === conn else { return }
+                if self.lastReceivedAt.duration(to: .now) >= stale {
+                    self.lastError = "心跳超时，正在重连…"
+                    self.handleDrop(conn)
+                    return
+                }
+                self.sendControl(.ping)
+            }
+        }
+    }
+
+    private func receiveLoop(_ conn: NWConnection) {
+        let wire = self.wire
+        Packet.receive(on: conn, limit: 65536, onClose: { [weak self, weak conn] in
+            Task { @MainActor in
+                guard let self, let conn, self.connection === conn else { return }
+                self.handleDrop(conn)
+            }
+        }) { [weak self, weak conn] bytes in
+            guard let frame = StreamFrame(wireData: bytes) else {
+                conn?.cancel()
+                return
+            }
+            if frame.kind == .audioDown {
+                wire.dispatchAudioDown(frame.payload)
+                Task { @MainActor in
+                    guard let self, let conn, self.connection === conn else { return }
+                    self.lastReceivedAt = .now
+                    self.onAudioDown?(frame.payload)
+                    self.receiveLoop(conn)
+                }
+                return
+            }
+            Task { @MainActor in
+                guard let self, let conn, self.connection === conn else { return }
+                self.lastReceivedAt = .now
+                if frame.kind == .event, let event = frame.decodeEvent() {
+                    self.onEvent?(event)
+                }
+                self.receiveLoop(conn)
+            }
+        }
+    }
+
+    private func handleDrop(_ conn: NWConnection) {
+        guard connection === conn else { return }
+        teardownConnection()
+        state = .disconnected
+        guard shouldRun, pairing != nil else { return }
+        let baseNanos = reconnectBaseDelay.components
+        let baseSeconds = Double(baseNanos.seconds) + Double(baseNanos.attoseconds) / 1e18
+        let maxNanos = reconnectMaxDelay.components
+        let maxSeconds = Double(maxNanos.seconds) + Double(maxNanos.attoseconds) / 1e18
+        let delay = min(maxSeconds, baseSeconds * pow(2.0, Double(min(retryAttempt, 6))))
+        retryAttempt += 1
+        reconnectTask?.cancel()
+        reconnectTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, self.shouldRun else { return }
+            self.openConnection()
         }
     }
 }

@@ -26,3 +26,149 @@ import JarvisLink
     #expect(rejected == nil)
     #expect(received == 1)
 }
+
+@MainActor @Test(.timeLimit(.minutes(1))) func persistentFrameBidirectionalAndCoexistsWithShortRequests() async throws {
+    let server = Remote()
+    defer { server.stop() }
+    let turnID = UUID()
+    let upChunk = Data((0..<1920).map { UInt8($0 & 0xff) })
+    let downChunk = Data((0..<960).map { UInt8(($0 * 3) & 0xff) })
+
+    var serverFrames = [StreamFrame]()
+    server.realtimeSession = { link in
+        link.send(.ready(model: "gpt-realtime-2.1-mini", realtimeEnabled: true))
+        for await frame in link.incoming {
+            serverFrames.append(frame)
+            if frame.kind == .audioUp {
+                link.sendAudioDown(downChunk)
+            } else if frame.kind == .control, case .commitTalk(let id) = frame.decodeControl() {
+                link.send(.userTranscript(turnID: id, text: "客厅灯开着吗", isFinal: true))
+                link.send(.assistantTranscriptDelta(turnID: id, delta: "客厅灯"))
+                link.send(.assistantTranscriptDelta(turnID: id, delta: "现在是关着的。"))
+                link.send(.assistantAudioDone(turnID: id))
+                link.send(.turnDone(turnID: id, feedback: Feedback("客厅灯现在是关着的。", answer: "客厅灯现在是关着的。")))
+            }
+        }
+    }
+
+    var pairing: Pairing?
+    try server.start(host: "127.0.0.1") { pairing = $0 } handle: { request in
+        if case .ping = request { return Feedback("已连接") }
+        return Feedback("其他")
+    }
+    for _ in 0..<50 where pairing == nil { try await Task.sleep(for: .milliseconds(50)) }
+    let pair = try #require(pairing)
+
+    let client = PersistentClient()
+    defer { client.disconnect() }
+    var events = [StreamEvent]()
+    var audioDownReceived = [Data]()
+    client.onEvent = { events.append($0) }
+    client.onAudioDown = { audioDownReceived.append($0) }
+    client.connect(to: pair)
+
+    for _ in 0..<60 where !events.contains(.ready(model: "gpt-realtime-2.1-mini", realtimeEnabled: true)) {
+        try await Task.sleep(for: .milliseconds(30))
+    }
+    #expect(client.state == .connected)
+
+    // Verify short-lived request coexists while persistent session is open.
+    let shortClient = Client()
+    let pingReply = await withCheckedContinuation { c in
+        shortClient.send(.ping, to: pair) { c.resume(returning: $0) }
+    }
+    #expect(pingReply?.message == "已连接")
+
+    // Verify strict FIFO order: startTalk -> audioUp -> commitTalk + heartbeat ping/pong.
+    client.sendControl(.ping)
+    client.sendControl(.startTalk(turnID: turnID))
+    client.sendAudioUp(upChunk)
+    client.sendControl(.commitTalk(turnID: turnID))
+
+    for _ in 0..<80 where !events.contains(where: { if case .turnDone = $0 { return true }; return false }) {
+        try await Task.sleep(for: .milliseconds(30))
+    }
+
+    #expect(events.contains(.pong))
+    #expect(audioDownReceived == [downChunk])
+    #expect(serverFrames.count == 3)
+    #expect(serverFrames[0].decodeControl() == .startTalk(turnID: turnID))
+    #expect(serverFrames[1] == .audioUp(upChunk))
+    #expect(serverFrames[2].decodeControl() == .commitTalk(turnID: turnID))
+    #expect(events.contains(.userTranscript(turnID: turnID, text: "客厅灯开着吗", isFinal: true)))
+    #expect(events.contains(.assistantTranscriptDelta(turnID: turnID, delta: "客厅灯")))
+    #expect(events.contains(.assistantTranscriptDelta(turnID: turnID, delta: "现在是关着的。")))
+    #expect(events.contains(.assistantAudioDone(turnID: turnID)))
+}
+
+@MainActor @Test(.timeLimit(.minutes(1))) func persistentClientReconnectsAfterServerDrop() async throws {
+    let key = Remote.newKey()
+    let server = Remote()
+    defer { server.stop() }
+    var sessionCount = 0
+    var activeLink: RealtimeLink?
+    server.realtimeSession = { link in
+        sessionCount += 1
+        activeLink = link
+        link.send(.ready(model: "gpt-realtime-2.1-mini", realtimeEnabled: true))
+        for await _ in link.incoming {}
+    }
+
+    var pairing: Pairing?
+    try server.start(host: "127.0.0.1", port: 0, key: key) { pairing = $0 } handle: { _, _ in Feedback("ok") }
+    for _ in 0..<50 where pairing == nil { try await Task.sleep(for: .milliseconds(50)) }
+    let pair = try #require(pairing)
+
+    let client = PersistentClient()
+    defer { client.disconnect() }
+    client.reconnectBaseDelay = .milliseconds(80)
+    client.reconnectMaxDelay = .milliseconds(250)
+    var readyCount = 0
+    client.onEvent = {
+        if case .ready = $0 { readyCount += 1 }
+    }
+    client.connect(to: pair)
+
+    for _ in 0..<60 where readyCount < 1 { try await Task.sleep(for: .milliseconds(30)) }
+    #expect(readyCount == 1)
+    #expect(sessionCount == 1)
+
+    // Force close server-side link and verify automatic reconnect.
+    activeLink?.close()
+
+    for _ in 0..<80 where readyCount < 2 { try await Task.sleep(for: .milliseconds(40)) }
+    #expect(readyCount >= 2)
+    #expect(sessionCount >= 2)
+    #expect(client.state == .connected)
+}
+
+@Test func timelineStreamingUpdatesByTurnID() {
+    var timeline = Timeline()
+    let id = UUID()
+    timeline.beginTurn(id: id, request: "正在听…")
+    #expect(timeline.turns.count == 1)
+    #expect(timeline.turns[0].id == id)
+    #expect(timeline.turns[0].stage == "我在听…")
+
+    timeline.updateUserTranscript(id: id, text: "帮我查一下客厅灯")
+    #expect(timeline.turns[0].request == "帮我查一下客厅灯")
+
+    timeline.recordToolStatus(id: id, label: "查询客厅灯", activity: .looking, completed: false)
+    #expect(timeline.turns[0].stage == "查询客厅灯")
+    #expect(timeline.turns[0].actions.isEmpty)
+
+    timeline.recordToolStatus(id: id, label: "客厅灯已关", activity: .looking, completed: true)
+    #expect(timeline.turns[0].actions == ["客厅灯已关"])
+
+    timeline.appendAssistantDelta(id: id, delta: "客厅灯")
+    timeline.appendAssistantDelta(id: id, delta: "现在关着。")
+    #expect(timeline.turns[0].answer == "客厅灯现在关着。")
+
+    timeline.finishTurn(id: id, feedback: Feedback("客厅灯现在关着。", provider: "GPT Realtime 2.1 Mini", usage: "100 入 / 50 出"))
+    #expect(timeline.turns[0].stage == nil)
+    #expect(timeline.turns[0].activity == nil)
+    #expect(timeline.turns[0].answer == "客厅灯现在关着。")
+    #expect(timeline.turns[0].actions == ["客厅灯已关"])
+    #expect(timeline.turns[0].provider == "GPT Realtime 2.1 Mini")
+    #expect(timeline.turns[0].usage == "100 入 / 50 出")
+}

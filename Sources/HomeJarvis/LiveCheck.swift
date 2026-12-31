@@ -66,6 +66,22 @@ import JarvisLink
             } catch { report("home-assistant " + error.localizedDescription) }
             return
         }
+        if CommandLine.arguments.contains("--realtime-probe") {
+            let rt = BrainSettings.realtimeSelection(.standard)
+            guard let key = BrainSettings.loadOpenAIKey(), !key.isEmpty else {
+                report("realtime-probe no-openai-key")
+                return
+            }
+            do {
+                let elapsed = try await RealtimeSession.probe(model: rt.model, voice: rt.voice, apiKey: key)
+                let comps = elapsed.components
+                let ms = comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000
+                report("realtime-probe ok model=\(rt.model.rawValue) voice=\(rt.voice.rawValue) ms=\(ms)")
+            } catch {
+                report("realtime-probe failed " + error.localizedDescription)
+            }
+            return
+        }
         if CommandLine.arguments.contains("--household-plan") {
             guard let (model,visual) = BrainSettings.selection(.standard),
                   let key = BrainSettings.load(model) else { report("unavailable"); return }
@@ -101,6 +117,123 @@ import JarvisLink
                 .first(where:{ $0.processIdentifier != getpid() && $0.bundleURL == Bundle.main.bundleURL })
         else { report("unavailable"); return }
         let original = Pairing(host:host,port:8788,key:key)
+        if CommandLine.arguments.contains("--realtime-voice-check") {
+            guard let pcm = try? FileHandle.standardInput.read(upToCount: 480000), pcm.count >= 4800 else {
+                report("invalid-24k-pcm")
+                return
+            }
+            let pClient = PersistentClient()
+            defer { pClient.disconnect() }
+            @MainActor final class ProbeState {
+                var readyEvent: (String, Bool)?
+                var firstAudioAt: ContinuousClock.Instant?
+                var audioBytes = 0
+                var userTranscript = ""
+                var assistantText = ""
+                var toolLabels = [String]()
+                var turnFeedback: Feedback?
+                var interruptedAck = false
+                var interruptSentAt: ContinuousClock.Instant?
+                var interruptAckMs: Int64?
+                var activePhase = 0 // 1 = voice read-only query, 2 = interrupt test
+            }
+            let state = ProbeState()
+
+            pClient.onAudioDown = { data in
+                state.audioBytes += data.count
+                if state.activePhase == 1, state.firstAudioAt == nil {
+                    state.firstAudioAt = .now
+                } else if state.activePhase == 2, state.interruptSentAt == nil {
+                    state.interruptSentAt = .now
+                    pClient.sendControl(.interrupt)
+                }
+            }
+            pClient.onEvent = { event in
+                switch event {
+                case .ready(let m, let enabled):
+                    state.readyEvent = (m, enabled)
+                case .userTranscript(_, let text, _):
+                    state.userTranscript = text
+                case .assistantTranscriptDelta(_, let delta):
+                    state.assistantText += delta
+                case .toolStatus(_, let label, _, let completed, _):
+                    if completed { state.toolLabels.append(label) }
+                case .turnDone(_, let fb):
+                    if state.activePhase == 1 { state.turnFeedback = fb }
+                case .interrupted:
+                    if state.activePhase == 2, let sent = state.interruptSentAt {
+                        let d = sent.duration(to: .now).components
+                        state.interruptAckMs = d.seconds * 1000 + d.attoseconds / 1_000_000_000_000_000
+                        state.interruptedAck = true
+                    }
+                case .error(let msg):
+                    report("realtime-error " + msg)
+                default:
+                    break
+                }
+            }
+
+            pClient.connect(to: original)
+            for _ in 0..<100 where state.readyEvent == nil {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            guard let ready = state.readyEvent else {
+                report("realtime-voice-check connect-timeout")
+                return
+            }
+            report("realtime-ready model=\(ready.0) enabled=\(ready.1)")
+            guard ready.1 else { return }
+
+            // Phase 1: Real 24kHz voice read-only home query (never switches any light).
+            state.activePhase = 1
+            let turn1 = UUID()
+            let pressStart = ContinuousClock.now
+            pClient.sendControl(.startTalk(turnID: turn1))
+            let chunkBytes = 1920 // 40ms @ 24kHz Int16 mono
+            var pressToFirstMs: Int64 = -1
+            for offset in stride(from: 0, to: pcm.count, by: chunkBytes) {
+                let slice = pcm.subdata(in: offset..<min(offset + chunkBytes, pcm.count))
+                pClient.sendAudioUp(slice)
+                if pressToFirstMs < 0 {
+                    let d = pressStart.duration(to: .now).components
+                    pressToFirstMs = d.seconds * 1000 + d.attoseconds / 1_000_000_000_000_000
+                }
+                try? await Task.sleep(for: .milliseconds(35))
+            }
+            let commitAt = ContinuousClock.now
+            pClient.sendControl(.commitTalk(turnID: turn1))
+
+            for _ in 0..<400 where state.turnFeedback == nil {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            // Allow async input transcription to arrive if slightly after turnDone.
+            if state.userTranscript.isEmpty {
+                try? await Task.sleep(for: .milliseconds(400))
+            }
+            let firstAudioMs: Int64 = state.firstAudioAt.map {
+                let d = commitAt.duration(to: $0).components
+                return d.seconds * 1000 + d.attoseconds / 1_000_000_000_000_000
+            } ?? -1
+            let totalMs: Int64 = {
+                let d = commitAt.duration(to: .now).components
+                return d.seconds * 1000 + d.attoseconds / 1_000_000_000_000_000
+            }()
+            report("realtime-query press_to_first_frame_ms=\(pressToFirstMs) commit_to_first_audio_ms=\(firstAudioMs) total_ms=\(totalMs) audio_down_bytes=\(state.audioBytes)")
+            report("realtime-transcript=\(state.userTranscript)")
+            report("realtime-answer=\(state.turnFeedback?.answer ?? state.assistantText)")
+            report("realtime-tools=\(state.toolLabels.joined(separator: " | "))")
+            report("realtime-usage=\(state.turnFeedback?.usage ?? "none")")
+
+            // Phase 2: Real interrupt test (ask a short story, interrupt immediately on first downlink audio packet).
+            state.activePhase = 2
+            let turn2 = UUID()
+            pClient.sendControl(.textTurn(turnID: turn2, text: "用五句话介绍一下太阳系的八大行星"))
+            for _ in 0..<240 where !state.interruptedAck {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            report("realtime-interrupt ok=\(state.interruptedAck) ack_ms=\(state.interruptAckMs ?? -1)")
+            return
+        }
         let client = Client()
         func send(_ request: Request, _ label: String) async -> Bool {
             let start = ContinuousClock.now

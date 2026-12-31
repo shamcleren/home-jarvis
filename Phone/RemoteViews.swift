@@ -7,46 +7,76 @@ enum Palette {
     static let panel = Color(red:0.076,green:0.115,blue:0.166)
 }
 
+/// Low-power voice halo: completely pauses its animation clock while idle and drives amplitude from real RMS level when active.
 struct VoiceHalo: View {
     var active = false
+    var level: Float = 0
     @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
         ZStack {
-            Circle().fill(RadialGradient(colors:[Palette.aqua.opacity(0.25),.cyan.opacity(0.08),.clear],
+            Circle().fill(RadialGradient(colors:[Palette.aqua.opacity(active ? 0.30 : 0.18),.cyan.opacity(0.06),.clear],
                                           center:.center,startRadius:0,endRadius:130))
-            Circle().fill(LinearGradient(colors:[.cyan.opacity(0.18),Palette.ink,.blue.opacity(0.18)],
+            Circle().fill(LinearGradient(colors:[.cyan.opacity(0.16),Palette.ink,.blue.opacity(0.16)],
                                            startPoint:.topLeading,endPoint:.bottomTrailing)).padding(42)
-            TimelineView(.animation(minimumInterval:1/24,paused:still)) { frame in
-                let t = still ? 0.0 : frame.date.timeIntervalSinceReferenceDate
+            TimelineView(.animation(minimumInterval: 1/24, paused: still || !active)) { frame in
+                let t = (still || !active) ? 0.0 : frame.date.timeIntervalSinceReferenceDate
+                let energy = active ? max(0.15, Double(level)) : 0.0
                 Canvas { context, size in
-                    let center = CGPoint(x:size.width/2,y:size.height/2)
-                    context.translateBy(x:center.x,y:center.y)
-                    for ring in 0..<16 {
-                        let v = Double(ring)/15
-                        let r = 72 + 35*v
+                    let center = CGPoint(x: size.width/2, y: size.height/2)
+                    context.translateBy(x: center.x, y: center.y)
+                    let ringCount = active ? 10 : 6
+                    let segments = active ? 96 : 64
+                    for ring in 0..<ringCount {
+                        let v = Double(ring) / Double(max(1, ringCount - 1))
+                        let r = 72 + 34 * v
                         var curve = Path()
-                        for i in 0...180 {
-                            let a = Double(i) * .pi / 90
-                            let wave = sin(a*3 + t*0.65 + v*4) + 0.5*cos(5*a - t*0.8 + v*3)
-                            let radius = r + wave * (active ? 10 : 5)
-                            let p = CGPoint(x:radius*cos(a),y:radius*sin(a))
-                            if i == 0 { curve.move(to:p) } else { curve.addLine(to:p) }
+                        for i in 0...segments {
+                            let a = Double(i) * 2 * .pi / Double(segments)
+                            let wave = sin(a*3 + t*1.1 + v*3.5) + 0.45 * cos(5*a - t*1.3 + v*2.6)
+                            let radius = r + wave * (active ? (4 + 14 * energy) : 2.5)
+                            let p = CGPoint(x: radius*cos(a), y: radius*sin(a))
+                            if i == 0 { curve.move(to: p) } else { curve.addLine(to: p) }
                         }
                         curve.closeSubpath()
-                        let color = Color(hue:0.47+v*0.15,saturation:0.68,brightness:1)
-                        context.stroke(curve,with:.color(color.opacity(0.74 - v*0.61)),lineWidth:ring == 0 ? 1.8 : 0.7)
+                        let color = Color(hue: 0.47 + v*0.15, saturation: 0.68, brightness: 1)
+                        context.stroke(curve, with: .color(color.opacity((active ? 0.78 : 0.46) - v*0.42)),
+                                       lineWidth: ring == 0 ? 1.8 : 0.75)
                     }
+                    let baseHeights: [Double] = [44, 26, 36, 18, 12, 6]
                     for i in -5...5 {
                         let x = Double(i)
-                        let amp = active ? 0.65 + 0.35*sin(6*t + x*1.5) : 0.8 + 0.2*cos(t+x)
-                        let h = 6 + amp * [47.0,25,39,17,12,0][abs(i)]
-                        let frame = CGRect(x:x*7.5-2.1,y:-h/2,width:4.2,height:h)
-                        context.fill(Path(roundedRect:frame,cornerRadius:3),with:.color(i.isMultiple(of:2) ? .white : Palette.aqua))
+                        let amp = active
+                            ? (0.28 + 0.72 * energy) * (0.72 + 0.28 * sin(8 * t + x * 1.4))
+                            : 0.42
+                        let h = 6 + amp * baseHeights[abs(i)]
+                        let frame = CGRect(x: x*7.5 - 2.1, y: -h/2, width: 4.2, height: h)
+                        context.fill(Path(roundedRect: frame, cornerRadius: 3),
+                                     with: .color(i.isMultiple(of: 2) ? .white : Palette.aqua))
                     }
                 }
             }
-        }.frame(width:260,height:260).accessibilityHidden(true)
+        }.frame(width: 260, height: 260).accessibilityHidden(true)
+    }
+}
+
+/// Compact live RMS level bars shown above the push-to-talk button during active recording.
+struct VoiceLevelBar: View {
+    let level: Float
+    let cancelling: Bool
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(0..<5, id: \.self) { idx in
+                let weight: [Float] = [0.55, 0.85, 1.0, 0.85, 0.55]
+                let h = CGFloat(6 + max(0.08, min(1, level * weight[idx])) * 16)
+                Capsule()
+                    .fill(cancelling ? Color.orange : Palette.aqua)
+                    .frame(width: 3.5, height: h)
+            }
+        }
+        .frame(height: 22)
+        .animation(.easeOut(duration: 0.08), value: level)
     }
 }
 
@@ -55,92 +85,109 @@ struct RemoteThread: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing:26) {
-                    ForEach(history.turns) { turn in TurnView(turn:turn) }
-                    Color.clear.frame(height:1).id("bottom")
-                }.padding(.top,18).padding(.bottom,6)
+                LazyVStack(spacing: 24) {
+                    ForEach(history.turns) { turn in TurnView(turn: turn) }
+                    Color.clear.frame(height: 1).id("bottom")
+                }.padding(.top, 14).padding(.bottom, 6)
             }.scrollDismissesKeyboard(.interactively)
-            .onChange(of:history.revision,initial:true) { proxy.scrollTo("bottom",anchor:.bottom) }
+            .onChange(of: history.revision, initial: true) { proxy.scrollTo("bottom", anchor: .bottom) }
         }
     }
 }
 
 private struct TurnView: View {
-    let turn:Timeline.Turn
+    let turn: Timeline.Turn
     @State private var details = false
+
     @ViewBuilder private var observation: some View {
         if let app = turn.observing {
-            Label(app,systemImage:"eye").font(.caption).foregroundStyle(Palette.subtle)
+            Label(app, systemImage: "eye").font(.caption).foregroundStyle(Palette.subtle)
                 .accessibilityLabel("正在看" + app)
         }
     }
     private var replyColor: Color { turn.warning || turn.pending ? .orange : Palette.aqua }
 
     var body: some View {
-        VStack(alignment:.leading,spacing:17) {
+        VStack(alignment: .leading, spacing: 14) {
             Text(turn.request)
-                .padding(.horizontal,16).padding(.vertical,12)
-                .background(Color(red:0.105,green:0.24,blue:0.275),in:UnevenRoundedRectangle(
-                    topLeadingRadius:20,bottomLeadingRadius:20,bottomTrailingRadius:5,topTrailingRadius:20))
-                .frame(maxWidth:.infinity,alignment:.trailing).padding(.leading,42).textSelection(.enabled)
-            VStack(alignment:.leading,spacing:10) {
-                HStack(spacing:7) {
-                    Image(systemName:"waveform").foregroundStyle(replyColor)
+                .padding(.horizontal, 16).padding(.vertical, 11)
+                .background(Color(red: 0.105, green: 0.24, blue: 0.275), in: UnevenRoundedRectangle(
+                    topLeadingRadius: 20, bottomLeadingRadius: 20, bottomTrailingRadius: 5, topTrailingRadius: 20))
+                .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 42).textSelection(.enabled)
+
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 7) {
+                    Image(systemName: "waveform").foregroundStyle(replyColor)
                     Text("Jarvis").font(.subheadline.bold())
-                    Text(turn.time,style:.time).font(.caption).foregroundStyle(Palette.subtle)
+                    Text(turn.time, style: .time).font(.caption).foregroundStyle(Palette.subtle)
                     Spacer()
                     if turn.pending || turn.warning {
                         Text(turn.pending ? "待确认" : "已停止").font(.caption).foregroundStyle(replyColor)
                     }
                 }
-                if let stage = turn.stage {
-                    if let latest = turn.actions.last {
-                        Label(latest,systemImage:"checkmark.circle").foregroundStyle(Palette.subtle).font(.subheadline)
+
+                // Compact tool status chips while executing or after completion
+                if !turn.actions.isEmpty && turn.stage != nil {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(turn.actions.indices, id: \.self) { i in
+                                Label(turn.actions[i], systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(Palette.aqua)
+                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                    .background(Palette.panel, in: Capsule())
+                            }
+                        }
                     }
-                    VStack(alignment:.leading,spacing:4) {
-                        JarvisSignal(turn.activity).frame(height:56)
-                        ViewThatFits(in:.horizontal) {
-                            HStack(spacing:8) {
+                }
+
+                if let stage = turn.stage {
+                    VStack(alignment: .leading, spacing: 4) {
+                        JarvisSignal(turn.activity).frame(height: 44)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
                                 Text(stage).fixedSize()
-                                Spacer(minLength:0)
+                                Spacer(minLength: 0)
                                 observation
                             }
-                            VStack(alignment:.leading,spacing:6) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 Text(stage)
                                 observation
                             }
-                        }.font(.body.weight(.medium)).foregroundStyle(Palette.aqua)
+                        }.font(.subheadline.weight(.medium)).foregroundStyle(Palette.aqua)
                     }
-                    .padding(.horizontal,16).padding(.top,4).padding(.bottom,16)
-                    .background(LinearGradient(colors:[Palette.aqua.opacity(0.075),Color.indigo.opacity(0.10)],
-                                               startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:18))
-                    .overlay(RoundedRectangle(cornerRadius:18).stroke(Palette.aqua.opacity(0.13)))
+                    .padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 12)
+                    .background(LinearGradient(colors: [Palette.aqua.opacity(0.075), Color.indigo.opacity(0.10)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Palette.aqua.opacity(0.13)))
                 }
-                if let answer = turn.answer {
+
+                if let answer = turn.answer, !answer.isEmpty {
                     Text(answer).lineSpacing(4).textSelection(.enabled)
                 }
-                if !turn.actions.isEmpty || turn.answer != nil && (turn.provider != nil || turn.usage != nil || turn.confidence != nil) {
+
+                if !turn.actions.isEmpty || (turn.answer != nil && (turn.provider != nil || turn.usage != nil || turn.confidence != nil)) {
                     Button { withAnimation(.snappy) { details.toggle() } } label: {
-                        HStack(spacing:6) {
+                        HStack(spacing: 6) {
                             if !turn.actions.isEmpty { Text("\(turn.actions.count) 步操作") }
                             Text("详情")
-                            Image(systemName:"chevron.down").font(.caption2).rotationEffect(.degrees(details ? 180 : 0))
-                        }.font(.caption).foregroundStyle(Palette.subtle).padding(.vertical,5).contentShape(Rectangle())
+                            Image(systemName: "chevron.down").font(.caption2).rotationEffect(.degrees(details ? 180 : 0))
+                        }.font(.caption).foregroundStyle(Palette.subtle).padding(.vertical, 5).contentShape(Rectangle())
                     }.buttonStyle(.plain)
                     if details {
-                        VStack(alignment:.leading,spacing:9) {
-                            ForEach(turn.actions.indices,id:\.self) { i in
-                                Label(turn.actions[i],systemImage:"checkmark.circle.fill").font(.subheadline)
+                        VStack(alignment: .leading, spacing: 9) {
+                            ForEach(turn.actions.indices, id: \.self) { i in
+                                Label(turn.actions[i], systemImage: "checkmark.circle.fill").font(.subheadline)
                             }
                             if let provider = turn.provider { Text(provider) }
                             if let confidence = turn.confidence { Text(confidence) }
                             if let usage = turn.usage { Text(usage) }
                         }.font(.caption).foregroundStyle(Palette.subtle)
-                        .frame(maxWidth:.infinity,alignment:.leading).padding(14)
-                        .background(Palette.panel,in:RoundedRectangle(cornerRadius:16))
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 16))
                     }
                 }
-            }.frame(maxWidth:.infinity,alignment:.leading)
+            }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

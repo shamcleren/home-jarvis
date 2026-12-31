@@ -128,6 +128,12 @@ private struct Console: View {
     @FocusState private var editing: Bool
 
     private var provider: String {
+        if model.realtimeEnabled {
+            let visualSuffix = model.cloudVision && model.brain != nil
+                ? " + " + (model.brain!.visualModel.label.split(separator:" ").last.map(String.init) ?? "")
+                : ""
+            return model.realtimeModel.label + visualSuffix
+        }
         guard let brain = model.brain else { return "本地模式" }
         let suffix = brain.model == brain.visualModel || !model.cloudVision ? "" :
             " + " + (brain.visualModel.label.split(separator:" ").last.map(String.init) ?? "")

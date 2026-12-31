@@ -50,6 +50,12 @@ final class Controller {
     @ObservationIgnored var onFeedback: ((Feedback) -> Void)?
     @ObservationIgnored var onClick: ((CGPoint) -> Void)?
 
+    @ObservationIgnored lazy var realtimeHub = RealtimeHub(controller: self)
+    var realtimeEnabled = false
+    var realtimeModel: RealtimeModel = .mini
+    var realtimeVoice: RealtimeVoice = .marin
+    var realtimePhoneTurn = false
+
     func openSettings() {
         guard !busy else { return }
         showConsole?()
@@ -63,6 +69,7 @@ final class Controller {
     func clearHistory() {
         history = Timeline()
         conversations.removeAll()
+        realtimeHub.clearContext()
     }
 
     let remote = Remote()
@@ -150,6 +157,7 @@ final class Controller {
     func setCloudVision(_ enabled: Bool) {
         cloudVision = enabled && brain != nil
         userDefaults?.set(enabled,forKey:"jarvis.cloudVision")
+        realtimeHub.refreshSessionConfig()
     }
 
     func enableListener() {
@@ -183,9 +191,23 @@ final class Controller {
         automatic = defaults.object(forKey:"jarvis.autoDesktop") as? Bool ?? true
         let selection = BrainSettings.selection(defaults)
         desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? (selection != nil)
-        guard let (model,visual) = selection else { return }
-        configure(BrainSettings.brain(model:model,visual:visual,key:BrainSettings.load(model) ?? ""),
-                  vision:defaults.object(forKey:"jarvis.cloudVision") as? Bool ?? true)
+        if let (model,visual) = selection {
+            configure(BrainSettings.brain(model:model,visual:visual,key:BrainSettings.load(model) ?? ""),
+                      vision:defaults.object(forKey:"jarvis.cloudVision") as? Bool ?? true)
+        }
+        if defaults === UserDefaults.standard || defaults.object(forKey: BrainSettings.realtimeEnabledPreference) != nil {
+            let rt = BrainSettings.realtimeSelection(defaults)
+            configureRealtime(enabled: rt.enabled, model: rt.model, voice: rt.voice,
+                              apiKey: BrainSettings.loadOpenAIKey() ?? "")
+        }
+    }
+
+    func configureRealtime(enabled: Bool, model: RealtimeModel, voice: RealtimeVoice, apiKey: String) {
+        let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        realtimeEnabled = enabled && hasKey
+        realtimeModel = model
+        realtimeVoice = voice
+        realtimeHub.configure(enabled: realtimeEnabled, model: model, voice: voice, apiKey: apiKey)
     }
 
     func configure(_ service: CloudBrain?, vision: Bool) {
@@ -199,6 +221,7 @@ final class Controller {
             setCloudVision(vision)
         } else { cloudVision = false }
         status = service.map { "已选择 " + $0.model.label } ?? "本地模式"
+        realtimeHub.refreshSessionConfig()
     }
 
     func shortcutCommand(_ text: String) async -> String {
@@ -224,8 +247,12 @@ final class Controller {
     var catalogSyncing = false
     @ObservationIgnored var catalogRevision = UUID()
     @ObservationIgnored var syncDue = Date.distantPast
-    var rooms = HomeSettings.rooms()
-    var bindings = HomeSettings.bindings()
+    var rooms = HomeSettings.rooms() {
+        didSet { realtimeHub.refreshSessionConfig() }
+    }
+    var bindings = HomeSettings.bindings() {
+        didSet { realtimeHub.refreshSessionConfig() }
+    }
     var hub:HomeHub? = HomeSettings.load()
     enum Approval {
         case desktop(Desktop.Proposal)
@@ -247,6 +274,7 @@ final class Controller {
                 userDefaults?.set(desktopEnabled,forKey:"jarvis.desktop")
             }
             if !desktopEnabled { pending = nil; target = nil; previousTarget = nil; server.stop() }
+            realtimeHub.refreshSessionConfig()
         }
     }
     private var generation = UUID()
@@ -279,6 +307,10 @@ final class Controller {
                 self.lastPhoneContact = Date()
                 return await self.handle(.live,progress:progress,input:input)
             }
+            remote.realtimeSession = { [weak self] link in
+                guard let self else { return }
+                await self.realtimeHub.attach(link)
+            }
             try remote.start(host:host,port:loopback ? 0 : port,key:key) { [weak self] pair in
                 guard let self else { return }
                 self.binding = false
@@ -309,6 +341,7 @@ final class Controller {
     private func retireListener() {
         generation = UUID()
         conversations[.native] = nil
+        realtimeHub.stopAll()
         remote.stop()
         binding = false
         pairing = nil
@@ -402,7 +435,7 @@ final class Controller {
         if talk.enabled && (activeTurn == nil || localTurn != activeTurn) { talk.stop() }
         defer { handsFreeTurn = false }
         switch request {
-        case .ping, .stop, .interrupt: return Feedback("已连接")
+        case .ping, .stop, .interrupt, .realtimeSession: return Feedback("已连接")
         case .audio, .live, .dictation: history.begin("语音指令")
         case .text(let original), .conversation(let original): history.begin(String(original.prefix(240)))
         case .confirm: history.begin("确认这一步")
@@ -505,7 +538,7 @@ final class Controller {
         }
         do {
             switch request {
-            case .ping, .stop, .interrupt: return Feedback("已连接")
+            case .ping, .stop, .interrupt, .realtimeSession: return Feedback("已连接")
             case .cancel(let id):
                 guard id == pending?.id else { throw Problem.message("确认已失效") }
                 pending = nil
@@ -942,6 +975,144 @@ final class Controller {
         let result = NSImage(size: rep.size)
         result.addRepresentation(rep)
         return result
+    }
+
+    // MARK: - RealtimeHub Helpers
+
+    func beginRealtimeTurn(id: UUID, request: String, stage: String = "我在听…", activity: JarvisActivity = .listening) {
+        history.beginTurn(id: id, request: request, stage: stage, activity: activity)
+        status = stage
+    }
+
+    func updateRealtimeUserTranscript(id: UUID, text: String) {
+        history.updateUserTranscript(id: id, text: text)
+    }
+
+    func appendRealtimeAssistantDelta(id: UUID, delta: String) {
+        history.appendAssistantDelta(id: id, delta: delta)
+    }
+
+    func recordRealtimeStatus(id: UUID, label: String, activity: JarvisActivity, completed: Bool, observing: String? = nil) {
+        history.recordToolStatus(id: id, label: label, activity: activity, completed: completed, observing: observing)
+        status = label
+        realtimePhoneTurn = true
+        defer { realtimePhoneTurn = false }
+        let event = Feedback(label, answer: label, inProgress: true, activity: activity, observing: observing)
+        onFeedback?(event)
+    }
+
+    func finishRealtimeTurn(id: UUID, feedback: Feedback, fromPhone: Bool) {
+        realtimePhoneTurn = fromPhone
+        defer { realtimePhoneTurn = false }
+        history.finishTurn(id: id, feedback: feedback)
+        status = feedback.answer ?? feedback.message
+        onFeedback?(feedback)
+    }
+
+    func performMediaTool(_ call: ToolCall) async throws -> String {
+        if call.action.media {
+            return try await media(call, target)
+        }
+        return try SystemAudio.perform(call)
+    }
+
+    func performMacTool(action: String, app: String?) async throws -> String {
+        guard desktopEnabled else { throw Problem.message("请先在 Mac 控制台开启「桌面控制」") }
+        if action == "open_app" {
+            let name = (app ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { throw Problem.message("请说明要打开的应用名称") }
+            let foreground = NSWorkspace.shared.frontmostApplication
+            let prior = foreground?.processIdentifier == getpid() ? target : foreground
+            let opened = try await Desktop.open(name)
+            if let prior, prior != opened, prior.activationPolicy == .regular, prior.processIdentifier != getpid() {
+                previousTarget = prior
+            }
+            target = opened
+            return "已打开 " + (opened.localizedName ?? name)
+        }
+        guard let op = MacAction(rawValue: action) else {
+            throw Problem.message("不支持的 Mac 窗口操作：\(action)")
+        }
+        let foreground = NSWorkspace.shared.frontmostApplication
+        let ownFront = foreground?.processIdentifier == getpid()
+        let current = ownFront ? target : foreground
+        let destination = op == .previousApp ? previousTarget : op == .restore ? target : current
+        if ownFront, !op.query, op != .restore, op != .previousApp,
+           automatic, let destination, !destination.isActive {
+            try await Desktop.activate(destination)
+        }
+        let (message, affected) = try await op.perform(target: destination, foreground: current ?? foreground, automatic: automatic)
+        if let affected {
+            if let current, current != affected, current.activationPolicy == .regular, current.processIdentifier != getpid() {
+                previousTarget = current
+            }
+            target = affected
+            if op == .fullScreen, Media.isMovieWindow(affected) { onMovieFullScreen?(affected) }
+        }
+        return message
+    }
+
+    func runSlowDesktopTask(
+        task: String,
+        argument: String,
+        progress: @escaping @MainActor (String, JarvisActivity, Bool, String?) -> Void
+    ) async throws -> String {
+        guard desktopEnabled else { throw Problem.message("请先在 Mac 控制台开启「桌面控制」") }
+        guard cloudVision else { throw Problem.message("请先在 Mac 大脑设置中开启云端视觉") }
+        guard !busy else { throw Problem.message("Mac 正在执行另一项桌面任务，请稍候") }
+
+        busy = true
+        let session = generation
+        let savedReport = reportEvent
+        var lastOutcome = ""
+        expandThisTurn = automatic && Media.shouldExpand(argument, enabled: movieFullScreen)
+
+        reportEvent = { [weak self] message, completed, phase in
+            guard let self, self.generation == session else { return }
+            let obs = self.watch.frames > 0 ? self.watch.name : nil
+            if completed { lastOutcome = message }
+            progress(message, phase, completed, obs)
+        }
+        defer {
+            reportEvent = savedReport
+            expandThisTurn = false
+            watch.stop()
+            busy = false
+        }
+
+        switch task {
+        case "tencent_play":
+            try await run(.search(argument, play: true))
+            return lastOutcome.isEmpty ? "已在腾讯视频开始播放《\(argument)》" : lastOutcome
+        case "tencent_search":
+            try await run(.search(argument, play: false))
+            return lastOutcome.isEmpty ? "已在腾讯视频搜索《\(argument)》" : lastOutcome
+        case "orca_message":
+            try await run(.orca(argument))
+            return pending.map { "待确认：\($0.summary)" } ?? (lastOutcome.isEmpty ? "已准备好 Orca 消息" : lastOutcome)
+        case "click_element":
+            try await run(.click(argument))
+            return pending.map { "待确认：\($0.summary)" } ?? (lastOutcome.isEmpty ? "已点击「\(argument)」" : lastOutcome)
+        case "inspect_screen":
+            guard let visionBrain = brain ?? BrainSettings.loadOpenAIKey().map({ CloudBrain(model: .terra, key: $0) }) else {
+                throw Problem.message("未配置视觉模型密钥")
+            }
+            let foreground = NSWorkspace.shared.frontmostApplication
+            let inspectTarget: NSRunningApplication?
+            if let fg = foreground, fg.processIdentifier != getpid(), WindowWatch.allowed(fg) {
+                inspectTarget = fg
+                target = fg
+            } else {
+                inspectTarget = target
+            }
+            guard let inspectTarget else { throw Problem.message("请先打开需要查看的应用窗口") }
+            guard WindowWatch.allowed(inspectTarget) else { throw Problem.message("此应用受保护，无法上传窗口") }
+            progress("我看看\(inspectTarget.localizedName ?? "屏幕")上有什么…", .looking, false, inspectTarget.localizedName)
+            let frame = try await Desktop.capture(inspectTarget, front: true)
+            return try await visionBrain.inspect(argument, jpeg: frame.jpeg)
+        default:
+            throw Problem.message("未知的桌面视觉任务：\(task)")
+        }
     }
 
     static func addresses() -> [String] {

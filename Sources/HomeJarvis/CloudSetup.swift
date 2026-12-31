@@ -74,7 +74,7 @@ enum CloudSetup {
         report("app=\(Bundle.main.bundlePath) pid=\(getpid()) icon=\(NSApp.applicationIconImage != nil)")
         report("desktop=\(controller.desktopEnabled) vision=\(controller.cloudVision) automatic=\(controller.automatic) movie=\(controller.movieFullScreen)")
         report("screen=\(CGPreflightScreenCaptureAccess()) accessibility=\(AXIsProcessTrusted())")
-        report("intent=\(controller.brain?.model.rawValue ?? "local") visual=\(controller.brain?.visualModel.rawValue ?? "local")")
+        report("intent=\(controller.brain?.model.rawValue ?? "local") visual=\(controller.brain?.visualModel.rawValue ?? "local") realtime=\(controller.realtimeEnabled ? controller.realtimeModel.rawValue : "off")")
         Task {
             for _ in 0..<50 where controller.pairing == nil {
                 try? await Task.sleep(for:.milliseconds(100))
