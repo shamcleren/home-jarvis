@@ -195,7 +195,7 @@ import VisionKit
             let discard = cancel || audio?.finish() == nil
             if !discard, let audio { client.appendVoice(audio.drain()) }
             client.endVoice(cancel:discard)
-            status = discard ? "已取消" : "正在核对指令…"
+            status = discard ? "已取消" : "我听听…"
             return
         }
         guard !cancel else { status = "已取消"; return }

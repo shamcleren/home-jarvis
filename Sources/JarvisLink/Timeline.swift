@@ -9,6 +9,8 @@ public struct Timeline: Sendable {
         public var actions: [String] = []
         public var answer: String?
         public var stage: String?
+        public var activity: JarvisActivity?
+        public var observing: String?
         public var provider: String?
         public var confidence: String?
         public var usage: String?
@@ -24,7 +26,7 @@ public struct Timeline: Sendable {
             turns[turns.count-1].pending = false
             turns[turns.count-1].answer = "确认已结束"
         }
-        turns.append(Turn(request:text,stage:"正在连接…"))
+        turns.append(Turn(request:text,stage:"稍等一下…"))
         if turns.count > 30 { turns.removeFirst() }
         revision += 1
     }
@@ -37,9 +39,17 @@ public struct Timeline: Sendable {
         turn.usage = reply.usage ?? turn.usage
         turn.provider = reply.provider ?? turn.provider
         if reply.inProgress == true {
-            turn.stage = reply.message == turn.actions.last ? "正在核对结果…" : reply.message
+            turn.activity = reply.activity
+            turn.observing = reply.observing
+            if reply.message == turn.actions.last {
+                turn.stage = reply.activity == .preview || reply.activity == .searchReady ? "我还在听…" : "我再看看…"
+            } else {
+                turn.stage = reply.message
+            }
         } else {
             turn.stage = nil
+            turn.activity = nil
+            turn.observing = nil
             turn.answer = reply.answer ?? reply.message
             turn.pending = reply.pending != nil
             turn.warning = reply.warning == true
@@ -65,9 +75,6 @@ public struct ConversationList: View {
                                 Text(item.time,style:.time).monospacedDigit()
                             }.font(.caption).foregroundStyle(.secondary)
                             Text(item.request).font(.body.weight(.medium)).textSelection(.enabled)
-                            if let confidence = item.confidence {
-                                Text(confidence).font(.caption2).foregroundStyle(.secondary)
-                            }
                             if !item.actions.isEmpty || item.stage != nil {
                                 VStack(alignment:.leading,spacing:7) {
                                     ForEach(item.actions.indices,id:\.self) { index in
@@ -76,8 +83,8 @@ public struct ConversationList: View {
                                     }
                                     if let stage = item.stage {
                                         HStack(spacing:7) {
-                                            ProgressView().controlSize(.small)
-                                            Text(stage).foregroundStyle(.mint)
+                                            JarvisSignal(item.activity).frame(width:72,height:28)
+                                            Text(stage).fontWeight(.medium)
                                         }
                                     }
                                 }.font(.callout)
@@ -88,14 +95,19 @@ public struct ConversationList: View {
                             if let answer = item.answer {
                                 HStack(spacing:6) {
                                     Label("Jarvis",systemImage:"waveform").bold().foregroundStyle(.mint)
-                                    if let provider = item.provider { Text(provider).foregroundStyle(.secondary) }
                                     Spacer()
                                     Text(item.pending ? "待确认" : item.warning ? "已停止" : "已回复")
                                         .foregroundStyle(item.warning || item.pending ? Color.orange : Color.secondary)
                                 }.font(.caption)
                                 Text(answer).textSelection(.enabled)
-                                if let usage = item.usage {
-                                    Text("云端用量 · " + usage).font(.caption2).foregroundStyle(.secondary)
+                                if item.provider != nil || item.usage != nil || item.confidence != nil {
+                                    DisclosureGroup("详情") {
+                                        VStack(alignment:.leading,spacing:4) {
+                                            if let provider = item.provider { Text(provider) }
+                                            if let confidence = item.confidence { Text(confidence) }
+                                            if let usage = item.usage { Text("云端用量 · " + usage) }
+                                        }.frame(maxWidth:.infinity,alignment:.leading)
+                                    }.font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                         }.frame(maxWidth:.infinity,alignment:.leading)
@@ -107,5 +119,54 @@ public struct ConversationList: View {
             }.scrollDismissesKeyboard(.interactively)
             .onChange(of:history.revision,initial:true) { proxy.scrollTo("end",anchor:.bottom) }
         }
+    }
+}
+
+/// A compact counterpart to the voice halo. Only the active turn has a clock.
+public struct JarvisSignal: View {
+    let activity: JarvisActivity
+    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.colorScheme) private var scheme
+
+    public init(_ activity: JarvisActivity?) {
+        self.activity = activity ?? .thinking
+    }
+
+    private var rhythm: (speed:Double, cycles:Double, hue:Double) {
+        switch activity {
+        case .listening, .preview, .searchReady: (5.5, 3.8, 0.46)
+        case .thinking: (1.9, 1.4, 0.54)
+        case .looking: (3.0, 2.1, 0.58)
+        case .acting: (4.5, 2.6, 0.48)
+        }
+    }
+
+    public var body: some View {
+        let style = rhythm
+        let dark = scheme == .dark
+        TimelineView(.animation(minimumInterval:1/24,paused:still)) { tick in
+            let t = still ? 0 : tick.date.timeIntervalSinceReferenceDate * style.speed
+            Canvas { context, size in
+                let w = size.width, h = size.height
+                let samples = min(140,max(40,Int(w / 2)))
+                let focus = 0.5 + 0.24 * sin(t * 0.65)
+                for layer in 0..<12 {
+                    let v = Double(layer) / 11
+                    let ink = Color(hue:style.hue + 0.15 * v, saturation:dark ? 0.68 : 0.9,
+                                    brightness:dark ? 1 : 0.72)
+                    var curve = Path()
+                    for i in 0...samples {
+                        let x = Double(i) / Double(samples)
+                        let envelope = sin(.pi * x) * (0.42 + 0.58 * exp(-20 * (x-focus) * (x-focus)))
+                        let phase = x * 2 * .pi * style.cycles - t + v * 2.7
+                        let wave = sin(phase) + 0.36 * sin(phase * 1.7 + t * 1.4 + v * 3)
+                        let point = CGPoint(x:x*w,y:h * (0.5 + 0.35 * envelope * wave))
+                        if i == 0 { curve.move(to:point) } else { curve.addLine(to:point) }
+                    }
+                    let rim = layer == 0 || layer == 11
+                    context.stroke(curve,with:.color(ink.opacity(rim ? 0.98 : 0.43)),lineWidth:rim ? 1.45 : 0.75)
+                }
+            }
+        }.accessibilityHidden(true)
     }
 }

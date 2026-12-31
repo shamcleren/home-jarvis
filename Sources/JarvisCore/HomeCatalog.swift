@@ -167,8 +167,11 @@ public struct HomeTargets:Sendable {
         }
         current = focused ? line : sentence
     }
+    public func displayName(_ device: HomeBinding) -> String {
+        displayNames[device.name] ?? device.name
+    }
     public var allowedNames:[String]? {
-        focused ? devices.map { displayNames[$0.name] ?? $0.name } : nil
+        focused ? devices.map(displayName) : nil
     }
     public var context:String {
         if let allowedNames {

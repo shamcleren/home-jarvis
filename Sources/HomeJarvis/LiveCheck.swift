@@ -122,7 +122,11 @@ import JarvisLink
             for query in queries {
                 let start = ContinuousClock.now
                 let result: Feedback? = await withCheckedContinuation { done in
-                    client.send(.text(query),to:original) { done.resume(returning:$0) }
+                    client.send(.text(query),to:original) { update in
+                        if update.activity == .thinking || update.activity == .looking {
+                            report("progress " + update.message)
+                        }
+                    } done: { done.resume(returning:$0) }
                 }
                 guard let result else { report("offline"); return }
                 report("household \(query) \(start.duration(to:.now)) \(result.answer ?? "") pending=\(result.pending != nil)")
@@ -167,17 +171,18 @@ import JarvisLink
             var watched = false
             let result:Feedback? = await withCheckedContinuation { done in
                 client.send(.dictation(id),to:original) { update in
-                    if movie && !update.message.contains("正在看") && !update.message.hasPrefix("边听边做") {
+                    let preview = update.activity == .preview || update.activity == .searchReady
+                    if movie && !preview {
                         report("stage \(start.duration(to:.now)) \(update.message)")
                     }
-                    if update.message.contains("正在看"), !watched {
+                    if update.observing != nil, !watched {
                         watched = true
                         report("watch \(start.duration(to:.now))")
                     }
-                    if update.message.hasPrefix("边听边做") && !update.message.contains("正在看") {
+                    if preview {
                         report("preview \(start.duration(to:.now)) \(update.message)")
                     }
-                    if !movie && !sent && update.message.contains("正在理解意图") {
+                    if !movie && !sent && update.activity == .thinking {
                         sent = true
                         report("stop \(start.duration(to:.now))")
                         interrupt.send(.interrupt(id),to:original) { _ in }
@@ -222,7 +227,7 @@ import JarvisLink
             var requested = false
             let result: Feedback? = await withCheckedContinuation { continuation in
                 client.send(.text("先打开腾讯视频，然后查一下系统音量"),to:original) { update in
-                    if update.message.contains("正在理解"), !requested {
+                    if update.activity == .thinking, !requested {
                         requested = true
                         stop.send(.stop,to:original) { _ in }
                     }
@@ -245,8 +250,8 @@ import JarvisLink
                         first = true
                         report("partial \(start.duration(to:.now))")
                     }
-                    if update.message.contains("已聚焦") { report("focused \(start.duration(to:.now))") }
-                    if !opened, update.message.contains("边听边做") {
+                    if update.activity == .searchReady { report("focused \(start.duration(to:.now))") }
+                    if !opened, update.activity == .preview {
                         opened = true
                         report("opened \(start.duration(to:.now))")
                     }

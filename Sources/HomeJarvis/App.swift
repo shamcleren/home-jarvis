@@ -152,7 +152,7 @@ private struct Console: View {
             Divider()
             HStack(spacing:16) {
                 if let name = model.watch.name {
-                    Label("正在看 · " + name + " · \(model.watch.frames) 帧",systemImage:"eye").foregroundStyle(.mint)
+                    Label("正在看 · " + name,systemImage:"eye").foregroundStyle(.mint)
                 } else { Text(model.connectionStatus).foregroundStyle(.secondary) }
                 Spacer()
                 Button { model.homeSettingsVisible = true } label: { Label("米家",systemImage:"house") }

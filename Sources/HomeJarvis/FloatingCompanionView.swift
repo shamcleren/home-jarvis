@@ -2,6 +2,7 @@
 // HomeJarvis modifications: native iPhone session, local permissions and Chinese controls.
 import AppKit
 import MiniSkydiveKit
+import JarvisLink
 import SwiftUI
 
 // MARK: - MiniSkydive Adaptive Design Tokens (Light/Dark macOS Material + Indigo/Cyan/Emerald Spectrum)
@@ -280,8 +281,12 @@ struct FloatingCompanionView: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Circle().fill(accent).frame(width: 6, height: 6)
-                Text(b.isTranscript ? "正在执行" : "JARVIS")
+                if b.isTranscript {
+                    JarvisSignal(vm.controller.history.turns.last?.activity).frame(width:62,height:20)
+                } else {
+                    Circle().fill(accent).frame(width: 6, height: 6)
+                }
+                Text("JARVIS")
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(accent)
                 Spacer()

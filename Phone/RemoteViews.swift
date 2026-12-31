@@ -68,6 +68,12 @@ struct RemoteThread: View {
 private struct TurnView: View {
     let turn:Timeline.Turn
     @State private var details = false
+    @ViewBuilder private var observation: some View {
+        if let app = turn.observing {
+            Label(app,systemImage:"eye").font(.caption).foregroundStyle(Palette.subtle)
+                .accessibilityLabel("正在看" + app)
+        }
+    }
     private var replyColor: Color { turn.warning || turn.pending ? .orange : Palette.aqua }
 
     var body: some View {
@@ -91,19 +97,33 @@ private struct TurnView: View {
                     if let latest = turn.actions.last {
                         Label(latest,systemImage:"checkmark.circle").foregroundStyle(Palette.subtle).font(.subheadline)
                     }
-                    HStack {
-                        ProgressView().tint(Palette.aqua).controlSize(.small)
-                        Text(stage).foregroundStyle(Palette.aqua)
+                    VStack(alignment:.leading,spacing:4) {
+                        JarvisSignal(turn.activity).frame(height:56)
+                        ViewThatFits(in:.horizontal) {
+                            HStack(spacing:8) {
+                                Text(stage).fixedSize()
+                                Spacer(minLength:0)
+                                observation
+                            }
+                            VStack(alignment:.leading,spacing:6) {
+                                Text(stage)
+                                observation
+                            }
+                        }.font(.body.weight(.medium)).foregroundStyle(Palette.aqua)
                     }
+                    .padding(.horizontal,16).padding(.top,4).padding(.bottom,16)
+                    .background(LinearGradient(colors:[Palette.aqua.opacity(0.075),Color.indigo.opacity(0.10)],
+                                               startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:18))
+                    .overlay(RoundedRectangle(cornerRadius:18).stroke(Palette.aqua.opacity(0.13)))
                 }
                 if let answer = turn.answer {
                     Text(answer).lineSpacing(4).textSelection(.enabled)
                 }
-                if !turn.actions.isEmpty || turn.usage != nil || turn.confidence != nil {
+                if !turn.actions.isEmpty || turn.answer != nil && (turn.provider != nil || turn.usage != nil || turn.confidence != nil) {
                     Button { withAnimation(.snappy) { details.toggle() } } label: {
                         HStack(spacing:6) {
                             if !turn.actions.isEmpty { Text("\(turn.actions.count) 步操作") }
-                            Text(turn.provider ?? "详情")
+                            Text("详情")
                             Image(systemName:"chevron.down").font(.caption2).rotationEffect(.degrees(details ? 180 : 0))
                         }.font(.caption).foregroundStyle(Palette.subtle).padding(.vertical,5).contentShape(Rectangle())
                     }.buttonStyle(.plain)
@@ -112,6 +132,7 @@ private struct TurnView: View {
                             ForEach(turn.actions.indices,id:\.self) { i in
                                 Label(turn.actions[i],systemImage:"checkmark.circle.fill").font(.subheadline)
                             }
+                            if let provider = turn.provider { Text(provider) }
                             if let confidence = turn.confidence { Text(confidence) }
                             if let usage = turn.usage { Text(usage) }
                         }.font(.caption).foregroundStyle(Palette.subtle)

@@ -432,3 +432,40 @@ private actor SwitchHouse {
         #expect(!CloudBrain.badRequest(body).contains("private"))
     }
 }
+
+@Test @MainActor func progressIsConversationalAndIndependentOfModelLabels() async throws {
+    let controller = Controller { _,_ in "已发出上一首媒体键" }
+    controller.configure(CloudBrain(model:.helium,key:"fixture") { _ in
+        try respond([.init(.previousTrack)])
+    },vision:false)
+    var updates = [Feedback]()
+    for _ in 0..<2 {
+        _ = await controller.handle(.text("上一首"),progress:{ updates.append($0) })
+    }
+    let thinking = updates.filter { $0.activity == .thinking }
+    #expect(thinking.count == 2)
+    #expect(Set(thinking.map(\.message)).count == 2)
+    #expect(thinking.allSatisfy { $0.message.contains("想") && $0.provider == CloudModel.helium.label })
+    #expect(!updates.contains { $0.message.contains("理解意图") || $0.message.contains("Gemini") })
+    #expect(controller.history.turns.last?.activity == nil)
+    #expect(controller.history.turns.last?.actions == ["已发出上一首媒体键"])
+    updates.removeAll()
+    _ = await controller.handle(.text("先别暂停"),progress:{ updates.append($0) })
+    #expect(updates.isEmpty)
+}
+
+@Test func progressWireAndTimeline() throws {
+    let old = try JSONDecoder().decode(Feedback.self,from:Data(#"{"message":"我在听…","inProgress":true}"#.utf8))
+    #expect(old.activity == nil && old.observing == nil)
+    var history = Timeline()
+    history.begin("语音指令")
+    history.update(old)
+    let event = Feedback("已打开腾讯视频",transcript:"打开腾讯视频",actions:["已打开腾讯视频"],
+                         inProgress:true,activity:.preview,observing:"腾讯视频")
+    history.update(try JSONDecoder().decode(Feedback.self,from:JSONEncoder().encode(event)))
+    let turn = try #require(history.turns.last)
+    #expect(turn.request == "打开腾讯视频" && turn.stage == "我还在听…")
+    #expect(turn.activity == .preview && turn.observing == "腾讯视频")
+    history.update(Feedback("已停止",warning:true))
+    #expect(history.turns.last?.stage == nil && history.turns.last?.observing == nil)
+}

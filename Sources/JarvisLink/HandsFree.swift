@@ -187,8 +187,8 @@ private final class SpeechTap: @unchecked Sendable {
                 self.receive(line,final:final,id:id)
             }
         }
-        if waiting { hint = interrupted ? "正在停止…" : "正在执行 · 说「贾维斯，停一下」打断" }
-        else if !speaking { hint = active ? "正在听 · 8 秒内可直接追问" : "本机待唤醒 · 请说「贾维斯」" }
+        if waiting { hint = interrupted ? "正在停止…" : "随时说「贾维斯，停一下」打断我" }
+        else if !speaking { hint = active ? "我在听，8 秒内可以直接接着说" : "本机待唤醒 · 请说「贾维斯」" }
         let limit = active ? (followUntil ?? .now) : started + .seconds(45)
         rotation = Task { [weak self] in
             do { try await Task.sleep(until:limit,clock:.continuous) } catch { return }
@@ -249,7 +249,7 @@ private final class SpeechTap: @unchecked Sendable {
                 self.waiting = true
                 self.interrupted = false
                 self.followUntil = nil
-                self.hint = "正在处理 · 说「贾维斯，停一下」打断"
+                self.hint = "随时说「贾维斯，停一下」打断我"
                 self.submit?(.commit(turn))
                 self.cycle()
             }
@@ -291,7 +291,7 @@ private final class SpeechTap: @unchecked Sendable {
         if listener == nil || !previous.isEmpty { cycle() }
         let sentence = AVSpeechUtterance(string:String(answer.prefix(96)))
         sentence.voice = AVSpeechSynthesisVoice(language:"zh-CN")
-        hint = answer == "我在" ? "我在，请说" : "正在回答 · 说「贾维斯，停一下」打断"
+        hint = answer == "我在" ? "我在，请说" : "随时说「贾维斯，停一下」打断我"
         speaker.speak(sentence)
         playback = Task { [weak self] in
             do {

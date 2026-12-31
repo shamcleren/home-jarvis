@@ -101,6 +101,11 @@ public enum Request: Codable, Sendable {
     case cancel(UUID)
 }
 
+/// Activity drives the UI and diagnostics independently of localized phrases.
+public enum JarvisActivity: String, Codable, Sendable {
+    case listening, thinking, looking, acting, preview, searchReady
+}
+
 public struct Feedback: Codable, Sendable {
     public let message: String
     public let pending: UUID?
@@ -113,9 +118,14 @@ public struct Feedback: Codable, Sendable {
     public let usage: String?
     public let warning: Bool?
     public let inProgress: Bool?
+    public let activity: JarvisActivity?
+    public let observing: String?
     public init(_ message: String, pending: UUID? = nil, transcript: String? = nil,
                 confidence: String? = nil, answer: String? = nil,
-                actions: [String]? = nil, provider: String? = nil, inProgress: Bool = false, warning: Bool = false, usage:String? = nil,phoneScene:String? = nil) {
+                actions: [String]? = nil, provider: String? = nil, inProgress: Bool = false, warning: Bool = false, usage:String? = nil,phoneScene:String? = nil,
+                activity:JarvisActivity? = nil, observing:String? = nil) {
+        self.activity = activity
+        self.observing = observing
         self.phoneScene = phoneScene
         self.usage = usage
         self.warning = warning
