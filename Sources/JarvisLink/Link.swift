@@ -633,31 +633,43 @@ public final class PersistentClient {
         let queue = DispatchQueue(label: "local.homejarvis.link.persistent")
         private var connection: NWConnection?
         private var ready = false
-        private var pendingControl: [Data] = []
+        private var buffering = false
+        private var pendingFrames: [Data] = []
         private var audioDownHandler: (@Sendable (Data) -> Void)?
 
         func setAudioDownHandler(_ handler: (@Sendable (Data) -> Void)?) {
             queue.async { self.audioDownHandler = handler }
         }
 
+        func beginConnecting() {
+            queue.async {
+                self.ready = false
+                self.buffering = true
+            }
+        }
+
         func activate(_ conn: NWConnection) {
             queue.async {
                 self.connection = conn
                 self.ready = true
-                let queued = self.pendingControl
-                self.pendingControl.removeAll()
+                self.buffering = false
+                let queued = self.pendingFrames
+                self.pendingFrames.removeAll()
                 for bytes in queued {
                     Packet.send(bytes, on: conn) {}
                 }
             }
         }
 
-        func deactivate(_ conn: NWConnection?) {
+        func deactivate(_ conn: NWConnection?, keepBuffer: Bool = false) {
             queue.async {
                 if let conn, self.connection !== conn { return }
                 self.connection = nil
                 self.ready = false
-                self.pendingControl.removeAll()
+                if !keepBuffer {
+                    self.buffering = false
+                    self.pendingFrames.removeAll()
+                }
             }
         }
 
@@ -665,18 +677,29 @@ public final class PersistentClient {
             guard !pcm.isEmpty else { return }
             let encoded = StreamFrame.audioUp(pcm).encode()
             queue.async {
-                guard self.ready, let conn = self.connection else { return }
-                Packet.send(encoded, on: conn) {}
+                if self.ready, let conn = self.connection {
+                    Packet.send(encoded, on: conn) {}
+                } else if self.buffering, self.pendingFrames.count < 160 {
+                    // Buffer up to ~5s of 24kHz PCM while handshake finishes so press-to-talk never drops initial speech.
+                    self.pendingFrames.append(encoded)
+                }
             }
         }
 
-        func sendControl(_ control: StreamControl, queueIfConnecting: Bool = false) {
+        func sendControl(_ control: StreamControl, queueIfConnecting: Bool = true) {
             guard let encoded = try? StreamFrame.control(control).encode() else { return }
             queue.async {
                 if self.ready, let conn = self.connection {
                     Packet.send(encoded, on: conn) {}
-                } else if queueIfConnecting && self.pendingControl.count < 8 {
-                    self.pendingControl.append(encoded)
+                } else if queueIfConnecting && self.buffering && self.pendingFrames.count < 160 {
+                    if case .cancelTalk = control {
+                        // Drop queued audio frames if user cancelled before handshake completed.
+                        self.pendingFrames.removeAll()
+                    } else if case .ping = control {
+                        return
+                    } else {
+                        self.pendingFrames.append(encoded)
+                    }
                 }
             }
         }
@@ -696,11 +719,12 @@ public final class PersistentClient {
     private var lastReceivedAt = ContinuousClock.now
     private var retryAttempt = 0
     private var shouldRun = false
+    private var suspended = false
 
     public var heartbeatInterval: Duration = .seconds(20)
     public var staleTimeout: Duration = .seconds(45)
-    public var reconnectBaseDelay: Duration = .milliseconds(500)
-    public var reconnectMaxDelay: Duration = .seconds(15)
+    public var reconnectBaseDelay: Duration = .milliseconds(250)
+    public var reconnectMaxDelay: Duration = .seconds(4)
 
     public private(set) var state: State = .disconnected {
         didSet {
@@ -726,29 +750,60 @@ public final class PersistentClient {
             disconnect()
             return
         }
+        if pairing?.host == pair.host, pairing?.port == pair.port, pairing?.key == pair.key,
+           shouldRun, !suspended, (state == .connected || state == .connecting) {
+            return
+        }
         pairing = pair
         shouldRun = true
+        suspended = false
         retryAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
         openConnection()
     }
 
+    /// Triggers an immediate reconnect only when disconnected; never cancels an in-flight handshake.
     public func reconnectNow() {
-        guard shouldRun, pairing != nil else { return }
-        if state == .connected { return }
+        guard shouldRun, !suspended, pairing != nil else { return }
+        if state == .connected || state == .connecting { return }
         retryAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
         openConnection()
+    }
+
+    /// Cleanly closes the socket when entering iOS background so returning to foreground never hits a half-open zombie TCP connection.
+    public func suspendForBackground() {
+        guard shouldRun else { return }
+        suspended = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        teardownConnection(keepBuffer: false)
+        state = .disconnected
+    }
+
+    /// Immediately opens a fresh TLS-PSK session upon returning to foreground.
+    public func resumeFromBackground() {
+        guard shouldRun, pairing != nil else { return }
+        if suspended {
+            suspended = false
+            retryAttempt = 0
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            openConnection()
+            return
+        }
+        reconnectNow()
     }
 
     public func disconnect() {
         shouldRun = false
+        suspended = false
         retryAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
-        teardownConnection()
+        teardownConnection(keepBuffer: false)
         state = .disconnected
     }
 
@@ -758,38 +813,40 @@ public final class PersistentClient {
     }
 
     /// Sends a control frame on the same serial wire queue as audio frames to preserve FIFO ordering.
-    public nonisolated func sendControl(_ control: StreamControl, queueIfConnecting: Bool = false) {
+    public nonisolated func sendControl(_ control: StreamControl, queueIfConnecting: Bool = true) {
         wire.sendControl(control, queueIfConnecting: queueIfConnecting)
     }
 
-    private func teardownConnection() {
+    private func teardownConnection(keepBuffer: Bool) {
         heartbeatTask?.cancel()
         heartbeatTask = nil
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
         let old = connection
         connection = nil
-        wire.deactivate(old)
+        wire.deactivate(old, keepBuffer: keepBuffer)
         old?.cancel()
     }
 
     private func openConnection() {
-        teardownConnection()
-        guard shouldRun, let pair = pairing,
+        teardownConnection(keepBuffer: true)
+        guard shouldRun, !suspended, let pair = pairing,
               let port = NWEndpoint.Port(rawValue: pair.port),
               let upgradeBytes = try? JSONEncoder().encode(Request.realtimeSession) else {
+            wire.deactivate(nil, keepBuffer: false)
             state = .disconnected
             return
         }
+        wire.beginConnecting()
         state = .connecting
         lastError = nil
         let conn = NWConnection(host: .init(pair.host), port: port, using: Pairing.parameters(key: pair.key))
         connection = conn
 
         connectTimeoutTask = Task { @MainActor [weak self, weak conn] in
-            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
             guard let self, let conn, self.connection === conn, self.state == .connecting else { return }
-            self.lastError = "连接 Mac 超时"
+            self.lastError = "连接 Mac 超时，正在重试…"
             self.handleDrop(conn)
         }
 
@@ -815,6 +872,8 @@ public final class PersistentClient {
                             }
                         }
                     }
+                case .waiting:
+                    self.lastError = "等待家庭网络恢复…"
                 case .failed(let error):
                     if case .tls = error {
                         self.lastError = "配对验证失败，请在 Mac 打开配对码并重新扫码。"
@@ -885,9 +944,9 @@ public final class PersistentClient {
 
     private func handleDrop(_ conn: NWConnection) {
         guard connection === conn else { return }
-        teardownConnection()
+        teardownConnection(keepBuffer: false)
         state = .disconnected
-        guard shouldRun, pairing != nil else { return }
+        guard shouldRun, !suspended, pairing != nil else { return }
         let baseNanos = reconnectBaseDelay.components
         let baseSeconds = Double(baseNanos.seconds) + Double(baseNanos.attoseconds) / 1e18
         let maxNanos = reconnectMaxDelay.components

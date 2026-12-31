@@ -142,6 +142,105 @@ import JarvisLink
     #expect(client.state == .connected)
 }
 
+@MainActor @Test(.timeLimit(.minutes(1))) func persistentClientBuffersFramesAndIgnoresReconnectWhileConnecting() async throws {
+    let key = Remote.newKey()
+    let server = Remote()
+    defer { server.stop() }
+    var sessionCount = 0
+    var received: [String] = []
+    server.realtimeSession = { link in
+        sessionCount += 1
+        link.send(.ready(model: "gpt-realtime-2.1-mini", realtimeEnabled: true))
+        for await frame in link.incoming {
+            if frame.kind == .audioUp {
+                received.append("audio:\(frame.payload.count)")
+            } else if frame.kind == .control, let ctrl = frame.decodeControl() {
+                switch ctrl {
+                case .startTalk(let id):
+                    received.append("start:\(id.uuidString)")
+                case .commitTalk(let id):
+                    received.append("commit:\(id.uuidString)")
+                    link.send(.turnDone(turnID: id, feedback: Feedback("ok")))
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    var pairing: Pairing?
+    try server.start(host: "127.0.0.1", port: 0, key: key) { pairing = $0 } handle: { _, _ in Feedback("ok") }
+    for _ in 0..<50 where pairing == nil { try await Task.sleep(for: .milliseconds(50)) }
+    let pair = try #require(pairing)
+
+    let client = PersistentClient()
+    defer { client.disconnect() }
+    var turnCompleted = false
+    client.onEvent = {
+        if case .turnDone = $0 { turnCompleted = true }
+    }
+
+    // Start connecting, repeatedly call reconnectNow() while connecting, and immediately send talk + audio frames.
+    client.connect(to: pair)
+    #expect(client.state == .connecting)
+    client.reconnectNow()
+    client.reconnectNow()
+
+    let turnID = UUID()
+    client.sendControl(.startTalk(turnID: turnID))
+    client.sendAudioUp(Data(repeating: 0x11, count: 960))
+    client.sendAudioUp(Data(repeating: 0x22, count: 960))
+    client.sendControl(.commitTalk(turnID: turnID))
+
+    for _ in 0..<100 where !turnCompleted { try await Task.sleep(for: .milliseconds(30)) }
+    #expect(turnCompleted)
+    #expect(sessionCount == 1)
+    #expect(received == [
+        "start:\(turnID.uuidString)",
+        "audio:960",
+        "audio:960",
+        "commit:\(turnID.uuidString)",
+    ])
+}
+
+@MainActor @Test(.timeLimit(.minutes(1))) func persistentClientSuspendAndResumeFromBackground() async throws {
+    let key = Remote.newKey()
+    let server = Remote()
+    defer { server.stop() }
+    var sessionCount = 0
+    server.realtimeSession = { link in
+        sessionCount += 1
+        link.send(.ready(model: "gpt-realtime-2.1-mini", realtimeEnabled: true))
+        for await _ in link.incoming {}
+    }
+
+    var pairing: Pairing?
+    try server.start(host: "127.0.0.1", port: 0, key: key) { pairing = $0 } handle: { _, _ in Feedback("ok") }
+    for _ in 0..<50 where pairing == nil { try await Task.sleep(for: .milliseconds(50)) }
+    let pair = try #require(pairing)
+
+    let client = PersistentClient()
+    defer { client.disconnect() }
+    var readyCount = 0
+    client.onEvent = {
+        if case .ready = $0 { readyCount += 1 }
+    }
+
+    client.connect(to: pair)
+    for _ in 0..<60 where readyCount < 1 { try await Task.sleep(for: .milliseconds(30)) }
+    #expect(client.state == .connected)
+
+    client.suspendForBackground()
+    #expect(client.state == .disconnected)
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(client.state == .disconnected)
+
+    client.resumeFromBackground()
+    for _ in 0..<60 where readyCount < 2 { try await Task.sleep(for: .milliseconds(30)) }
+    #expect(client.state == .connected)
+    #expect(sessionCount == 2)
+}
+
 @Test func timelineStreamingUpdatesByTurnID() {
     var timeline = Timeline()
     let id = UUID()

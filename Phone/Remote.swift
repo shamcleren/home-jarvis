@@ -13,6 +13,8 @@ import VisionKit
     private var dictationID: UUID?
     private var activeTurnID: UUID?
     private var timeout: Task<Void, Never>?
+    private var commitTimeout: Task<Void, Never>?
+    private var wasConnected = false
 
     var pairing: Pairing?
     var pending: UUID?
@@ -59,12 +61,19 @@ import VisionKit
         }
         persistent.onStateChange = { [weak self] state in
             guard let self else { return }
+            let previouslyConnected = self.wasConnected
             self.connectionState = state
-            if state == .disconnected, self.recording {
-                self.cancelRecording()
-                self.status = self.persistent.lastError ?? "与 Mac 断开连接，正在重连…"
-            } else if state == .connected, self.status.contains("重连") || self.status.contains("断开") {
-                self.status = "已连接 Mac，按住说话或输入文字"
+            if state == .connected {
+                self.wasConnected = true
+                if self.status.contains("重连") || self.status.contains("断开") || self.status.contains("连接") {
+                    self.status = "已连接 Mac，按住说话或输入文字"
+                }
+            } else if state == .disconnected {
+                self.wasConnected = false
+                if previouslyConnected && self.recording {
+                    self.cancelRecording()
+                    self.status = self.persistent.lastError ?? "与 Mac 断开连接，正在重连…"
+                }
             }
         }
         persistent.onEvent = { [weak self] event in
@@ -89,7 +98,7 @@ import VisionKit
 
     func onSceneActive() {
         guard pairing != nil else { return }
-        persistent.reconnectNow()
+        persistent.resumeFromBackground()
         if !talk.enabled {
             voice.warmUp()
         }
@@ -103,6 +112,7 @@ import VisionKit
             cancelRecording()
         }
         if background {
+            persistent.suspendForBackground()
             voice.coolDown()
         }
     }
@@ -168,7 +178,7 @@ import VisionKit
         }
     }
 
-    /// Zero-latency push-to-talk start: interrupts local playback immediately and opens pre-warmed audio gate.
+    /// Zero-latency push-to-talk start: opens pre-warmed audio gate immediately (<1 ms) even while link handshakes.
     func begin() {
         guard !held, pairing != nil, !stopping, pending == nil else { return }
         if talk.enabled { talk.stop() }
@@ -187,23 +197,21 @@ import VisionKit
             return
         }
 
-        if connectionState != .connected {
-            persistent.reconnectNow()
-            status = "正在重连 Mac，请稍候再试"
-            held = false
-            return
+        // Kick off connection if disconnected, without ever cancelling an in-flight handshake.
+        if connectionState == .disconnected {
+            persistent.resumeFromBackground()
         }
 
-        // Instant local interrupt (zero network wait) + start new turn over persistent stream.
-        voice.interruptPlayback()
         let turnID = UUID()
         activeTurnID = turnID
+        commitTimeout?.cancel()
+        commitTimeout = nil
         sending = false
         recording = true
         history.beginTurn(id: turnID, request: "正在听…", stage: "我在听…", activity: .listening)
-        persistent.sendControl(.startTalk(turnID: turnID))
+        persistent.sendControl(.startTalk(turnID: turnID), queueIfConnecting: true)
         voice.startCapture()
-        status = "实时收音 · 松开发送，上滑取消"
+        status = connectionState == .connected ? "实时收音 · 松开发送，上滑取消" : "正在连接 Mac，继续说话即可…"
 
         timeout?.cancel()
         timeout = Task { @MainActor [weak self] in
@@ -228,15 +236,29 @@ import VisionKit
         voice.stopCapture(flush: !cancel)
         guard let turnID else { return }
         if cancel {
-            persistent.sendControl(.cancelTalk(turnID: turnID))
+            commitTimeout?.cancel()
+            commitTimeout = nil
+            persistent.sendControl(.cancelTalk(turnID: turnID), queueIfConnecting: true)
             history.finishTurn(id: turnID, feedback: Feedback("已取消", warning: true))
             activeTurnID = nil
             status = "已取消"
         } else {
             sending = true
             history.recordToolStatus(id: turnID, label: "我想想…", activity: .thinking, completed: false)
-            persistent.sendControl(.commitTalk(turnID: turnID))
-            status = "我想想…"
+            persistent.sendControl(.commitTalk(turnID: turnID), queueIfConnecting: true)
+            status = connectionState == .connected ? "我想想…" : "正在连接 Mac 并发送…"
+            if connectionState != .connected {
+                commitTimeout?.cancel()
+                commitTimeout = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .seconds(6)) } catch { return }
+                    guard let self, self.sending, self.activeTurnID == turnID, self.connectionState != .connected else { return }
+                    self.sending = false
+                    self.activeTurnID = nil
+                    let msg = self.persistent.lastError ?? "暂时连不上 Mac，请检查局域网和 Mac 端是否运行"
+                    self.history.finishTurn(id: turnID, feedback: Feedback(msg, warning: true))
+                    self.status = msg
+                }
+            }
         }
     }
 
@@ -333,6 +355,8 @@ import VisionKit
             status = label
 
         case .turnDone(let turnID, let reply):
+            commitTimeout?.cancel()
+            commitTimeout = nil
             if activeTurnID == turnID { activeTurnID = nil }
             sending = false
             feedback = reply
@@ -350,6 +374,8 @@ import VisionKit
             scene = name
 
         case .interrupted:
+            commitTimeout?.cancel()
+            commitTimeout = nil
             voice.interruptPlayback()
             sending = false
             if let id = activeTurnID {
@@ -359,6 +385,8 @@ import VisionKit
             status = "已打断"
 
         case .error(let message):
+            commitTimeout?.cancel()
+            commitTimeout = nil
             sending = false
             status = message
         }
@@ -394,6 +422,93 @@ import VisionKit
                 self.dictationID = nil
                 self.talk.replied(reply, for: id)
             }
+        }
+    }
+}
+
+private struct PressToTalkPad: UIViewRepresentable {
+    var onPress: () -> Void
+    var onCancelChange: (Bool) -> Void
+    var onRelease: (Bool) -> Void
+
+    func makeUIView(context: Context) -> TouchPadView {
+        let view = TouchPadView()
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = false
+        view.isExclusiveTouch = true
+        updateCallbacks(view)
+        return view
+    }
+
+    func updateUIView(_ uiView: TouchPadView, context: Context) {
+        updateCallbacks(uiView)
+    }
+
+    private func updateCallbacks(_ view: TouchPadView) {
+        view.onPress = onPress
+        view.onCancelChange = onCancelChange
+        view.onRelease = onRelease
+    }
+
+    final class TouchPadView: UIView {
+        var onPress: (() -> Void)?
+        var onCancelChange: ((Bool) -> Void)?
+        var onRelease: ((Bool) -> Void)?
+
+        private let impact = UIImpactFeedbackGenerator(style: .light)
+        private let selection = UISelectionFeedbackGenerator()
+        private var startY: CGFloat = 0
+        private var active = false
+        private var cancelling = false
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                impact.prepare()
+            }
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard !active, let touch = touches.first else { return }
+            active = true
+            cancelling = false
+            startY = touch.location(in: window).y
+            impact.impactOccurred()
+            impact.prepare()
+            onPress?()
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard active, let touch = touches.first else { return }
+            let nowCancelling = (touch.location(in: window).y - startY) < -65
+            if nowCancelling != cancelling {
+                cancelling = nowCancelling
+                selection.selectionChanged()
+                selection.prepare()
+                onCancelChange?(cancelling)
+            }
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard active else { return }
+            let finalCancel: Bool
+            if let touch = touches.first {
+                finalCancel = (touch.location(in: window).y - startY) < -65
+            } else {
+                finalCancel = cancelling
+            }
+            active = false
+            cancelling = false
+            onCancelChange?(false)
+            onRelease?(finalCancel)
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard active else { return }
+            active = false
+            cancelling = false
+            onCancelChange?(false)
+            onRelease?(true)
         }
     }
 }
@@ -745,23 +860,23 @@ private struct RemoteScreen: View {
               systemImage: phone.recording ? "waveform" : "mic.fill")
             .font(.headline).foregroundStyle(Palette.ink).frame(maxWidth: .infinity, minHeight: 58)
             .background(cancelling ? Color.orange : Palette.aqua, in: Capsule())
-            .contentShape(Capsule()).accessibilityAddTraits(.isButton)
+            .contentShape(Capsule())
+            .overlay {
+                PressToTalkPad(
+                    onPress: { phone.begin() },
+                    onCancelChange: { cancelling = phone.recording && $0 },
+                    onRelease: { cancel in
+                        cancelling = false
+                        phone.end(cancel: cancel)
+                    }
+                )
+            }
+            .accessibilityAddTraits(.isButton)
             .accessibilityHint(phone.recording ? "双击发送，或使用取消录音操作" : "双击开始录音，再次双击发送")
             .accessibilityAction {
                 if phone.held { phone.end(cancel: false) } else { phone.begin() }
             }
             .accessibilityAction(named: "取消录音") { phone.cancelRecording() }
-            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                .onChanged { value in
-                    if !phone.held { phone.begin() }
-                    cancelling = phone.recording && value.translation.height < -65
-                }
-                .onEnded { value in
-                    phone.end(cancel: value.translation.height < -65)
-                    cancelling = false
-                })
-            .sensoryFeedback(.impact(weight: .light), trigger: phone.recording)
-            .sensoryFeedback(.selection, trigger: cancelling)
     }
 
     private func decision(_ title: String, approve: @escaping () -> Void, cancel: @escaping () -> Void) -> some View {

@@ -18,6 +18,7 @@ final class VoiceEngine: @unchecked Sendable {
     private var tapInstalled = false
     private var playerAttached = false
     private var warmed = false
+    private var configuring = false
     private var foreground = false
 
     // Gate & playback state protected by `lock`
@@ -116,15 +117,20 @@ final class VoiceEngine: @unchecked Sendable {
 
     /// Opens the capture gate atomically (<1 ms) and immediately interrupts any ongoing playback.
     func startCapture() {
-        interruptPlayback()
-        let needStart = lock.withLock { () -> Bool in
+        let (needInterrupt, needStart) = lock.withLock { () -> (Bool, Bool) in
+            let wasPlaying = self.speaking || self.pendingPlaybackBuffers > 0
             self.residualPCM.removeAll(keepingCapacity: true)
             self.capturing = true
-            return !self.warmed
+            return (wasPlaying, !self.warmed)
         }
-        if needStart {
-            audioQueue.async { [weak self] in
-                self?.configureAndStartOnAudioQueue(rebuildTap: false)
+        if needInterrupt {
+            interruptPlayback()
+        }
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.converter?.reset()
+            if needStart || !self.engine.isRunning {
+                self.configureAndStartOnAudioQueue(rebuildTap: false)
             }
         }
     }
@@ -247,6 +253,10 @@ final class VoiceEngine: @unchecked Sendable {
     // MARK: - Audio Queue Internals
 
     private func configureAndStartOnAudioQueue(rebuildTap: Bool) {
+        if !rebuildTap, warmed, engine.isRunning { return }
+        lock.withLock { configuring = true }
+        defer { lock.withLock { configuring = false } }
+
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(
@@ -400,8 +410,9 @@ final class VoiceEngine: @unchecked Sendable {
         guard let info = notification.userInfo,
               let raw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
-        guard reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .override else { return }
-        let shouldRebuild = lock.withLock { foreground }
+        // Only rebuild on actual hardware attach/detach. Ignore .override/.categoryChange which our own setCategory triggers.
+        guard reason == .newDeviceAvailable || reason == .oldDeviceUnavailable else { return }
+        let shouldRebuild = lock.withLock { foreground && !configuring }
         guard shouldRebuild else { return }
         audioQueue.async { [weak self] in
             guard let self else { return }
