@@ -31,6 +31,7 @@ import VisionKit
 
     // Realtime persistent state
     var connectionState: PersistentClient.State = .disconnected
+    var activeRoute: PersistentClient.Route = .lan
     var realtimeEnabled = false
     var realtimeModelName = ""
     var speaking = false
@@ -76,6 +77,9 @@ import VisionKit
                 }
             }
         }
+        persistent.onRouteChange = { [weak self] route in
+            self?.activeRoute = route
+        }
         persistent.onEvent = { [weak self] event in
             self?.handleStreamEvent(event)
         }
@@ -83,7 +87,8 @@ import VisionKit
         do {
             if let bytes = try PairingStore.load() {
                 let pair = try JSONDecoder().decode(Pairing.self, from: bytes)
-                guard pair.key.count == 32, pair.port > 0, Pairing.isLAN(pair.host) else {
+                let hostOK = Pairing.isLAN(pair.host) || pair.remoteHost.map(Pairing.isValidRemoteHost) == true
+                guard pair.key.count == 32, pair.port > 0, hostOK else {
                     status = "原配对信息无效，请重新扫码"
                     return
                 }
@@ -536,7 +541,8 @@ private struct Scanner: UIViewControllerRepresentable {
             for case .barcode(let code) in addedItems {
                 if let text = code.payloadStringValue,
                    let pair = try? JSONDecoder().decode(Pairing.self, from: Data(text.utf8)),
-                   pair.key.count == 32, pair.port != 0, Pairing.isLAN(pair.host) {
+                   pair.key.count == 32, pair.port != 0,
+                   Pairing.isLAN(pair.host) || pair.remoteHost.map(Pairing.isValidRemoteHost) == true {
                     scanner.stopScanning()
                     found(pair)
                     return
@@ -672,9 +678,13 @@ private struct RemoteScreen: View {
 
     private var connectionLabel: String {
         switch phone.connectionState {
-        case .connected: phone.realtimeEnabled ? "实时语音" : "已连接"
-        case .connecting: "连接中…"
-        case .disconnected: "离线"
+        case .connected:
+            let routeTag = phone.activeRoute == .remote ? " · 远程" : ""
+            return (phone.realtimeEnabled ? "实时语音" : "已连接") + routeTag
+        case .connecting:
+            return phone.activeRoute == .remote ? "远程连接中…" : "连接中…"
+        case .disconnected:
+            return "离线"
         }
     }
 

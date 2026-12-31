@@ -2,18 +2,24 @@ import Foundation
 import Network
 import Security
 
-public struct Pairing: Codable, Sendable {
+public struct Pairing: Codable, Sendable, Equatable {
     public let host: String
     public let port: UInt16
     public let key: Data
+    public let remoteHost: String?
+    public let memberName: String?
 
-    public init(host: String, port: UInt16, key: Data) {
+    public init(host: String, port: UInt16, key: Data, remoteHost: String? = nil, memberName: String? = nil) {
         self.host = host
         self.port = port
         self.key = key
+        let trimmedRemote = remoteHost?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.remoteHost = (trimmedRemote?.isEmpty == false) ? trimmedRemote : nil
+        let trimmedMember = memberName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.memberName = (trimmedMember?.isEmpty == false) ? trimmedMember : nil
     }
 
-    public static func parameters(key: Data) -> NWParameters {
+    public static func parameters(key: Data, allowCellular: Bool = false) -> NWParameters {
         let tls = NWProtocolTLS.Options()
         let options = tls.securityProtocolOptions
         let secret = key.withUnsafeBytes { DispatchData(bytes: $0) }
@@ -23,7 +29,9 @@ public struct Pairing: Codable, Sendable {
         sec_protocol_options_set_max_tls_protocol_version(options, .TLSv12)
         sec_protocol_options_append_tls_ciphersuite(options, tls_ciphersuite_t(rawValue: TLS_PSK_WITH_AES_128_GCM_SHA256)!)
         let params = NWParameters(tls: tls)
-        params.prohibitedInterfaceTypes = [.cellular]
+        if !allowCellular {
+            params.prohibitedInterfaceTypes = [.cellular]
+        }
         return params
     }
 }
@@ -422,22 +430,32 @@ public final class Remote {
         try start(host:host, port:0, key:Self.newKey(), ready:ready) { request, _ in await handle(request) }
     }
 
-    public func start(host: String, port: UInt16, key: Data,
+    public func start(host: String, port: UInt16, key: Data, remoteHost: String? = nil,
                       ready: @escaping @MainActor @Sendable (Pairing?) -> Void,
                       handle: @escaping @MainActor @Sendable (Request, @escaping Progress) async -> Feedback) throws {
         guard key.count == 32, host == "127.0.0.1" || Pairing.isLAN(host) else { throw CocoaError(.coderInvalidValue) }
+        let cleanRemote = remoteHost.flatMap { Pairing.isValidRemoteHost($0) ? $0.trimmingCharacters(in: .whitespacesAndNewlines) : nil }
         stop()
-        let params = Pairing.parameters(key:key)
+        let params = Pairing.parameters(key: key, allowCellular: cleanRemote != nil)
         params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = .hostPort(host:.init(host),port:port == 0 ? .any : .init(rawValue:port)!)
-        let server = try NWListener(using: params)
+        let server: NWListener
+        if cleanRemote != nil, host != "127.0.0.1" {
+            // Listen across both LAN and Tailscale utun interfaces; TLS-PSK 256-bit key guards every connection.
+            let nwPort: NWEndpoint.Port = port == 0 ? .any : NWEndpoint.Port(rawValue: port)!
+            server = try NWListener(using: params, on: nwPort)
+        } else {
+            params.requiredLocalEndpoint = .hostPort(host: .init(host), port: port == 0 ? .any : .init(rawValue: port)!)
+            server = try NWListener(using: params)
+        }
         listener = server
         server.stateUpdateHandler = { [weak self, weak server] state in
             Task { @MainActor in
                 guard let server, self?.listener === server else { return }
                 switch state {
                 case .ready:
-                    if let port = server.port { ready(Pairing(host: host, port: port.rawValue, key: key)) }
+                    if let port = server.port {
+                        ready(Pairing(host: host, port: port.rawValue, key: key, remoteHost: cleanRemote))
+                    }
                 case .failed, .waiting: self?.stop(); ready(nil)
                 default: break
                 }
@@ -629,6 +647,11 @@ public final class PersistentClient {
         case connected
     }
 
+    public enum Route: String, Equatable, Sendable {
+        case lan
+        case remote
+    }
+
     private final class Wire: @unchecked Sendable {
         let queue = DispatchQueue(label: "local.homejarvis.link.persistent")
         private var connection: NWConnection?
@@ -723,17 +746,27 @@ public final class PersistentClient {
 
     public var heartbeatInterval: Duration = .seconds(20)
     public var staleTimeout: Duration = .seconds(45)
+    public var lanProbeTimeout: Duration = .milliseconds(1500)
+    public var remoteProbeTimeout: Duration = .seconds(5)
     public var reconnectBaseDelay: Duration = .milliseconds(250)
     public var reconnectMaxDelay: Duration = .seconds(4)
+
+    private var preferRemoteOnNextTry = false
 
     public private(set) var state: State = .disconnected {
         didSet {
             if oldValue != state { onStateChange?(state) }
         }
     }
+    public private(set) var activeRoute: Route = .lan {
+        didSet {
+            if oldValue != activeRoute { onRouteChange?(activeRoute) }
+        }
+    }
     public private(set) var lastError: String?
 
     public var onStateChange: (@MainActor @Sendable (State) -> Void)?
+    public var onRouteChange: (@MainActor @Sendable (Route) -> Void)?
     public var onEvent: (@MainActor @Sendable (StreamEvent) -> Void)?
     public var onAudioDown: (@MainActor @Sendable (Data) -> Void)?
 
@@ -750,14 +783,14 @@ public final class PersistentClient {
             disconnect()
             return
         }
-        if pairing?.host == pair.host, pairing?.port == pair.port, pairing?.key == pair.key,
-           shouldRun, !suspended, (state == .connected || state == .connecting) {
+        if pairing == pair, shouldRun, !suspended, (state == .connected || state == .connecting) {
             return
         }
         pairing = pair
         shouldRun = true
         suspended = false
         retryAttempt = 0
+        preferRemoteOnNextTry = false
         reconnectTask?.cancel()
         reconnectTask = nil
         openConnection()
@@ -837,17 +870,27 @@ public final class PersistentClient {
             state = .disconnected
             return
         }
+        let hasRemote = pair.remoteHost.map(Pairing.isValidRemoteHost) == true
+        let useRemote = hasRemote && preferRemoteOnNextTry
+        let targetHost = useRemote ? (pair.remoteHost ?? pair.host) : pair.host
+        let timeout: Duration = useRemote ? remoteProbeTimeout : (hasRemote ? lanProbeTimeout : .seconds(3))
+
+        activeRoute = useRemote ? .remote : .lan
         wire.beginConnecting()
         state = .connecting
         lastError = nil
-        let conn = NWConnection(host: .init(pair.host), port: port, using: Pairing.parameters(key: pair.key))
+        let conn = NWConnection(
+            host: .init(targetHost),
+            port: port,
+            using: Pairing.parameters(key: pair.key, allowCellular: useRemote)
+        )
         connection = conn
 
         connectTimeoutTask = Task { @MainActor [weak self, weak conn] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            do { try await Task.sleep(for: timeout) } catch { return }
             guard let self, let conn, self.connection === conn, self.state == .connecting else { return }
-            self.lastError = "连接 Mac 超时，正在重试…"
-            self.handleDrop(conn)
+            self.lastError = useRemote ? "远程连接 Mac 超时，正在重试…" : (hasRemote ? "局域网不可达，正在切换远程连接…" : "连接 Mac 超时，正在重试…")
+            self.handleDrop(conn, fastFallbackToRemote: hasRemote && !useRemote)
         }
 
         conn.stateUpdateHandler = { [weak self, weak conn] newState in
@@ -873,14 +916,14 @@ public final class PersistentClient {
                         }
                     }
                 case .waiting:
-                    self.lastError = "等待家庭网络恢复…"
+                    self.lastError = useRemote ? "等待远程网络恢复…" : "等待家庭网络恢复…"
                 case .failed(let error):
                     if case .tls = error {
                         self.lastError = "配对验证失败，请在 Mac 打开配对码并重新扫码。"
                     } else {
-                        self.lastError = "与 Mac 断开连接，正在重连…"
+                        self.lastError = useRemote ? "远程连接断开，正在重连…" : (hasRemote ? "局域网不可达，正在切换远程连接…" : "与 Mac 断开连接，正在重连…")
                     }
-                    self.handleDrop(conn)
+                    self.handleDrop(conn, fastFallbackToRemote: hasRemote && !useRemote)
                 case .cancelled:
                     self.handleDrop(conn)
                 default:
@@ -942,11 +985,25 @@ public final class PersistentClient {
         }
     }
 
-    private func handleDrop(_ conn: NWConnection) {
+    private func handleDrop(_ conn: NWConnection, fastFallbackToRemote: Bool = false) {
         guard connection === conn else { return }
-        teardownConnection(keepBuffer: false)
+        teardownConnection(keepBuffer: fastFallbackToRemote)
         state = .disconnected
-        guard shouldRun, !suspended, pairing != nil else { return }
+        guard shouldRun, !suspended, let pair = pairing else { return }
+        let hasRemote = pair.remoteHost.map(Pairing.isValidRemoteHost) == true
+        if fastFallbackToRemote && hasRemote {
+            preferRemoteOnNextTry = true
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            openConnection()
+            return
+        }
+        if hasRemote {
+            // Alternate between LAN and remote on subsequent retries so returning home automatically switches back to LAN.
+            preferRemoteOnNextTry.toggle()
+        } else {
+            preferRemoteOnNextTry = false
+        }
         let baseNanos = reconnectBaseDelay.components
         let baseSeconds = Double(baseNanos.seconds) + Double(baseNanos.attoseconds) / 1e18
         let maxNanos = reconnectMaxDelay.components
@@ -967,6 +1024,29 @@ extension Pairing {
         guard IPv4Address(host) != nil else { return false }
         return host.hasPrefix("192.168.") || host.hasPrefix("10.") ||
             (16...31).contains(where: { host.hasPrefix("172.\($0).") })
+    }
+
+    /// True for Tailscale CGNAT IPv4 (100.64.0.0/10), private LAN IPv4, or valid MagicDNS / domain hostnames.
+    public static func isTailscaleIPv4(_ host: String) -> Bool {
+        guard IPv4Address(host) != nil else { return false }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, parts[0] == 100 else { return false }
+        return (64...127).contains(parts[1])
+    }
+
+    public static func isValidRemoteHost(_ raw: String) -> Bool {
+        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, host.count <= 253, !host.contains(where: \.isWhitespace) else { return false }
+        if host == "127.0.0.1" || isLAN(host) || isTailscaleIPv4(host) { return true }
+        // Standard RFC-1123 hostname / MagicDNS (e.g. mac-mini.tail12345.ts.net)
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+        return labels.allSatisfy { label in
+            !label.isEmpty && label.count <= 63 &&
+            !label.hasPrefix("-") && !label.hasSuffix("-") &&
+            label.unicodeScalars.allSatisfy { allowed.contains($0) }
+        }
     }
 }
 

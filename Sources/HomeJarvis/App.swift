@@ -321,6 +321,26 @@ private struct Console: View {
                 }
             }
             Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Text("离家远程地址（可选，如 Tailscale IP）").font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    TextField("100.x.x.x 或域名", text: Binding(
+                        get: { model.remoteHost },
+                        set: { model.remoteHost = $0 }
+                    )).textFieldStyle(.roundedBorder).frame(width: 190)
+                    if let ts = Controller.tailscaleAddresses().first, ts != model.remoteHost {
+                        Button("填入 Tailscale") { model.remoteHost = ts }.controlSize(.small)
+                    } else if !model.remoteHost.isEmpty {
+                        Button("清除") { model.remoteHost = "" }.controlSize(.small)
+                    }
+                }
+                if !model.remoteHost.isEmpty && !Pairing.isValidRemoteHost(model.remoteHost) {
+                    Text("请输入有效的 Tailscale IPv4 或域名").font(.caption2).foregroundStyle(.orange)
+                } else if model.pairing?.remoteHost != nil {
+                    Text("修改后请重新扫码，手机在局域网不可达时将自动切到远程。").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            Divider()
             if let s = model.shortcutSession {
                 Text("POST " + s.url).textSelection(.enabled)
                 Text("X-Jarvis-Token  " + s.token).textSelection(.enabled)

@@ -271,3 +271,79 @@ import JarvisLink
     #expect(timeline.turns[0].provider == "GPT Realtime 2.1 Mini")
     #expect(timeline.turns[0].usage == "100 入 / 50 出")
 }
+
+@Test @MainActor func pairingRemoteHostValidationAndBackwardCompatibility() throws {
+    // Legacy pairing JSON without remoteHost/memberName decodes cleanly
+    let key = Remote.newKey()
+    let legacyJSON = """
+    {"host":"192.168.1.10","port":8788,"key":"\(key.base64EncodedString())"}
+    """
+    let legacy = try JSONDecoder().decode(Pairing.self, from: Data(legacyJSON.utf8))
+    #expect(legacy.host == "192.168.1.10")
+    #expect(legacy.port == 8788)
+    #expect(legacy.remoteHost == nil)
+    #expect(legacy.memberName == nil)
+
+    // Tailscale IPv4 CGNAT validation (100.64.0.0/10)
+    #expect(Pairing.isTailscaleIPv4("100.64.0.1"))
+    #expect(Pairing.isTailscaleIPv4("100.100.100.100"))
+    #expect(Pairing.isTailscaleIPv4("100.127.255.254"))
+    #expect(!Pairing.isTailscaleIPv4("100.63.255.255"))
+    #expect(!Pairing.isTailscaleIPv4("100.128.0.1"))
+    #expect(!Pairing.isTailscaleIPv4("192.168.1.1"))
+
+    // Valid remote host (Tailscale IPv4, MagicDNS, or domain)
+    #expect(Pairing.isValidRemoteHost("100.88.12.34"))
+    #expect(Pairing.isValidRemoteHost("mac-mini.tail12345.ts.net"))
+    #expect(!Pairing.isValidRemoteHost(""))
+    #expect(!Pairing.isValidRemoteHost("bad host"))
+    #expect(!Pairing.isValidRemoteHost("https://example.com"))
+
+    // Full pairing round-trip with remoteHost & memberName
+    let full = Pairing(host: "192.168.1.10", port: 8788, key: key, remoteHost: "100.88.12.34", memberName: "爸爸")
+    let decoded = try JSONDecoder().decode(Pairing.self, from: JSONEncoder().encode(full))
+    #expect(decoded == full)
+}
+
+@Test @MainActor func persistentClientFallsBackToRemoteHostWhenLANUnreachable() async throws {
+    let server = Remote()
+    defer { server.stop() }
+    var serverReady = false
+    server.realtimeSession = { link in
+        serverReady = true
+        link.send(.ready(model: "test", realtimeEnabled: true))
+        for await _ in link.incoming { break }
+    }
+
+    var pairing: Pairing?
+    try server.start(host: "127.0.0.1", port: 0, key: Remote.newKey()) { pairing = $0 } handle: { _, _ in
+        Feedback("ok")
+    }
+    for _ in 0..<50 where pairing == nil { try await Task.sleep(for: .milliseconds(20)) }
+    let realPair = try #require(pairing)
+
+    // Simulate unreachable LAN host (192.0.2.1 TEST-NET-1) with reachable remoteHost (127.0.0.1)
+    let dualPair = Pairing(host: "192.0.2.1", port: realPair.port, key: realPair.key, remoteHost: "127.0.0.1")
+
+    let client = PersistentClient()
+    client.lanProbeTimeout = .milliseconds(250)
+    client.remoteProbeTimeout = .seconds(3)
+    defer { client.disconnect() }
+
+    var gotReady = false
+    var observedRoutes = [PersistentClient.Route]()
+    client.onRouteChange = { observedRoutes.append($0) }
+    client.onEvent = {
+        if case .ready = $0 { gotReady = true }
+    }
+
+    client.connect(to: dualPair)
+    for _ in 0..<100 where !gotReady { try await Task.sleep(for: .milliseconds(30)) }
+
+    #expect(gotReady)
+    #expect(serverReady)
+    #expect(client.state == .connected)
+    #expect(client.activeRoute == .remote)
+    #expect(observedRoutes.contains(.remote))
+}
+

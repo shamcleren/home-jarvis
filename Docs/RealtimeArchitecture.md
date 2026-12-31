@@ -234,15 +234,19 @@ Build 14 完成后，`home-jarvis` 已跑通「纯 Swift 零依赖 + iPhone 硬�
   - 避免上百个 MCP 工具 Schema 直接塞入 `session.update` 拖慢首包或浪费输入 token：支持将 MCP 工具按启用清单白名单注册，或通过统一 `mcp_call` / `mcp_search_tools` 元工具按需检索执行。
   - 所有未标注只读的外部写操作支持走现有 `StreamEvent.pending` 二次确认流程，并在 `UsageMeter` / 日志中记录耗时与状态。
 
-### 7.2 长期记忆与家庭成员画像
+### 7.2 长期记忆、成员画像与通用本机知识库安全挂载
 
 - **本地分层持久记忆（`Sources/JarvisCore/MemoryStore.swift`）**：
-  - 存储在 Mac mini 本机（JSONL 或原生 `SQLite3`，不上传无关历史音频），分为 **家庭共享记忆**（设备习惯、家庭作息、常用观影偏好）与 **成员个人记忆**（个人日程习惯、偏好音色/回复风格）。
-  - 向 Realtime 暴露轻量工具 `memory_manage`（`save` / `search` / `forget`），支持语音口头说「记住我晚上十点后客厅只开氛围灯」「忘掉上次那个设置」。
-  - `RealtimeHub` 在建连或休眠重连执行 `session.update` 时，将「最近 4 轮短期摘要 + 命中的精简长期记忆卡片（严格控制 token 上限）」拼入 `instructions`。
+  - 存储在 Mac 本机 `~/Library/Application Support/HomeJarvis/memory.json`（原子写入，不上传无关历史音频），分为 **家庭共享记忆**（设备习惯、家庭作息、常用偏好）与 **成员个人记忆**（按成员隔离）。
+  - 向 Realtime 暴露轻量工具 `memory_manage`（`remember` / `search` / `forget` / `list`），支持语音口头记住、查询或遗忘。
+  - `RealtimeHub` 在建连或休眠重连执行 `session.update` 时，将「最近 4 轮短期摘要 + 精简长期记忆摘要（严格限制字符预算）」拼入 `instructions`。
+- **通用本机 Markdown / Obsidian 知识库安全挂载（`LocalKnowledgeVault`，默认关闭、零个人硬编码）**：
+  - 面向所有用户的通用可选配置（Mac 设置面板 GUI 配置，存于本机 `UserDefaults`）：用户可自由选择任意本机 Markdown/Obsidian 根目录，显式配置「允许只读检索的相对子目录白名单」（留空则默认拒绝一切读取）和可选的「收件箱只追加目录」（留空则严格只读）。
+  - 内置不可绕过的安全隔离层：符号链接与路径穿越 containment 校验，硬拦截 `.git`/`.obsidian`/`.ssh`/`credentials`/`secrets` 目录、`.key`/`.pem`/`.env`/`.kdbx` 密钥文件，以及包含 `credential_status: encrypted-body`、`jarvis_ignore: true` 或私钥头的笔记。
+  - 未启用时完全不向 Realtime 注册 `vault_notes` 工具（零 Token 开销）。
 - **家庭成员区分（两阶段演进）**：
-  1. **设备归属绑定（低成本优先）**：为每台配对的 iPhone（`Pairing`）与 Mac 账号绑定成员标签（如“男主人 / 女主人 / 公共设备”），连入 `Remote` 时自动带入成员身份，零延迟、零误判。
-  2. **公共麦声纹识别（按需扩展）**：针对客厅公共卫星麦或多人共用场景，在 Mac 本地用轻量声纹特征提取比对已注册家庭成员（全本地存储，不出内网）。
+  1. **设备与本机成员绑定（已实现）**：支持在 Mac 设置中配置本机成员名，并在 `Pairing` 中预留 `memberName` 字段，自动隔离个人与家庭共享记忆。
+  2. **公共麦声纹识别（按需扩展）**：针对客厅公共卫星麦或多人共用场景，后续可在 Mac 本地增加轻量声纹比对。
 
 ### 7.3 离家远程可用（Tailscale / 多地址自动切换）
 
@@ -264,8 +268,8 @@ Build 14 完成后，`home-jarvis` 已跑通「纯 Swift 零依赖 + iPhone 硬�
 
 ### 7.5 后续阶段实施 Checklist（Build 15+）
 
-- [ ] **阶段 6 · 离家远程可用**：扩展 `Pairing` 支持 `remoteHost`（Tailnet），实现 `PersistentClient` 局域网/远程自动切换与弱网抖动缓冲，实测 5G 经 Tailscale 控制米家与语音打断延迟。
-- [ ] **阶段 7 · 长期记忆与成员绑定**：实现本地 `MemoryStore` 与 `memory_manage` 工具、设备级成员归属配置，并在 `RealtimeHub` 会话构建时注入精简记忆摘要与 token 上限保护。
-- [ ] **阶段 8 · 原生 MCP Client**：实现零依赖 `MCPClient`（Streamable HTTP + stdio），在设置面板支持添加/开关 MCP Server 与工具白名单，完成接入 Home Assistant 官方 MCP Server 补齐长尾实体控制。
-- [ ] **阶段 9 · 客厅硬件卫星麦接入**：实现卫星端音频重采样与 WSS/TLS 接入适配，完成一台 ESP32-S3 / HA Voice PE 卫星麦免唤醒端到端联调与打断验证。
+- [x] **阶段 6 · 离家远程可用**：扩展 `Pairing` 支持可选 `remoteHost`（Tailnet / 域名），实现 `PersistentClient` 局域网优先自动回退远程、Mac 本机自动探测 Tailscale IPv4 与设置界面、手机端路线状态显示及单元测试验证。
+- [x] **阶段 7 · 通用长期记忆与本机知识库安全挂载**：实现本地 `MemoryStore`（共享/个人隔离 + Token 预算限制）与通用 `LocalKnowledgeVault`（默认关闭、白名单目录校验、收件箱只追加、硬黑名单与 `encrypted-body` 拦截），集成 `memory_manage` / `vault_notes` 工具及 Mac 设置界面与单元测试。
+- [x] **阶段 8 · 原生 MCP Client**：实现零依赖 `MCPClient`（Streamable HTTP/SSE + stdio）与 `MCPRegistry`（白名单 + 只读保护），集成 `mcp_tool` 按需工具发现/调用及 Mac 设置面板管理与单元测试。
+- [x] **阶段 9 · 客厅硬件卫星麦音频适配层**：实现零依赖 16kHz ↔ 24kHz `SatelliteAudio` 重采样与 `SatelliteSessionAdapter` 协议桥接（`wake`/`audio`/`commit`/`cancel`/`interrupt`/`audioDown`），随时可接入 ESP32-S3 / HA Voice PE 硬件麦联调。
 

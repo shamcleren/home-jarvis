@@ -51,10 +51,38 @@ final class Controller {
     @ObservationIgnored var onClick: ((CGPoint) -> Void)?
 
     @ObservationIgnored lazy var realtimeHub = RealtimeHub(controller: self)
+    @ObservationIgnored let memoryStore = MemoryStore()
+    @ObservationIgnored let knowledgeVault = LocalKnowledgeVault(config: KnowledgeVaultConfig.load())
+    @ObservationIgnored let mcpRegistry = MCPRegistry(configs: MCPServerConfig.loadAll())
     var realtimeEnabled = false
     var realtimeModel: RealtimeModel = .mini
     var realtimeVoice: RealtimeVoice = .marin
     var realtimePhoneTurn = false
+
+    var memberName: String {
+        get { UserDefaults.standard.string(forKey: "jarvis.memberName") ?? "" }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(clean, forKey: "jarvis.memberName")
+            Task { @MainActor in await realtimeHub.reloadExtensionContext() }
+        }
+    }
+
+    func updateKnowledgeVault(_ config: KnowledgeVaultConfig) {
+        config.save()
+        Task { @MainActor in
+            await knowledgeVault.updateConfig(config)
+            await realtimeHub.reloadExtensionContext()
+        }
+    }
+
+    func updateMCPServers(_ configs: [MCPServerConfig]) {
+        MCPServerConfig.saveAll(configs)
+        Task { @MainActor in
+            await mcpRegistry.updateConfigs(configs)
+            await realtimeHub.reloadExtensionContext()
+        }
+    }
 
     func openSettings() {
         guard !busy else { return }
@@ -279,6 +307,17 @@ final class Controller {
     }
     private var generation = UUID()
 
+    var remoteHost: String {
+        get { UserDefaults.standard.string(forKey: "jarvis.remoteHost") ?? "" }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(clean, forKey: "jarvis.remoteHost")
+            if let host = pairing?.host, host != "127.0.0.1" {
+                start(host, show: false)
+            }
+        }
+    }
+
     func start(_ host: String, show: Bool = true, rotate: Bool = false) {
         let loopback = host == "127.0.0.1"
         guard loopback || Self.addresses().contains(host) else { return }
@@ -293,6 +332,9 @@ final class Controller {
             listeningEnabled = !loopback
             let configured = UserDefaults.standard.integer(forKey:"jarvis.listenPort")
             let port: UInt16 = (1024...65535).contains(configured) && configured != 8787 ? UInt16(configured) : 8788
+            let configuredRemote = loopback ? nil : (UserDefaults.standard.string(forKey: "jarvis.remoteHost") ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let activeRemote = configuredRemote.flatMap { Pairing.isValidRemoteHost($0) ? $0 : nil }
             connectionStatus = "正在连接"
             revealNextCode = revealNextCode || show
             remote.dictation = { [weak self] id,input,progress in
@@ -311,7 +353,7 @@ final class Controller {
                 guard let self else { return }
                 await self.realtimeHub.attach(link)
             }
-            try remote.start(host:host,port:loopback ? 0 : port,key:key) { [weak self] pair in
+            try remote.start(host:host,port:loopback ? 0 : port,key:key,remoteHost:activeRemote) { [weak self] pair in
                 guard let self else { return }
                 self.binding = false
                 self.pairing = pair
@@ -319,7 +361,8 @@ final class Controller {
                 if let pair {
                     self.revealNextCode = false
                     if !loopback { UserDefaults.standard.set(host,forKey:"jarvis.listenHost") }
-                    self.connectionStatus = "在线 · \(host):\(pair.port)"
+                    let suffix = pair.remoteHost != nil ? " + 远程" : ""
+                    self.connectionStatus = "在线 · \(host):\(pair.port)\(suffix)"
                 } else {
                     self.connectionStatus = "监听失败，正在重试"
                     self.retryAt = Date().addingTimeInterval(5)
@@ -1131,6 +1174,27 @@ final class Controller {
             else { continue }
             let host = String(decoding: buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
             if Pairing.isLAN(host) {
+                hosts.append(host)
+            }
+        }
+        return hosts
+    }
+
+    /// Auto-detects Tailscale CGNAT IPv4 addresses (100.64.0.0/10) on local utun interfaces.
+    static func tailscaleAddresses() -> [String] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return [] }
+        defer { freeifaddrs(head) }
+        var hosts = [String]()
+        var node = head
+        while let current = node {
+            let info = current.pointee
+            node = info.ifa_next
+            guard let address = info.ifa_addr, address.pointee.sa_family == AF_INET else { continue }
+            var buffer = [CChar](repeating: 0, count: 64)
+            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &buffer, 64, nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let host = String(decoding: buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            if Pairing.isTailscaleIPv4(host), !hosts.contains(host) {
                 hosts.append(host)
             }
         }

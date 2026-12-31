@@ -112,6 +112,20 @@ struct BrainPanel: View {
     @AppStorage("jarvis.limit.Gemini") private var geminiLimit = 0
     @AppStorage("jarvis.limit.OpenAI") private var openAILimit = 0
 
+    // Stage 7 & 8: Generic local opt-in extensions (zero hardcoded user paths)
+    @State private var memberName = ""
+    @State private var memoryCount = 0
+    @State private var vaultEnabled = false
+    @State private var vaultRootPath = ""
+    @State private var vaultReadSubdirs = ""
+    @State private var vaultInboxSubdir = ""
+    @State private var mcpServers = [MCPServerConfig]()
+    @State private var newMCPName = ""
+    @State private var newMCPMode = 0 // 0 = HTTP, 1 = stdio
+    @State private var newMCPEndpoint = ""
+    @State private var newMCPAllowTools = ""
+    @State private var newMCPReadOnly = true
+
     private func resolvedOpenAIKey() -> String {
         let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
         if !model.isGoogle, !entered.isEmpty { return entered }
@@ -144,9 +158,68 @@ struct BrainPanel: View {
             controller.configure(brain, vision: vision)
             controller.configureRealtime(enabled: realtimeEnabled, model: realtimeModel, voice: realtimeVoice,
                                          apiKey: resolvedOpenAIKey())
+            saveExtensions()
             key = ""
             dismiss()
         } catch { summary = error.localizedDescription }
+    }
+
+    private func saveExtensions() {
+        controller.memberName = memberName
+        let dirs = vaultReadSubdirs
+            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let vaultCfg = KnowledgeVaultConfig(
+            enabled: vaultEnabled,
+            rootPath: vaultRootPath.trimmingCharacters(in: .whitespacesAndNewlines),
+            allowedReadSubdirs: dirs,
+            inboxSubdir: vaultInboxSubdir.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        controller.updateKnowledgeVault(vaultCfg)
+        controller.updateMCPServers(mcpServers)
+    }
+
+    private func chooseVaultFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择知识库根目录"
+        if panel.runModal() == .OK, let url = panel.url {
+            vaultRootPath = url.path
+        }
+    }
+
+    private func addMCPServer() {
+        let name = newMCPName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = newMCPEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !endpoint.isEmpty else {
+            summary = "请填写 MCP 服务名称与地址/命令"
+            return
+        }
+        let allow = newMCPAllowTools
+            .split(whereSeparator: { $0 == "," || $0 == "，" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let transport: MCPTransportKind
+        if newMCPMode == 0 {
+            transport = .http(url: endpoint, headers: [:])
+        } else {
+            let parts = endpoint.split(separator: " ").map(String.init)
+            transport = .stdio(command: parts.first ?? endpoint, args: Array(parts.dropFirst()), env: [:])
+        }
+        mcpServers.append(MCPServerConfig(
+            name: name,
+            transport: transport,
+            enabled: true,
+            allowedTools: allow,
+            readOnlyOnly: newMCPReadOnly
+        ))
+        newMCPName = ""
+        newMCPEndpoint = ""
+        newMCPAllowTools = ""
+        saveExtensions()
     }
 
     var body: some View {
@@ -210,6 +283,87 @@ struct BrainPanel: View {
                 Toggle("允许云端识别所选应用窗口", isOn: $vision)
                 Text("还需开启桌面控制。仅在看屏、定位控件时上传窗口截图。请避开敏感内容。此选择将保存在本机。").font(.caption)
 
+                GroupBox("本机长期记忆与成员（可选）") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("当前成员名称")
+                            TextField("留空表示仅使用家庭共享记忆", text: $memberName).textFieldStyle(.roundedBorder)
+                        }
+                        HStack {
+                            Text("本机已存记忆：\(memoryCount) 条（存储在 Application Support/HomeJarvis/memory.json）")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            if memoryCount > 0 {
+                                Button("清空记忆", role: .destructive) {
+                                    Task {
+                                        try? await controller.memoryStore.clearAll()
+                                        await controller.realtimeHub.reloadExtensionContext()
+                                        memoryCount = 0
+                                    }
+                                }.controlSize(.small)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+                }
+
+                DisclosureGroup("本机知识库安全挂载（Markdown / Obsidian，默认关闭）") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle("启用本机知识库工具（vault_notes）", isOn: $vaultEnabled)
+                        HStack {
+                            TextField("本地知识库根目录（如 Obsidian Vault 路径）", text: $vaultRootPath)
+                                .textFieldStyle(.roundedBorder)
+                            Button("选择目录…") { chooseVaultFolder() }
+                        }.disabled(!vaultEnabled)
+                        TextField("允许只读检索的相对子目录（逗号分隔，留空=拒绝全部读取）", text: $vaultReadSubdirs)
+                            .textFieldStyle(.roundedBorder).disabled(!vaultEnabled)
+                        TextField("允许追加速记的收件箱子目录（可选，留空=只读）", text: $vaultInboxSubdir)
+                            .textFieldStyle(.roundedBorder).disabled(!vaultEnabled)
+                        Text("安全约束：严格校验白名单与路径穿越，自动硬拦截 .git/.obsidian/密钥文件及标记 encrypted-body 或 jarvis_ignore: true 的笔记。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("立即应用知识库配置") { saveExtensions(); summary = "已保存本机知识库配置" }
+                            .controlSize(.small)
+                    }.padding(.top, 6)
+                }
+
+                DisclosureGroup("外部 MCP 工具服务（可选，\(mcpServers.filter(\.enabled).count) 个已启用）") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach($mcpServers) { $srv in
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: $srv.enabled).labelsHidden()
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(srv.name).font(.callout.bold())
+                                    Text(srv.readOnlyOnly ? "仅只读工具" : "允许写操作")
+                                        .font(.caption2).foregroundStyle(srv.readOnlyOnly ? Color.secondary : Color.orange)
+                                }
+                                Spacer()
+                                Toggle("只读保护", isOn: $srv.readOnlyOnly).toggleStyle(.checkbox).controlSize(.small)
+                                Button(role: .destructive) {
+                                    mcpServers.removeAll { $0.id == srv.id }
+                                    saveExtensions()
+                                } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                            }
+                        }
+                        Divider()
+                        HStack(spacing: 6) {
+                            TextField("服务名", text: $newMCPName).textFieldStyle(.roundedBorder).frame(width: 96)
+                            Picker("", selection: $newMCPMode) {
+                                Text("HTTP").tag(0)
+                                Text("stdio").tag(1)
+                            }.labelsHidden().frame(width: 74)
+                            TextField(newMCPMode == 0 ? "https://..." : "命令与参数", text: $newMCPEndpoint)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        HStack(spacing: 8) {
+                            TextField("工具白名单（逗号分隔，留空=全部）", text: $newMCPAllowTools)
+                                .textFieldStyle(.roundedBorder)
+                            Toggle("仅只读", isOn: $newMCPReadOnly).toggleStyle(.checkbox).controlSize(.small)
+                            Button("添加") { addMCPServer() }.controlSize(.small)
+                        }
+                        Button("保存 MCP 更改") { saveExtensions(); summary = "已保存 MCP 服务配置" }
+                            .controlSize(.small)
+                    }.padding(.top, 6)
+                }
+
                 GroupBox("本机今日用量 · 按标准价估算") {
                     VStack(alignment:.leading,spacing:5) {
                         ForEach(RealtimeModel.allCases, id: \.self) { item in
@@ -270,6 +424,17 @@ struct BrainPanel: View {
             realtimeEnabled = controller.realtimeEnabled
             realtimeModel = controller.realtimeModel
             realtimeVoice = controller.realtimeVoice
+            memberName = controller.memberName
+            let vaultCfg = KnowledgeVaultConfig.load()
+            vaultEnabled = vaultCfg.enabled
+            vaultRootPath = vaultCfg.rootPath
+            vaultReadSubdirs = vaultCfg.allowedReadSubdirs.joined(separator: ", ")
+            vaultInboxSubdir = vaultCfg.inboxSubdir
+            mcpServers = MCPServerConfig.loadAll()
+            Task {
+                let member = controller.memberName.isEmpty ? nil : controller.memberName
+                memoryCount = await controller.memoryStore.list(member: member).count
+            }
         }
     }
 }

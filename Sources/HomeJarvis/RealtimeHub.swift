@@ -36,6 +36,12 @@ final class RealtimeHub {
     var voice: RealtimeVoice = .marin
     private var apiKey = ""
 
+    // Cached extension summaries so buildInstructions()/buildTools() stay synchronous & token-bounded
+    private var cachedMemoryPrompt = ""
+    private var cachedVaultReadable = false
+    private var cachedVaultWritable = false
+    private var cachedMCPServerNames = [String]()
+
     var isRealtimeReady: Bool {
         enabled && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -52,6 +58,21 @@ final class RealtimeHub {
         self.metered = metered
         self.usageMeter = usageMeter
         self.transportFactory = transportFactory
+        Task { @MainActor [weak self] in
+            await self?.reloadExtensionContext(pushSessionUpdate: false)
+        }
+    }
+
+    func reloadExtensionContext(pushSessionUpdate: Bool = true) async {
+        guard let controller else { return }
+        let member = controller.memberName.isEmpty ? nil : controller.memberName
+        cachedMemoryPrompt = await controller.memoryStore.promptContext(member: member, maxChars: 600)
+        cachedVaultReadable = await controller.knowledgeVault.isReadable()
+        cachedVaultWritable = await controller.knowledgeVault.isWritable()
+        cachedMCPServerNames = await controller.mcpRegistry.enabledServers().map(\.name)
+        if pushSessionUpdate {
+            refreshSessionConfig()
+        }
     }
 
     func configure(enabled: Bool, model: RealtimeModel, voice: RealtimeVoice, apiKey: String) {
@@ -187,6 +208,17 @@ final class RealtimeHub {
         } else {
             parts.append("未开启桌面控制，若需控 Mac 请提示在 Mac 控制台开启「桌面控制」。")
         }
+        parts.append("长期记忆：用户要求「记住/以后注意/忘掉某事」或查询以往记住的偏好事实时，调用 memory_manage（默认存家庭共享，个人私事标 personal）。")
+        if !cachedMemoryPrompt.isEmpty {
+            parts.append("已记住的长期信息：\n" + cachedMemoryPrompt)
+        }
+        if cachedVaultReadable || cachedVaultWritable {
+            let cap = [cachedVaultReadable ? "只读检索白名单笔记" : nil, cachedVaultWritable ? "向收件箱追加速记" : nil].compactMap { $0 }.joined(separator: "、")
+            parts.append("本机知识库：已启用（支持\(cap)），需要查本机笔记或记录速记时调用 vault_notes。")
+        }
+        if !cachedMCPServerNames.isEmpty {
+            parts.append("外部 MCP 服务：已启用「" + cachedMCPServerNames.joined(separator: "、") + "」，需查询外部服务能力或调用时使用 mcp_tool。")
+        }
         return parts.joined(separator: "\n")
     }
 
@@ -290,6 +322,107 @@ final class RealtimeHub {
             ]
         ) {
             list.append(slow)
+        }
+
+        if let mem = try? RealtimeTool(
+            name: "memory_manage",
+            description: "保存、搜索、列出或遗忘本机长期记忆（如家庭常用事实、成员偏好与约定）。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["remember", "search", "forget", "list"]
+                    ],
+                    "key": [
+                        "type": "string",
+                        "description": "remember 或 forget 时使用的简短主题键，如「客厅空调偏好」「Wi-Fi 密码」"
+                    ],
+                    "value": [
+                        "type": "string",
+                        "description": "remember 时要记住的具体内容"
+                    ],
+                    "query": [
+                        "type": "string",
+                        "description": "search 时的搜索关键词"
+                    ],
+                    "scope": [
+                        "type": "string",
+                        "enum": ["shared", "personal"],
+                        "description": "shared 为家庭共享（默认），personal 为当前成员个人"
+                    ]
+                ] as [String: Any],
+                "required": ["action"]
+            ]
+        ) {
+            list.append(mem)
+        }
+
+        if cachedVaultReadable || cachedVaultWritable {
+            var actions = [String]()
+            if cachedVaultReadable { actions.append(contentsOf: ["search", "read"]) }
+            if cachedVaultWritable { actions.append("append_inbox") }
+            if let vaultTool = try? RealtimeTool(
+                name: "vault_notes",
+                description: "检索/读取用户本机挂载的 Markdown/Obsidian 白名单笔记，或向配置的收件箱目录追加速记。",
+                parameters: [
+                    "type": "object",
+                    "properties": [
+                        "action": [
+                            "type": "string",
+                            "enum": actions
+                        ],
+                        "query": [
+                            "type": "string",
+                            "description": "search 时的关键词"
+                        ],
+                        "path": [
+                            "type": "string",
+                            "description": "read 时的相对路径（来自 search 返回结果）"
+                        ],
+                        "title": [
+                            "type": "string",
+                            "description": "append_inbox 时的速记标题"
+                        ],
+                        "content": [
+                            "type": "string",
+                            "description": "append_inbox 时的正文内容"
+                        ]
+                    ] as [String: Any],
+                    "required": ["action"]
+                ]
+            ) {
+                list.append(vaultTool)
+            }
+        }
+
+        if !cachedMCPServerNames.isEmpty, let mcp = try? RealtimeTool(
+            name: "mcp_tool",
+            description: "发现或调用本机已启用的外部 MCP 服务工具（" + cachedMCPServerNames.joined(separator: "、") + "）。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["list_tools", "call"]
+                    ],
+                    "server": [
+                        "type": "string",
+                        "description": "call 时必填，MCP 服务名称"
+                    ],
+                    "tool": [
+                        "type": "string",
+                        "description": "call 时必填，目标工具名称"
+                    ],
+                    "arguments": [
+                        "type": "object",
+                        "description": "call 时传给 MCP 工具的 JSON 参数对象"
+                    ]
+                ] as [String: Any],
+                "required": ["action"]
+            ]
+        ) {
+            list.append(mcp)
         }
 
         return list
@@ -718,8 +851,131 @@ final class RealtimeHub {
             return await executeMacTool(args: args, turnID: turnID)
         case "desktop_task":
             return startSlowDesktopTool(args: args, turnID: turnID)
+        case "memory_manage":
+            return await executeMemoryTool(args: args, turnID: turnID)
+        case "vault_notes":
+            return await executeVaultTool(args: args, turnID: turnID)
+        case "mcp_tool":
+            return await executeMCPTool(args: args, turnID: turnID)
         default:
             return Self.json(["ok": false, "error": "未知工具：\(call.name)"])
+        }
+    }
+
+    private func executeMemoryTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let action = (args["action"] as? String ?? "").lowercased()
+        let member = controller.memberName.isEmpty ? nil : controller.memberName
+        switch action {
+        case "remember":
+            let key = args["key"] as? String ?? ""
+            let value = args["value"] as? String ?? ""
+            let scopeRaw = (args["scope"] as? String ?? "shared").lowercased()
+            let scope: MemoryScope = (scopeRaw == "personal" && member != nil) ? .personal(member!) : .shared
+            do {
+                let item = try await controller.memoryStore.remember(key: key, value: value, scope: scope)
+                await reloadExtensionContext(pushSessionUpdate: false)
+                emitToolStatus(turnID: turnID, label: "已记住「\(item.key)」", activity: .acting, completed: true)
+                return Self.json(["ok": true, "scope": item.scope.label, "key": item.key, "value": item.value])
+            } catch {
+                return Self.json(["ok": false, "error": error.localizedDescription])
+            }
+        case "search":
+            let query = args["query"] as? String ?? (args["key"] as? String ?? "")
+            let hits = await controller.memoryStore.search(query: query, member: member, limit: 8)
+            emitToolStatus(turnID: turnID, label: "检索长期记忆(\(hits.count)条)", activity: .looking, completed: true)
+            let rows = hits.map { ["scope": $0.scope.label, "key": $0.key, "value": $0.value] }
+            return Self.json(["ok": true, "items": rows])
+        case "list":
+            let all = await controller.memoryStore.list(member: member)
+            let rows = all.prefix(20).map { ["scope": $0.scope.label, "key": $0.key, "value": $0.value] }
+            return Self.json(["ok": true, "count": all.count, "items": rows])
+        case "forget":
+            let key = args["key"] as? String ?? (args["query"] as? String ?? "")
+            do {
+                let removed = try await controller.memoryStore.forget(keyOrID: key, member: member)
+                if removed { await reloadExtensionContext(pushSessionUpdate: false) }
+                emitToolStatus(turnID: turnID, label: removed ? "已忘掉「\(key)」" : "未找到记忆「\(key)」", activity: .acting, completed: true)
+                return Self.json(["ok": removed, "removed": removed, "key": key])
+            } catch {
+                return Self.json(["ok": false, "error": error.localizedDescription])
+            }
+        default:
+            return Self.json(["ok": false, "error": "不支持的记忆操作：\(action)"])
+        }
+    }
+
+    private func executeVaultTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let action = (args["action"] as? String ?? "").lowercased()
+        switch action {
+        case "search":
+            let query = args["query"] as? String ?? ""
+            emitToolStatus(turnID: turnID, label: "检索本机知识库…", activity: .looking, completed: false)
+            do {
+                let hits = try await controller.knowledgeVault.search(query: query, limit: 5)
+                emitToolStatus(turnID: turnID, label: "知识库命中 \(hits.count) 篇", activity: .looking, completed: true)
+                let rows = hits.map { ["path": $0.relativePath, "title": $0.title, "snippet": $0.snippet] }
+                return Self.json(["ok": true, "hits": rows])
+            } catch {
+                return Self.json(["ok": false, "error": error.localizedDescription])
+            }
+        case "read":
+            let path = args["path"] as? String ?? ""
+            emitToolStatus(turnID: turnID, label: "读取笔记…", activity: .looking, completed: false)
+            do {
+                let content = try await controller.knowledgeVault.readNote(relativePath: path, maxChars: 1600)
+                emitToolStatus(turnID: turnID, label: "已读取笔记", activity: .looking, completed: true)
+                return Self.json(["ok": true, "path": path, "content": content])
+            } catch {
+                return Self.json(["ok": false, "error": error.localizedDescription])
+            }
+        case "append_inbox":
+            let title = args["title"] as? String ?? ""
+            let content = args["content"] as? String ?? ""
+            emitToolStatus(turnID: turnID, label: "追加速记到知识库收件箱…", activity: .acting, completed: false)
+            do {
+                let written = try await controller.knowledgeVault.appendInboxNote(title: title, content: content)
+                emitToolStatus(turnID: turnID, label: "已写入 \(written)", activity: .acting, completed: true)
+                return Self.json(["ok": true, "path": written])
+            } catch {
+                return Self.json(["ok": false, "error": error.localizedDescription])
+            }
+        default:
+            return Self.json(["ok": false, "error": "不支持的知识库操作：\(action)"])
+        }
+    }
+
+    private func executeMCPTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let action = (args["action"] as? String ?? "").lowercased()
+        switch action {
+        case "list_tools":
+            emitToolStatus(turnID: turnID, label: "发现外部 MCP 工具…", activity: .looking, completed: false)
+            let result = await controller.mcpRegistry.discoverTools()
+            emitToolStatus(turnID: turnID, label: "发现 \(result.tools.count) 个 MCP 工具", activity: .looking, completed: true)
+            let rows = result.tools.map { [
+                "server": $0.serverName,
+                "tool": $0.name,
+                "description": $0.description,
+                "read_only": $0.isReadOnly
+            ] as [String: Any] }
+            return Self.json(["ok": true, "tools": rows, "errors": result.errors])
+        case "call":
+            let server = args["server"] as? String ?? ""
+            let tool = args["tool"] as? String ?? ""
+            let toolArgs = args["arguments"] as? [String: Any] ?? [:]
+            let toolArgsData = try? JSONSerialization.data(withJSONObject: toolArgs)
+            emitToolStatus(turnID: turnID, label: "调用 MCP：\(server)/\(tool)…", activity: .acting, completed: false)
+            do {
+                let output = try await controller.mcpRegistry.call(serverName: server, toolName: tool, argumentsJSON: toolArgsData)
+                emitToolStatus(turnID: turnID, label: "MCP 返回结果", activity: .acting, completed: true)
+                return Self.json(["ok": true, "server": server, "tool": tool, "output": output])
+            } catch {
+                return Self.json(["ok": false, "error": error.localizedDescription])
+            }
+        default:
+            return Self.json(["ok": false, "error": "不支持的 MCP 操作：\(action)"])
         }
     }
 
