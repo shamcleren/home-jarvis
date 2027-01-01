@@ -467,6 +467,52 @@ private final class StateBox: @unchecked Sendable {
     session.disconnect()
 }
 
+@MainActor @Test(.timeLimit(.minutes(1))) func realtimeBargeInRejectsLateASRAndAudio() async throws {
+    let mock = MockRealtimeTransport()
+    let controller = Controller(hub: nil)
+    controller.realtimeHub = RealtimeHub(controller: controller, metered: false, transportFactory: { mock })
+    controller.configureRealtime(enabled: true, model: .mini, voice: .marin, apiKey: "fixture")
+    controller.start("127.0.0.1")
+    defer { controller.stop() }
+    for _ in 0..<100 where controller.pairing == nil { try await Task.sleep(for: .milliseconds(20)) }
+    let phone = PersistentClient()
+    defer { phone.disconnect() }
+    var events = [StreamEvent]()
+    var audio = [Data]()
+    phone.onEvent = { events.append($0) }
+    phone.onAudioDown = { audio.append($0) }
+    phone.connect(to: try #require(controller.pairing))
+    for _ in 0..<100 where phone.state != .connected { try await Task.sleep(for: .milliseconds(20)) }
+
+    let old = UUID(), new = UUID()
+    for id in [old, new] {
+        phone.sendControl(.startTalk(turnID: id))
+        phone.sendAudioUp(Data(repeating: 0, count: 1920))
+        phone.sendControl(.commitTalk(turnID: id))
+    }
+    // The link processes ping after both commits, before either ASR result arrives.
+    phone.sendControl(.ping)
+    for _ in 0..<100 where !events.contains(.pong) { try await Task.sleep(for: .milliseconds(20)) }
+    try #require(events.contains(.interrupted(turnID: old)))
+    mock.push(#"{"type":"input_audio_buffer.committed","item_id":"old"}"#)
+    mock.push(#"{"type":"response.created","response":{"id":"r1"}}"#)
+    mock.push(#"{"type":"input_audio_buffer.committed","item_id":"new"}"#)
+    mock.push(#"{"type":"response.created","response":{"id":"r2"}}"#)
+    mock.push(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"old","transcript":"旧指令"}"#)
+    mock.push(#"{"type":"response.output_audio.delta","response_id":"r1","delta":"AAAA"}"#)
+    mock.push(#"{"type":"response.done","response":{"id":"r1","status":"cancelled","output":[]}}"#)
+    mock.push(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"new","transcript":"新指令"}"#)
+    mock.push(#"{"type":"response.output_audio.delta","response_id":"r2","delta":"AQI="}"#)
+    mock.push(#"{"type":"response.done","response":{"id":"r2","status":"completed","output":[]}}"#)
+    for _ in 0..<100 where !events.contains(where: { if case .turnDone = $0 { return true }; return false }) {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(audio == [Data([1, 2])])
+    let transcripts = events.filter { if case .userTranscript = $0 { return true }; return false }
+    #expect(transcripts == [.userTranscript(turnID: new, text: "新指令", isFinal: true)])
+    #expect(events.contains { if case .turnDone(let id, _) = $0 { return id == new }; return false })
+}
+
 @MainActor @Test func realtimeSummaryBackfillsLateUserTranscript() {
     let session = RealtimeSession(
         model: .mini,

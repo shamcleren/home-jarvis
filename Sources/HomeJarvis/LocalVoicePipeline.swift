@@ -252,7 +252,7 @@ final class LocalVoicePipeline {
     // Active turn & barge-in state
     private var phase: Phase = .idle
     private var turnGeneration: UInt64 = 0
-    private var activeTurnID: UUID?
+    private(set) var activeTurnID: UUID?
     private var activeLink: RealtimeLink?
     private var pcm24kBuffer = Data()
     private var activeTask: Task<Void, Never>?
@@ -307,13 +307,13 @@ final class LocalVoicePipeline {
 
     func startTalk(turnID: UUID, link: RealtimeLink, broadcast: (StreamEvent) -> Void) {
         // Strict barge-in: advance turn token and cancel any in-flight ASR/LLM/TTS turn before starting the new turn.
-        let hadRunningWork = (phase != .idle || activeTask != nil || activeTurnID != nil)
-        if hadRunningWork {
+        turnGeneration &+= 1
+        if isActive {
+            let interruptedID = activeTurnID
             cancelActiveWork(notifyController: true, finishActiveTurnAsInterrupted: true)
-            broadcast(.interrupted)
+            broadcast(.interrupted(turnID: interruptedID))
         }
 
-        turnGeneration &+= 1
         let token = turnGeneration
         phase = .recording
         activeTurnID = turnID
@@ -365,10 +365,11 @@ final class LocalVoicePipeline {
 
     func interrupt(notifyLinks: Bool, broadcast: (StreamEvent) -> Void) {
         let hadActive = isActive
+        let interruptedID = activeTurnID
         turnGeneration &+= 1
         cancelActiveWork(notifyController: true, finishActiveTurnAsInterrupted: true)
         if notifyLinks && hadActive {
-            broadcast(.interrupted)
+            broadcast(.interrupted(turnID: interruptedID))
         }
     }
 
@@ -408,9 +409,9 @@ final class LocalVoicePipeline {
 
         // Signal end of audio to streaming Apple ASR if active.
         let streamingContinuation = appleASRContinuation
+        // Keep the handle cancellable while runCommittedTurn awaits this unstructured task.
         let streamingTask = appleASRTask
         appleASRContinuation = nil
-        appleASRTask = nil
         streamingContinuation?.finish()
 
         // Spawn a dedicated turn task so RealtimeHub's incoming frame loop remains 100% responsive
@@ -679,6 +680,7 @@ final class LocalVoicePipeline {
     private func clearTurnIfMatching(token: UInt64) {
         guard turnGeneration == token else { return }
         activeTask = nil
+        appleASRTask = nil
         activeTurnID = nil
         activeLink = nil
         phase = .idle

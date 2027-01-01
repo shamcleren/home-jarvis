@@ -105,6 +105,7 @@ public enum RealtimeEvent: Equatable, Sendable {
     case sessionCreated(sessionID: String)
     case sessionUpdated
     case responseCreated(responseID: String)
+    case inputAudioCommitted(itemID: String)
     case inputAudioTranscriptionDelta(itemID: String, delta: String)
     case inputAudioTranscriptionCompleted(itemID: String, transcript: String)
     case outputAudioDelta(responseID: String, pcm: Data)
@@ -310,6 +311,10 @@ public enum RealtimeWire {
         case "response.created":
             let response = root["response"] as? [String: Any]
             return .responseCreated(responseID: response?["id"] as? String ?? "")
+
+        case "input_audio_buffer.committed":
+            guard let id = root["item_id"] as? String, !id.isEmpty else { return nil }
+            return .inputAudioCommitted(itemID: id)
 
         case "conversation.item.input_audio_transcription.delta":
             let itemID = root["item_id"] as? String ?? ""
@@ -619,7 +624,7 @@ public final class RealtimeSession {
             while !Task.isCancelled {
                 do {
                     let raw = try await ws.receive()
-                    guard let self, self.isConnected else { return }
+                    guard !Task.isCancelled, let self, self.isConnected else { return }
                     guard let event = RealtimeWire.parseServerEvent(raw, model: activeModel) else { continue }
                     self.handleParsedEvent(event)
                 } catch {

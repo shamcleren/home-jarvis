@@ -11,7 +11,8 @@ import VisionKit
     private let interruptClient = Client()
 
     private var dictationID: UUID?
-    private var activeTurnID: UUID?
+    private var turn = PhoneTurnState()
+    private var activeTurnID: UUID? { turn.activeTurnID }
     private var timeout: Task<Void, Never>?
     private var commitTimeout: Task<Void, Never>?
     private var wasConnected = false
@@ -25,7 +26,7 @@ import VisionKit
 
     var verifying = false
     var sending = false
-    var recording = false
+    var recording: Bool { turn.recording }
     var held = false
     var stopping = false
 
@@ -59,8 +60,10 @@ import VisionKit
             }
         )
 
-        persistent.setAudioDownHandler { [voice] pcm in
-            voice.enqueuePlayback(pcm)
+        // Use the connection-checked, ordered delivery path for untagged PCM.
+        persistent.onAudioDown = { [weak self] pcm in
+            guard let self, self.turn.acceptsPlayback else { return }
+            self.voice.enqueuePlayback(pcm)
         }
         persistent.onStateChange = { [weak self] state in
             guard let self else { return }
@@ -85,7 +88,7 @@ import VisionKit
                     self.sending = false
                     if let id = self.activeTurnID {
                         self.history.finishTurn(id: id, feedback: Feedback(message, warning: true))
-                        self.activeTurnID = nil
+                        self.turn = PhoneTurnState()
                     }
                     self.errorHint = message
                     self.status = message
@@ -211,6 +214,7 @@ import VisionKit
     /// Zero-latency push-to-talk start: opens pre-warmed audio gate immediately (<1 ms) even while link handshakes.
     func begin() {
         guard !held, pairing != nil, !stopping, pending == nil else { return }
+        voice.interruptPlayback()
         if talk.enabled { talk.stop() }
         held = true
         feedback = nil
@@ -234,11 +238,13 @@ import VisionKit
         }
 
         let turnID = UUID()
-        activeTurnID = turnID
+        if let oldID = activeTurnID {
+            history.finishTurn(id: oldID, feedback: Feedback("已打断", warning: true))
+        }
+        turn.begin(turnID, recording: true)
         commitTimeout?.cancel()
         commitTimeout = nil
         sending = false
-        recording = true
         history.beginTurn(id: turnID, request: "正在听…", stage: "我在听…", activity: .listening)
         persistent.sendControl(.startTalk(turnID: turnID), queueIfConnecting: true)
         voice.startCapture()
@@ -264,25 +270,21 @@ import VisionKit
     }
 
     func end(cancel: Bool) {
+        if cancel { voice.interruptPlayback() }
         held = false
         timeout?.cancel()
         timeout = nil
-        guard recording else { return }
-        recording = false
-        let turnID = activeTurnID
+        guard let turnID = activeTurnID, let control = turn.end(cancel: cancel) else { return }
         voice.stopCapture(flush: !cancel)
-        guard let turnID else { return }
+        persistent.sendControl(control, queueIfConnecting: true)
         if cancel {
             commitTimeout?.cancel()
             commitTimeout = nil
-            persistent.sendControl(.cancelTalk(turnID: turnID), queueIfConnecting: true)
             history.finishTurn(id: turnID, feedback: Feedback("已取消", warning: true))
-            activeTurnID = nil
             status = "已取消"
         } else {
             sending = true
             history.recordToolStatus(id: turnID, label: "我想想…", activity: .thinking, completed: false)
-            persistent.sendControl(.commitTalk(turnID: turnID), queueIfConnecting: true)
             status = connectionState == .connected ? "我想想…" : "正在连接 Mac 并发送…"
             if connectionState != .connected {
                 commitTimeout?.cancel()
@@ -290,7 +292,7 @@ import VisionKit
                     do { try await Task.sleep(for: .seconds(6)) } catch { return }
                     guard let self, self.sending, self.activeTurnID == turnID, self.connectionState != .connected else { return }
                     self.sending = false
-                    self.activeTurnID = nil
+                    self.turn = PhoneTurnState()
                     let msg = self.persistent.lastError ?? "暂时连不上 Mac，请检查局域网和 Mac 端是否运行"
                     self.history.finishTurn(id: turnID, feedback: Feedback(msg, warning: true))
                     self.status = msg
@@ -300,6 +302,7 @@ import VisionKit
     }
 
     func stop() {
+        if recording { cancelRecording(); return }
         voice.interruptPlayback()
         if connectionState == .connected {
             sending = false
@@ -307,8 +310,8 @@ import VisionKit
             persistent.sendControl(.interrupt)
             if let id = activeTurnID {
                 history.finishTurn(id: id, feedback: Feedback("已打断", warning: true))
-                activeTurnID = nil
             }
+            turn.stop()
             status = "已打断"
             return
         }
@@ -330,7 +333,7 @@ import VisionKit
             pending = nil
             feedback = nil
             let turnID = UUID()
-            activeTurnID = turnID
+            turn.begin(turnID, recording: false)
             sending = true
             history.beginTurn(id: turnID, request: text, stage: "我想想…", activity: .thinking)
             persistent.sendControl(.textTurn(turnID: turnID, text: text))
@@ -366,6 +369,7 @@ import VisionKit
             break
 
         case .ready(let model, let enabled, let localVoice):
+            if activeTurnID == nil { turn = PhoneTurnState() }
             realtimeModelName = model
             realtimeEnabled = enabled
             localVoiceEnabled = localVoice
@@ -384,16 +388,21 @@ import VisionKit
             history.updateUserTranscript(id: turnID, text: text)
 
         case .assistantTranscriptDelta(let turnID, let delta):
+            guard activeTurnID == nil || activeTurnID == turnID else { return }
             if history.turns.firstIndex(where: { $0.id == turnID }) == nil {
                 history.beginTurn(id: turnID, request: "后台任务结果", stage: "播报中…", activity: .acting)
-                activeTurnID = turnID
+                turn.begin(turnID, recording: false)
             }
+            turn.acknowledge(turnID)
             history.appendAssistantDelta(id: turnID, delta: delta)
 
-        case .assistantAudioDone:
+        case .assistantAudioDone(let turnID):
+            guard activeTurnID == turnID else { return }
             voice.markPlaybackStreamDone()
 
         case .toolStatus(let turnID, let label, let activity, let completed, let observing):
+            guard activeTurnID == nil || activeTurnID == turnID else { return }
+            turn.acknowledge(turnID)
             if history.turns.firstIndex(where: { $0.id == turnID }) == nil {
                 history.beginTurn(id: turnID, request: "后台任务", stage: label, activity: activity)
             }
@@ -401,9 +410,11 @@ import VisionKit
             status = label
 
         case .turnDone(let turnID, let reply):
+            guard activeTurnID == nil || activeTurnID == turnID else { return }
+            if recording { voice.stopCapture(flush: false) }
             commitTimeout?.cancel()
             commitTimeout = nil
-            if activeTurnID == turnID { activeTurnID = nil }
+            turn = PhoneTurnState()
             sending = false
             feedback = reply
             pending = reply.pending
@@ -415,25 +426,35 @@ import VisionKit
             status = finalText
 
         case .pending(let id, let summary):
+            guard !recording else { return }
             pending = id
             status = summary
 
         case .phoneScene(let name):
+            guard !recording else { return }
             scene = name
 
-        case .interrupted:
+        case .interrupted(let turnID):
+            let wasRecording = recording
+            let disposition = turn.interrupt(turnID: turnID)
+            guard disposition != .ignore else { return }
+            voice.interruptPlayback()
+            guard disposition == .finish, let turnID else { return }
+            if wasRecording {
+                voice.stopCapture(flush: false)
+                timeout?.cancel()
+                timeout = nil
+                held = false
+            }
             commitTimeout?.cancel()
             commitTimeout = nil
-            voice.interruptPlayback()
             sending = false
             errorHint = nil
-            if let id = activeTurnID {
-                history.finishTurn(id: id, feedback: Feedback("已打断", warning: true))
-                activeTurnID = nil
-            }
+            history.finishTurn(id: turnID, feedback: Feedback("已打断", warning: true))
             status = "已打断"
 
         case .error(let message):
+            guard !recording else { return }
             commitTimeout?.cancel()
             commitTimeout = nil
             sending = false

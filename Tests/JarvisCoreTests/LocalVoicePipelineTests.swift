@@ -186,13 +186,73 @@ struct LocalVoicePipelineTests {
             .turnDone(turnID: turnID, feedback: Feedback("客厅灯开着呢。", answer: "客厅灯开着呢。")),
             .pending(id: turnID, summary: "确认"),
             .phoneScene(name: "观影模式"),
-            .interrupted,
+            .interrupted(),
+            .interrupted(turnID: turnID),
             .error(message: "测试错误")
         ]
         for event in cases {
             let data = try JSONEncoder().encode(event)
             #expect(try JSONDecoder().decode(StreamEvent.self, from: data) == event)
         }
+    }
+
+    @Test func interruptedWireSupportsBothGenerations() throws {
+        enum LegacyEvent: Codable, Equatable { case interrupted }
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        let legacy = try encoder.encode(LegacyEvent.interrupted)
+        #expect(try decoder.decode(StreamEvent.self, from: legacy) == .interrupted())
+        #expect(try encoder.encode(StreamEvent.interrupted()) == legacy)
+        let id = UUID()
+        let tagged = try encoder.encode(StreamEvent.interrupted(turnID: id))
+        #expect(try decoder.decode(LegacyEvent.self, from: tagged) == .interrupted)
+        #expect(try decoder.decode(StreamEvent.self, from: tagged) == .interrupted(turnID: id))
+    }
+
+    @Test(arguments: [true, false])
+    func lateInterruptCannotStealNewRecordingOrCommit(tagged: Bool) throws {
+        let old = UUID(), new = UUID()
+        var turn = PhoneTurnState()
+        turn.begin(old, recording: false)
+        turn.acknowledge(old)
+        turn.begin(new, recording: true)
+        let disposition = turn.interrupt(turnID: tagged ? old : nil)
+        #expect(disposition == (tagged ? .ignore : .playbackOnly))
+        #expect(turn.activeTurnID == new)
+        #expect(turn.recording)
+        let released = turn.end(cancel: false)
+        let control = try #require(released)
+        #expect(try StreamFrame.control(control).decodeControl() == .commitTalk(turnID: new))
+        _ = turn.interrupt(turnID: tagged ? old : nil)
+        #expect(turn.activeTurnID == new)
+        #expect(!turn.recording)
+        turn.acknowledge(old)
+        #expect(!turn.acceptsPlayback)
+        turn.acknowledge(new)
+        #expect(turn.acceptsPlayback)
+        let current = turn.interrupt(turnID: new)
+        #expect(current == .finish)
+        #expect(turn.activeTurnID == nil)
+    }
+
+    @Test func playbackInterruptDropsQueuedBuffersAndInFlightCompletion() {
+        let gate = PlaybackGeneration()
+        let old = gate.current
+        let queue = DispatchQueue(label: "test.playback.backlog")
+        queue.suspend()
+        for _ in 0..<420 {
+            queue.async {
+                gate.ifCurrent(old) { Issue.record("scheduled stale playback") }
+            }
+        }
+        var scheduled = [old]
+        gate.interrupt { scheduled.removeAll() }
+        #expect(scheduled.isEmpty)
+        let new = gate.current
+        gate.ifCurrent(new) { scheduled.append(new) }
+        gate.ifCurrent(old) { scheduled.removeAll() }
+        queue.resume()
+        queue.sync {}
+        #expect(scheduled == [new])
     }
 
     @Test func openAICompatibleASRSendsOptionalSimplifiedChinesePromptField() async throws {
@@ -236,7 +296,7 @@ struct LocalVoicePipelineTests {
         let ttsChunk1 = Data(repeating: 0x11, count: 1920)
         let ttsChunk2 = Data(repeating: 0x22, count: 1920)
 
-        let controller = Controller()
+        let controller = Controller(hub: nil)
         controller.applyDataPolicy(.local, allowLAN: false)
         controller.bindings = try HomeBinding.parse("客厅灯=light.living\n厨房灯=switch.kitchen")
         controller.hub = try HomeHub(address: "http://127.0.0.1:8123", key: "fixture") {
@@ -338,6 +398,7 @@ struct LocalVoicePipelineTests {
         let ttsTexts = Recorder<String>()
 
         let controller = Controller(
+            hub: nil,
             media: { call, _ in
                 mediaCalls.append(call)
                 return "已暂停播放"
@@ -419,7 +480,7 @@ struct LocalVoicePipelineTests {
         let llmCalls = Counter()
         let ttsCalls = Counter()
 
-        let controller = Controller()
+        let controller = Controller(hub: nil)
         controller.applyDataPolicy(.local, allowLAN: false)
         let brain = try CompatibleBrain(
             endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
@@ -492,7 +553,7 @@ struct LocalVoicePipelineTests {
         // 20 slow chunks (40 ms apart) so mid-TTS interrupt & barge-in reliably hit mid-stream.
         let slowChunks = (0..<20).map { i in Data(repeating: UInt8(0x50 + (i % 10)), count: 1920) }
 
-        let controller = Controller()
+        let controller = Controller(hub: nil)
         controller.applyDataPolicy(.local, allowLAN: false)
         let brain = try CompatibleBrain(
             endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
@@ -577,11 +638,12 @@ struct LocalVoicePipelineTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(interruptedReceived)
+        #expect(events.contains(.interrupted(turnID: turn1)))
         // Wait longer than several TTS chunk intervals to prove 0 stale bytes leak after `.interrupted`.
         try await Task.sleep(for: .milliseconds(260))
         #expect(staleBytesAfterInterrupt == 0)
 
-        // Case 2: Mid-TTS barge-in via new `.startTalk(turn2)` (followed by `.cancelTalk(turn2)`)
+        // Case 2: Barge in during turn2 and commit turn3 after the old interrupt arrives.
         interruptedReceived = false
         staleBytesAfterInterrupt = 0
         let chunksBeforeTurn2 = totalChunks
@@ -594,14 +656,38 @@ struct LocalVoicePipelineTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         let turn3 = UUID()
+        var recording = PhoneTurnState()
+        recording.begin(turn3, recording: true)
         phone.sendControl(.startTalk(turnID: turn3))
+        phone.sendAudioUp(makeSyntheticPCM24k(seconds: 0.2))
         for _ in 0..<80 where !interruptedReceived {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(interruptedReceived)
+        let index = try #require(events.lastIndex(of: .interrupted(turnID: turn2)))
+        if case .interrupted(let id) = events[index] { _ = recording.interrupt(turnID: id) }
         try await Task.sleep(for: .milliseconds(260))
         #expect(staleBytesAfterInterrupt == 0)
-        phone.sendControl(.cancelTalk(turnID: turn3))
+        #expect(recording.recording && recording.activeTurnID == turn3)
+        interruptedReceived = false
+        let beforeCommit = totalChunks
+        let released = recording.end(cancel: false)
+        let commit = try #require(released)
+        #expect(commit == .commitTalk(turnID: turn3))
+        phone.sendControl(commit)
+        for _ in 0..<120 where !events.contains(.assistantAudioDone(turnID: turn3)) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(totalChunks - beforeCommit == slowChunks.count)
+        #expect(events.contains(.assistantAudioDone(turnID: turn3)))
+        for event in events.dropFirst(index + 1) {
+            switch event {
+            case .userTranscript(let id, _, _), .assistantTranscriptDelta(let id, _),
+                 .assistantAudioDone(let id), .turnDone(let id, _), .toolStatus(let id, _, _, _, _):
+                #expect(id == turn3)
+            default: break
+            }
+        }
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -647,7 +733,7 @@ struct LocalVoicePipelineTests {
         }
 
         let cloudQueries = Counter()
-        let controller = Controller()
+        let controller = Controller(hub: nil)
         let forbiddenRealtime = ForbiddenRealtimeTransport()
         controller.realtimeHub = RealtimeHub(
             controller: controller,

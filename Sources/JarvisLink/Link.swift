@@ -170,6 +170,48 @@ public enum StreamControl: Codable, Equatable, Sendable {
     case ping
 }
 
+/// The phone owns the recording ID until release. A legacy interrupt has no
+/// owner, so it may silence playback but must never retire a newer request.
+struct PhoneTurnState {
+    enum Interruption { case ignore, playbackOnly, finish }
+
+    private(set) var activeTurnID: UUID?
+    private(set) var recording = false
+    private(set) var acceptsPlayback = true
+
+    mutating func begin(_ id: UUID, recording: Bool) {
+        activeTurnID = id
+        self.recording = recording
+        acceptsPlayback = false
+    }
+
+    mutating func end(cancel: Bool) -> StreamControl? {
+        guard recording, let id = activeTurnID else { return nil }
+        recording = false
+        if cancel { stop() }
+        return cancel ? .cancelTalk(turnID: id) : .commitTalk(turnID: id)
+    }
+
+    mutating func stop() {
+        activeTurnID = nil
+        recording = false
+        acceptsPlayback = false
+    }
+
+    // PCM frames have no ID. Both Mac pipelines send a tagged status before
+    // audio, providing a FIFO boundary even on a very short press.
+    mutating func acknowledge(_ id: UUID) {
+        if !recording, activeTurnID == id { acceptsPlayback = true }
+    }
+
+    mutating func interrupt(turnID: UUID?) -> Interruption {
+        guard let turnID else { return .playbackOnly }
+        guard turnID == activeTurnID else { return .ignore }
+        stop()
+        return .finish
+    }
+}
+
 public enum StreamEvent: Codable, Equatable, Sendable {
     case pong
     case ready(model: String, realtimeEnabled: Bool, localVoiceEnabled: Bool = false)
@@ -180,7 +222,7 @@ public enum StreamEvent: Codable, Equatable, Sendable {
     case turnDone(turnID: UUID, feedback: Feedback)
     case pending(id: UUID, summary: String)
     case phoneScene(name: String)
-    case interrupted
+    case interrupted(turnID: UUID? = nil)
     case error(message: String)
 
     private enum CodingKeys: String, CodingKey {
@@ -211,7 +253,7 @@ public enum StreamEvent: Codable, Equatable, Sendable {
         case turnID, delta
     }
 
-    private enum AssistantAudioDoneCodingKeys: String, CodingKey {
+    private enum TurnIDCodingKeys: String, CodingKey {
         case turnID
     }
 
@@ -264,7 +306,7 @@ public enum StreamEvent: Codable, Equatable, Sendable {
                 delta: try nested.decode(String.self, forKey: .delta)
             )
         case .assistantAudioDone:
-            let nested = try container.nestedContainer(keyedBy: AssistantAudioDoneCodingKeys.self, forKey: .assistantAudioDone)
+            let nested = try container.nestedContainer(keyedBy: TurnIDCodingKeys.self, forKey: .assistantAudioDone)
             self = .assistantAudioDone(turnID: try nested.decode(UUID.self, forKey: .turnID))
         case .toolStatus:
             let nested = try container.nestedContainer(keyedBy: ToolStatusCodingKeys.self, forKey: .toolStatus)
@@ -291,8 +333,8 @@ public enum StreamEvent: Codable, Equatable, Sendable {
             let nested = try container.nestedContainer(keyedBy: PhoneSceneCodingKeys.self, forKey: .phoneScene)
             self = .phoneScene(name: try nested.decode(String.self, forKey: .name))
         case .interrupted:
-            _ = try container.nestedContainer(keyedBy: EmptyCodingKeys.self, forKey: .interrupted)
-            self = .interrupted
+            let nested = try container.nestedContainer(keyedBy: TurnIDCodingKeys.self, forKey: .interrupted)
+            self = .interrupted(turnID: try nested.decodeIfPresent(UUID.self, forKey: .turnID))
         case .error:
             let nested = try container.nestedContainer(keyedBy: ErrorCodingKeys.self, forKey: .error)
             self = .error(message: try nested.decode(String.self, forKey: .message))
@@ -319,7 +361,7 @@ public enum StreamEvent: Codable, Equatable, Sendable {
             try nested.encode(turnID, forKey: .turnID)
             try nested.encode(delta, forKey: .delta)
         case .assistantAudioDone(let turnID):
-            var nested = container.nestedContainer(keyedBy: AssistantAudioDoneCodingKeys.self, forKey: .assistantAudioDone)
+            var nested = container.nestedContainer(keyedBy: TurnIDCodingKeys.self, forKey: .assistantAudioDone)
             try nested.encode(turnID, forKey: .turnID)
         case .toolStatus(let turnID, let label, let activity, let completed, let observing):
             var nested = container.nestedContainer(keyedBy: ToolStatusCodingKeys.self, forKey: .toolStatus)
@@ -339,8 +381,9 @@ public enum StreamEvent: Codable, Equatable, Sendable {
         case .phoneScene(let name):
             var nested = container.nestedContainer(keyedBy: PhoneSceneCodingKeys.self, forKey: .phoneScene)
             try nested.encode(name, forKey: .name)
-        case .interrupted:
-            _ = container.nestedContainer(keyedBy: EmptyCodingKeys.self, forKey: .interrupted)
+        case .interrupted(let turnID):
+            var nested = container.nestedContainer(keyedBy: TurnIDCodingKeys.self, forKey: .interrupted)
+            try nested.encodeIfPresent(turnID, forKey: .turnID)
         case .error(let message):
             var nested = container.nestedContainer(keyedBy: ErrorCodingKeys.self, forKey: .error)
             try nested.encode(message, forKey: .message)

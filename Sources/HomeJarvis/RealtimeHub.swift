@@ -20,6 +20,9 @@ final class RealtimeHub {
     private var activeTurnID: UUID?
     private var activeTurnSourceLink: ObjectIdentifier?
     private var lastAudioTurnID: UUID?
+    private var pendingInputTurns = [UUID]()
+    private var lastAudioItemID: String?
+    private var toolTask: Task<Void, Never>?
     private var turnUserTranscript = [UUID: String]()
     private var turnAssistantTranscript = [UUID: String]()
     private var turnActions = [UUID: [String]]()
@@ -109,6 +112,10 @@ final class RealtimeHub {
             responseInFlight = false
             activeTurnID = nil
             lastAudioTurnID = nil
+            pendingInputTurns.removeAll()
+            lastAudioItemID = nil
+            toolTask?.cancel()
+            toolTask = nil
             clearContext()
             session?.disconnect()
             session = nil
@@ -151,6 +158,11 @@ final class RealtimeHub {
 
     func stopAll() {
         localVoicePipeline.stopAll()
+        toolTask?.cancel()
+        toolTask = nil
+        pendingInputTurns.removeAll()
+        lastAudioTurnID = nil
+        lastAudioItemID = nil
         prewarmTask?.cancel()
         prewarmTask = nil
         slowTask?.cancel()
@@ -506,10 +518,11 @@ final class RealtimeHub {
     }
 
     private func flushPendingAudioIfConnected() async {
-        guard let session, session.isConnected, !pendingAudioFrames.isEmpty else { return }
+        guard let turnID = activeTurnID, let session, session.isConnected, !pendingAudioFrames.isEmpty else { return }
         let queued = pendingAudioFrames
         pendingAudioFrames.removeAll()
         for chunk in queued {
+            guard activeTurnID == turnID else { return }
             audioBuffered = true
             try? await session.appendAudio(chunk)
         }
@@ -523,15 +536,17 @@ final class RealtimeHub {
             }
             return
         }
-        guard activeTurnID != nil else { return }
+        guard let turnID = activeTurnID, activeTurnSourceLink == link.id else { return }
         if let session, session.isConnected {
             if !pendingAudioFrames.isEmpty {
                 await flushPendingAudioIfConnected()
             }
             do {
+                guard activeTurnID == turnID else { return }
                 audioBuffered = true
                 try await session.appendAudio(pcm)
             } catch {
+                guard activeTurnID == turnID else { return }
                 link.send(.error(message: error.localizedDescription))
             }
         } else {
@@ -553,7 +568,7 @@ final class RealtimeHub {
 
         case .startTalk(let turnID):
             if !isRealtimeReady && isLocalVoiceReady {
-                if responseInFlight || slowTask != nil {
+                if activeTurnID != nil || responseInFlight || slowTask != nil {
                     await interruptCurrentTurn(notifyLinks: true)
                 }
                 localVoicePipeline.startTalk(turnID: turnID, link: link) { [weak self] event in
@@ -561,12 +576,11 @@ final class RealtimeHub {
                 }
                 return
             }
-            if responseInFlight || slowTask != nil || localVoicePipeline.isActive {
+            if activeTurnID != nil || responseInFlight || slowTask != nil || localVoicePipeline.isActive {
                 await interruptCurrentTurn(notifyLinks: true)
             }
             activeTurnID = turnID
             activeTurnSourceLink = link.id
-            lastAudioTurnID = turnID
             audioBuffered = false
             pendingAudioFrames.removeAll()
             turnUserTranscript[turnID] = ""
@@ -604,15 +618,21 @@ final class RealtimeHub {
             link.send(.toolStatus(turnID: turnID, label: "我想想…", activity: .thinking, completed: false, observing: nil))
             do {
                 let s = try await ensureSession()
+                guard activeTurnID == turnID else { return }
                 if !pendingAudioFrames.isEmpty {
                     let queued = pendingAudioFrames
                     pendingAudioFrames.removeAll()
                     for chunk in queued {
+                        guard activeTurnID == turnID else { return }
                         try await s.appendAudio(chunk)
                     }
                 }
+                guard activeTurnID == turnID else { return }
+                pendingInputTurns.append(turnID)
                 try await s.commitAudioAndCreateResponse()
             } catch {
+                pendingInputTurns.removeAll { $0 == turnID }
+                guard activeTurnID == turnID else { return }
                 responseInFlight = false
                 pendingAudioFrames.removeAll()
                 link.send(.error(message: error.localizedDescription))
@@ -628,10 +648,10 @@ final class RealtimeHub {
             audioBuffered = false
             pendingAudioFrames.removeAll()
             activeTurnID = nil
-            try? await session?.clearAudioBuffer()
             let feedback = Feedback("已取消收音", warning: true)
             controller?.finishRealtimeTurn(id: turnID, feedback: feedback, fromPhone: true)
             link.send(.turnDone(turnID: turnID, feedback: feedback))
+            try? await session?.clearAudioBuffer()
 
         case .interrupt:
             await interruptCurrentTurn(notifyLinks: true)
@@ -642,7 +662,7 @@ final class RealtimeHub {
                 link.send(.error(message: "请输入 1 到 240 字以内的指令"))
                 return
             }
-            if responseInFlight || slowTask != nil || localVoicePipeline.isActive {
+            if activeTurnID != nil || responseInFlight || slowTask != nil || localVoicePipeline.isActive {
                 await interruptCurrentTurn(notifyLinks: true)
             }
             activeTurnID = turnID
@@ -658,8 +678,10 @@ final class RealtimeHub {
                 link.send(.toolStatus(turnID: turnID, label: "我想想…", activity: .thinking, completed: false, observing: nil))
                 do {
                     let s = try await ensureSession()
+                    guard activeTurnID == turnID else { return }
                     try await s.sendUserText(trimmed, createResponse: true)
                 } catch {
+                    guard activeTurnID == turnID else { return }
                     responseInFlight = false
                     removeTurnCache(for: turnID)
                     // Fallback seamlessly to existing CloudBrain / local pipeline on Realtime error.
@@ -688,7 +710,8 @@ final class RealtimeHub {
 
     private func runFallbackTextTurn(turnID: UUID, text: String, link: RealtimeLink, finishRealtimeTurn: Bool) async {
         guard let controller else { return }
-        let reply = await controller.handle(.text(text), progress: { update in
+        let reply = await controller.handle(.text(text), progress: { [weak self] update in
+            guard self?.activeTurnID == turnID else { return }
             link.send(.toolStatus(
                 turnID: turnID,
                 label: update.message,
@@ -697,13 +720,14 @@ final class RealtimeHub {
                 observing: update.observing
             ))
         })
+        guard activeTurnID == turnID else { return }
         if let pendingID = reply.pending {
             link.send(.pending(id: pendingID, summary: reply.answer ?? reply.message))
         }
         if let scene = reply.phoneScene {
             link.send(.phoneScene(name: scene))
         }
-        if activeTurnID == turnID { activeTurnID = nil }
+        activeTurnID = nil
         if finishRealtimeTurn {
             controller.finishRealtimeTurn(id: turnID, feedback: reply, fromPhone: true)
         }
@@ -711,6 +735,16 @@ final class RealtimeHub {
     }
 
     func interruptCurrentTurn(notifyLinks: Bool) async {
+        // Retire the old turn before any network await can admit a new one.
+        let interruptedID = localVoicePipeline.activeTurnID ?? activeTurnID
+        let clearAudio = audioBuffered
+        let cancelResponse = responseInFlight
+        audioBuffered = false
+        responseInFlight = false
+        lastAudioTurnID = nil
+        lastAudioItemID = nil
+        toolTask?.cancel()
+        toolTask = nil
         if localVoicePipeline.isActive {
             localVoicePipeline.interrupt(notifyLinks: false) { _ in }
         }
@@ -718,24 +752,19 @@ final class RealtimeHub {
         slowTask?.cancel()
         slowTask = nil
         pendingAudioFrames.removeAll()
-        if audioBuffered {
-            audioBuffered = false
-            try? await session?.clearAudioBuffer()
-        }
-        if responseInFlight {
-            responseInFlight = false
-            try? await session?.cancelResponse()
-        }
         if let turnID = activeTurnID {
             let partial = turnAssistantTranscript[turnID] ?? ""
             let fb = Feedback(partial.isEmpty ? "已打断" : partial, answer: partial.isEmpty ? "已打断" : partial, warning: true)
             controller?.finishRealtimeTurn(id: turnID, feedback: fb, fromPhone: true)
             activeTurnID = nil
+            removeTurnCache(for: turnID)
         }
         controller?.interrupt()
         if notifyLinks {
-            broadcast(.interrupted)
+            broadcast(.interrupted(turnID: interruptedID))
         }
+        if cancelResponse { try? await session?.cancelResponse() }
+        if clearAudio { try? await session?.clearAudioBuffer() }
     }
 
     // MARK: - Realtime Server Events
@@ -745,15 +774,23 @@ final class RealtimeHub {
         case .sessionCreated, .sessionUpdated, .responseCreated:
             break
 
-        case .inputAudioTranscriptionDelta(_, let delta):
-            guard let turnID = lastAudioTurnID ?? activeTurnID, !delta.isEmpty else { return }
+        case .inputAudioCommitted(let itemID):
+            // Commit acknowledgements are FIFO; ASR deltas/completions are not.
+            guard !pendingInputTurns.isEmpty else { return }
+            let id = pendingInputTurns.removeFirst()
+            guard turnUserTranscript[id] != nil else { return }
+            lastAudioTurnID = id
+            lastAudioItemID = itemID
+
+        case .inputAudioTranscriptionDelta(let itemID, let delta):
+            guard let turnID = lastAudioTurnID, itemID == lastAudioItemID, !delta.isEmpty else { return }
             let combined = (turnUserTranscript[turnID] ?? "") + delta
             turnUserTranscript[turnID] = combined
             controller?.updateRealtimeUserTranscript(id: turnID, text: combined)
             broadcast(.userTranscript(turnID: turnID, text: combined, isFinal: false))
 
-        case .inputAudioTranscriptionCompleted(_, let transcript):
-            guard let turnID = lastAudioTurnID ?? activeTurnID, !transcript.isEmpty else { return }
+        case .inputAudioTranscriptionCompleted(let itemID, let transcript):
+            guard let turnID = lastAudioTurnID, itemID == lastAudioItemID, !transcript.isEmpty else { return }
             turnUserTranscript[turnID] = transcript
             session?.updateSummaryUser(turnID: turnID, user: transcript)
             controller?.updateRealtimeUserTranscript(id: turnID, text: transcript)
@@ -791,15 +828,12 @@ final class RealtimeHub {
                 // Cancelled events belong to an interrupted response — never clobber a newly started turn.
                 return
             }
-            guard let turnID = activeTurnID else {
-                responseInFlight = false
-                return
-            }
+            guard let turnID = activeTurnID, responseInFlight else { return }
             if let usage {
                 turnUsage[turnID, default: []].append(usage)
             }
             if !calls.isEmpty {
-                Task { @MainActor [weak self] in
+                toolTask = Task { @MainActor [weak self] in
                     await self?.executeToolCalls(calls, for: turnID)
                 }
                 return
@@ -807,10 +841,13 @@ final class RealtimeHub {
             responseInFlight = false
             finalizeTurn(turnID: turnID)
 
-        case .error(_, let message):
+        case .error(let code, let message):
+            // A previous response may have finished just before our cancel reached the server.
+            guard code != "response_cancel_not_active" else { return }
             responseInFlight = false
             broadcast(.error(message: message))
             if let turnID = activeTurnID {
+                pendingInputTurns.removeAll { $0 == turnID }
                 let fb = Feedback(message, answer: message, provider: model.label, warning: true)
                 controller?.finishRealtimeTurn(id: turnID, feedback: fb, fromPhone: true)
                 broadcast(.turnDone(turnID: turnID, feedback: fb))
@@ -818,6 +855,9 @@ final class RealtimeHub {
             }
 
         case .disconnected(let reason):
+            pendingInputTurns.removeAll()
+            lastAudioTurnID = nil
+            lastAudioItemID = nil
             responseInFlight = false
             if let turnID = activeTurnID {
                 let msg = "实时语音连接中断" + (reason.map { "：\($0)" } ?? "")
@@ -899,8 +939,10 @@ final class RealtimeHub {
         guard activeTurnID == turnID else { return }
         do {
             let s = try await ensureSession()
+            guard activeTurnID == turnID, !Task.isCancelled else { return }
             try await s.submitFunctionCallOutputs(outputs, createResponse: true)
         } catch {
+            guard activeTurnID == turnID, !Task.isCancelled else { return }
             responseInFlight = false
             let fb = Feedback(error.localizedDescription, answer: error.localizedDescription, provider: model.label, warning: true)
             controller?.finishRealtimeTurn(id: turnID, feedback: fb, fromPhone: true)
@@ -1050,6 +1092,7 @@ final class RealtimeHub {
     }
 
     private func emitToolStatus(turnID: UUID, label: String, activity: JarvisActivity, completed: Bool, observing: String? = nil) {
+        guard !Task.isCancelled else { return }
         if completed {
             if turnActions[turnID]?.last != label {
                 turnActions[turnID, default: []].append(label)
@@ -1303,20 +1346,19 @@ final class RealtimeHub {
 
         slowTask = Task { @MainActor [weak self] in
             guard let self, let controller = self.controller else { return }
+            defer { if self.slowTaskToken == token { self.slowTask = nil } }
             do {
                 let outcome = try await controller.runSlowDesktopTask(task: taskName, argument: argument) { [weak self] label, activity, completed, observing in
                     guard let self, self.slowTaskToken == token else { return }
                     self.emitToolStatus(turnID: turnID, label: label, activity: activity, completed: completed, observing: observing)
                 }
                 guard self.slowTaskToken == token, !Task.isCancelled else { return }
-                self.slowTask = nil
                 self.emitToolStatus(turnID: turnID, label: outcome, activity: .acting, completed: true)
                 await self.injectSlowTaskResult(outcome, isError: false)
             } catch is CancellationError {
                 return
             } catch {
                 guard self.slowTaskToken == token else { return }
-                self.slowTask = nil
                 let errText = error.localizedDescription
                 self.emitToolStatus(turnID: turnID, label: errText, activity: .acting, completed: true)
                 await self.injectSlowTaskResult(errText, isError: true)
@@ -1338,7 +1380,7 @@ final class RealtimeHub {
         for _ in 0..<40 where responseInFlight {
             try? await Task.sleep(for: .milliseconds(100))
         }
-        guard !responseInFlight else { return }
+        guard !responseInFlight, activeTurnID == nil, !localVoicePipeline.isActive, !Task.isCancelled else { return }
         let reportTurnID = UUID()
         activeTurnID = reportTurnID
         turnUserTranscript[reportTurnID] = isError ? "后台任务未完成" : "后台任务已完成"
@@ -1352,8 +1394,10 @@ final class RealtimeHub {
             : "【系统通知】刚才的后台桌面任务已完成：\(outcome)。请用一句简短自然的中文向用户播报结果。"
         do {
             let s = try await ensureSession()
+            guard activeTurnID == reportTurnID else { return }
             try await s.sendUserText(prompt, createResponse: true)
         } catch {
+            guard activeTurnID == reportTurnID else { return }
             responseInFlight = false
             let fb = Feedback(outcome, answer: outcome, provider: model.label, warning: isError)
             controller?.finishRealtimeTurn(id: reportTurnID, feedback: fb, fromPhone: true)

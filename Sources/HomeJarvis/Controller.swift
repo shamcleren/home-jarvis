@@ -95,9 +95,11 @@ final class Controller {
     private let audio: AudioHandler
 
     init(
+        hub: HomeHub? = HomeSettings.load(),
         media: @escaping Media.Handler = Media.perform,
         audio: @escaping AudioHandler = SystemAudio.perform
     ) {
+        self.hub = hub
         self.media = media
         self.audio = audio
     }
@@ -501,7 +503,7 @@ final class Controller {
     var bindings = HomeSettings.bindings() {
         didSet { realtimeHub.refreshSessionConfig() }
     }
-    var hub:HomeHub? = HomeSettings.load()
+    var hub:HomeHub?
     enum Approval {
         case desktop(Desktop.Proposal)
         case home(HomeApproval)
@@ -718,9 +720,12 @@ final class Controller {
         case .cancel: beginHistoryTurn("取消这一步")
         case nil: beginHistoryTurn(String(text.prefix(240)))
         }
+        let historyTurnID = history.turns.last?.id
         busy = true
         defer {
-            if history.turns.last?.stage != nil { history.update(Feedback("已停止",warning:true)) }
+            if history.turns.last?.id == historyTurnID, history.turns.last?.stage != nil {
+                history.update(Feedback("已停止",warning:true))
+            }
             if CommandLine.arguments.contains("--device-status") {
                 CloudSetup.metrics(frames:watch.frames,changes:watch.changes)
             }
@@ -783,6 +788,7 @@ final class Controller {
         defer { pulse.cancel() }
         if brain == nil && (compatibleBrain == nil || shortcut) { reportStep("我来看看…") }
         func reply(_ answer: String, warning: Bool = false) -> Feedback {
+            guard generation == session else { return Feedback("已停止", warning:true) }
             let details = ([answer] + actions).joined(separator: "\n")
             status = receipt + details
             let response = Feedback(status,pending:pending?.id,transcript:transcript,confidence:confidence,

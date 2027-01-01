@@ -21,13 +21,17 @@ final class VoiceEngine: @unchecked Sendable {
     private var configuring = false
     private var foreground = false
 
-    // Gate & playback state protected by `lock`
+    // Only the player node and its counters share this fence. Never wait
+    // behind the audioQueue backlog to silence an already scheduled stream.
+    private let playback = PlaybackGeneration()
+    private var playerActive = false
+    private var pendingPlaybackBuffers = 0
+    private var serverAudioDone = false
+
+    // Capture gate & callback state protected by `lock`
     private var capturing = false
     private var muted = false
-    private var pendingPlaybackBuffers = 0
-    private var playbackEpoch: UInt64 = 0
     private var speaking = false
-    private var serverAudioDone = false
     private var residualPCM = Data()
     private var lastLevelDispatch: ContinuousClock.Instant = .now - .seconds(1)
 
@@ -69,13 +73,8 @@ final class VoiceEngine: @unchecked Sendable {
     }
 
     func setMuted(_ isMuted: Bool) {
-        let shouldStop = lock.withLock { () -> Bool in
-            self.muted = isMuted
-            return isMuted && self.speaking
-        }
-        if shouldStop {
-            interruptPlayback()
-        }
+        lock.withLock { muted = isMuted }
+        if isMuted { interruptPlayback() }
     }
 
     /// Pre-warms AVAudioSession + AVAudioEngine on `audioQueue` when the app enters foreground.
@@ -93,15 +92,10 @@ final class VoiceEngine: @unchecked Sendable {
             foreground = false
             capturing = false
             residualPCM.removeAll(keepingCapacity: false)
-            playbackEpoch &+= 1
-            pendingPlaybackBuffers = 0
-            serverAudioDone = false
         }
-        notifySpeaking(false)
-        notifyLevel(0, force: true)
+        interruptPlayback()
         audioQueue.async { [weak self] in
             guard let self else { return }
-            self.playerNode.stop()
             if self.tapInstalled {
                 self.engine.inputNode.removeTap(onBus: 0)
                 self.tapInstalled = false
@@ -115,16 +109,12 @@ final class VoiceEngine: @unchecked Sendable {
         }
     }
 
-    /// Opens the capture gate atomically (<1 ms) and immediately interrupts any ongoing playback.
+    /// The press handler has already interrupted playback before opening this gate.
     func startCapture() {
-        let (needInterrupt, needStart) = lock.withLock { () -> (Bool, Bool) in
-            let wasPlaying = self.speaking || self.pendingPlaybackBuffers > 0
+        let needStart = lock.withLock {
             self.residualPCM.removeAll(keepingCapacity: true)
             self.capturing = true
-            return (wasPlaying, !self.warmed)
-        }
-        if needInterrupt {
-            interruptPlayback()
+            return !self.warmed
         }
         audioQueue.async { [weak self] in
             guard let self else { return }
@@ -152,31 +142,27 @@ final class VoiceEngine: @unchecked Sendable {
 
     /// Immediately stops local playback and discards queued buffers (zero network wait).
     func interruptPlayback() {
-        lock.withLock {
-            playbackEpoch &+= 1
+        playback.interrupt {
             pendingPlaybackBuffers = 0
             serverAudioDone = false
-        }
-        notifySpeaking(false)
-        notifyLevel(0, force: true)
-        audioQueue.async { [weak self] in
-            guard let self else { return }
-            if self.playerAttached {
-                self.playerNode.stop()
-                self.playerNode.reset()
+            if playerActive {
+                playerNode.stop()
+                playerNode.reset()
+                playerActive = false
             }
+            notifySpeaking(false)
+            notifyLevel(0, force: true)
         }
     }
 
     /// Marks that the server finished sending downlink audio for the current turn.
     func markPlaybackStreamDone() {
-        let finishedNow = lock.withLock { () -> Bool in
+        playback.withCurrent { _ in
             serverAudioDone = true
-            return pendingPlaybackBuffers == 0
-        }
-        if finishedNow {
-            notifySpeaking(false)
-            notifyLevel(0, force: true)
+            if pendingPlaybackBuffers == 0 {
+                notifySpeaking(false)
+                notifyLevel(0, force: true)
+            }
         }
     }
 
@@ -184,23 +170,17 @@ final class VoiceEngine: @unchecked Sendable {
     func enqueuePlayback(_ pcm: Data) {
         let sampleCount = pcm.count / 2
         guard sampleCount > 0 else { return }
-        let (isMuted, isCapturing, epoch) = lock.withLock { (muted, capturing, playbackEpoch) }
-        guard !isMuted, !isCapturing else { return }
-
-        lock.withLock {
-            guard self.playbackEpoch == epoch else { return }
-            self.serverAudioDone = false
-            self.pendingPlaybackBuffers += 1
+        let reserved = playback.withCurrent { epoch -> UInt64? in
+            guard lock.withLock({ !muted && !capturing }) else { return nil }
+            serverAudioDone = false
+            pendingPlaybackBuffers += 1
+            notifySpeaking(true)
+            return epoch
         }
-        notifySpeaking(true)
+        guard let epoch = reserved else { return }
 
         audioQueue.async { [weak self] in
-            guard let self else { return }
-            let stillValid = self.lock.withLock { self.playbackEpoch == epoch && !self.muted && !self.capturing }
-            guard stillValid else {
-                self.decrementPending(epoch: epoch)
-                return
-            }
+            guard let self, self.playback.current == epoch else { return }
 
             guard let buffer = AVAudioPCMBuffer(pcmFormat: self.outputFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
                   let dst = buffer.floatChannelData?[0] else {
@@ -220,8 +200,6 @@ final class VoiceEngine: @unchecked Sendable {
                 }
             }
             let rms = sqrt(sumSquares / Float(sampleCount))
-            self.notifyLevel(min(1.0, rms * 4.2), force: false)
-
             if !self.warmed || !self.engine.isRunning {
                 self.configureAndStartOnAudioQueue(rebuildTap: false)
             }
@@ -229,24 +207,26 @@ final class VoiceEngine: @unchecked Sendable {
                 self.decrementPending(epoch: epoch)
                 return
             }
-            if !self.playerNode.isPlaying {
-                self.playerNode.play()
-            }
-            self.playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                self?.decrementPending(epoch: epoch)
+            // Conversion and hardware setup may have overlapped an interrupt.
+            self.playback.ifCurrent(epoch) {
+                self.notifyLevel(min(1.0, rms * 4.2), force: false)
+                if !self.playerNode.isPlaying { self.playerNode.play() }
+                self.playerActive = true
+                self.playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                    // stop() can fire completions synchronously. Never re-enter the fence from one.
+                    self?.audioQueue.async { [weak self] in self?.decrementPending(epoch: epoch) }
+                }
             }
         }
     }
 
     private func decrementPending(epoch: UInt64) {
-        let done = lock.withLock { () -> Bool in
-            guard self.playbackEpoch == epoch else { return false }
-            self.pendingPlaybackBuffers = max(0, self.pendingPlaybackBuffers - 1)
-            return self.pendingPlaybackBuffers == 0 && self.serverAudioDone
-        }
-        if done {
-            notifySpeaking(false)
-            notifyLevel(0, force: true)
+        playback.ifCurrent(epoch) {
+            pendingPlaybackBuffers -= 1
+            if pendingPlaybackBuffers == 0 && serverAudioDone {
+                notifySpeaking(false)
+                notifyLevel(0, force: true)
+            }
         }
     }
 
@@ -379,7 +359,10 @@ final class VoiceEngine: @unchecked Sendable {
             return speakingHandler
         }
         guard let handler else { return }
-        Task { @MainActor in handler(isSpeaking) }
+        Task { @MainActor [weak self] in
+            guard let self, self.lock.withLock({ self.speaking == isSpeaking }) else { return }
+            handler(isSpeaking)
+        }
     }
 
     private func handleInterruption(_ notification: Notification) {
@@ -416,7 +399,7 @@ final class VoiceEngine: @unchecked Sendable {
         guard shouldRebuild else { return }
         audioQueue.async { [weak self] in
             guard let self else { return }
-            self.playerNode.stop()
+            self.interruptPlayback()
             if self.engine.isRunning { self.engine.stop() }
             self.configureAndStartOnAudioQueue(rebuildTap: true)
         }

@@ -1,5 +1,31 @@
 import AVFoundation
 
+/// Serializes the final player operation with stop/reset, not PCM conversion
+/// or engine startup. A queued buffer retains its original generation.
+final class PlaybackGeneration: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    var current: UInt64 { withCurrent { $0 } }
+
+    func withCurrent<T>(_ action: (UInt64) -> T) -> T {
+        lock.withLock { action(generation) }
+    }
+
+    func ifCurrent(_ token: UInt64, _ action: () -> Void) {
+        withCurrent { current in
+            if current == token { action() }
+        }
+    }
+
+    func interrupt(_ stop: () -> Void) {
+        lock.withLock {
+            generation &+= 1
+            stop()
+        }
+    }
+}
+
 // The audio tap is the sole writer. The UI drains complete PCM chunks under the same lock.
 public final class AudioClip: @unchecked Sendable {
     private let lock = NSLock()
