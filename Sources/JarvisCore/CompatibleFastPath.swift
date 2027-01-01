@@ -1,5 +1,82 @@
 import Foundation
 
+/// Shared deterministic normalizer for Mandarin spoken disfluencies and high-frequency Whisper ASR homophones.
+///
+/// Used ONLY for intent detection and target resolution; original transcripts are preserved verbatim for audit logs.
+public enum SpokenChineseNormalizer {
+    private static let literalProtectionMarkers = [
+        "他说", "她说", "刚才说", "刚说", "转述", "引用", "翻译",
+        "「", "」", "“", "”", "\""
+    ]
+
+    private static let stutterReplacements: [(String, String)] = [
+        ("帮我把我把", "帮我把"),
+        ("给我把我把", "给我把"),
+        ("替我把我把", "替我把"),
+        ("你把我把", "你把"),
+        ("把我把", "把"),
+        ("把你把", "把"),
+        ("把把", "把"),
+        ("将将", "将"),
+        ("帮我帮我", "帮我"),
+        ("给我给我", "给我"),
+        ("替我替我", "替我"),
+        ("请你请你", "请你")
+    ]
+
+    private static let homophoneReplacements: [(String, String)] = [
+        ("流染器", "浏览器"),
+        ("留览器", "浏览器"),
+        ("刘览器", "浏览器"),
+        ("流览器", "浏览器"),
+        ("柳览器", "浏览器"),
+        ("溜览器", "浏览器"),
+        ("确定宽了吗", "确定关了吗"),
+        ("确定宽了没", "确定关了没"),
+        ("确定宽着吗", "确定关着吗"),
+        ("确认宽了吗", "确认关了吗"),
+        ("确认宽了没", "确认关了没")
+    ]
+
+    private static let regexRules: [(NSRegularExpression, String)] = {
+        let specs: [(String, String)] = [
+            // Spoken filler "把那个<fixture>关了" / "把这个<fixture>打开" -> "把<fixture>关了"
+            (#"把(?:那个|这个|那盏|这盏)(?=[^，,。？！?!]{1,16}(?:灯|开关|关|开|调))"#, "把"),
+            // Whisper homophone "灯头关掉/灯偷关了/灯兜关" -> "灯都关掉/灯都关了/灯都关"
+            // Note: "床头灯/台灯/门头灯" has "头灯" (NOT "灯头"), so it is never altered.
+            (#"灯[头偷兜](?=(?:全|全部|一起|一块|一并|一下|都)?(?:关|开|熄|灭|亮|调))"#, "灯都"),
+            // Whisper homophone "宽了(吗/没)" / "宽掉" in explicit lighting/room context (never alters "宽带/宽度/宽敞").
+            (#"((?:灯|开关|卧室|主卧|客厅|厨房|房间|全屋)[^，,。？！?!]{0,4})宽了(吗|没)"#, "$1关了$2"),
+            (#"((?:灯|开关|卧室|主卧|客厅|厨房|房间|全屋)[^，,。？！?!]{0,4})宽(掉|上)"#, "$1关$2")
+        ]
+        return specs.compactMap { pattern, template in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, template)
+        }
+    }()
+
+    public static func normalize(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        if literalProtectionMarkers.contains(where: trimmed.contains) {
+            return trimmed
+        }
+
+        var text = trimmed
+        for (source, target) in stutterReplacements where text.contains(source) {
+            text = text.replacingOccurrences(of: source, with: target)
+        }
+        for (source, target) in homophoneReplacements where text.contains(source) {
+            text = text.replacingOccurrences(of: source, with: target)
+        }
+        for (regex, template) in regexRules {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+        }
+        return text
+    }
+}
+
 /// Ultra-conservative deterministic fast path for compatible-mode local voice turns.
 ///
 /// Only handles two strictly safe, single-intent classes without touching the 7B LLM:
@@ -320,21 +397,26 @@ public enum CompatibleFastPath {
               !trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
             return nil
         }
-        // Hard anti-accidental-write gate: never trigger on negations, quotes, hypotheticals, or retractions.
-        guard !ExecutionPolicy.isWriteSuppressedByUtterance(trimmed) else { return nil }
-        if quoteOrHypotheticalMarkers.contains(where: trimmed.contains) { return nil }
-        if negationOrCompoundMarkers.contains(where: trimmed.contains) { return nil }
-        if trimmed.contains("取消") || trimmed.contains("？") || trimmed.contains("?") { return nil }
+        let normalizedSentence = SpokenChineseNormalizer.normalize(trimmed)
+        // Hard anti-accidental-write gate on BOTH raw and normalized text:
+        // never trigger on negations, quotes, hypotheticals, retractions, or questions.
+        for candidateText in [trimmed, normalizedSentence] {
+            guard !ExecutionPolicy.isWriteSuppressedByUtterance(candidateText) else { return nil }
+            if quoteOrHypotheticalMarkers.contains(where: candidateText.contains) { return nil }
+            if negationOrCompoundMarkers.contains(where: candidateText.contains) { return nil }
+            if candidateText.contains("取消") || candidateText.contains("？") || candidateText.contains("?") { return nil }
+            if statusSuffixes.contains(where: { $0 != "的状态" && $0 != "状态" && candidateText.contains($0) }) { return nil }
+        }
 
         // Split on clause separators (whitespace or punctuation) and inspect the trailing imperative clause
         // (e.g. "我看你没有打开啊 你把客厅灯关了" -> "你把客厅灯关了").
-        let rawClauses = trimmed
+        let rawClauses = normalizedSentence
             .components(separatedBy: CharacterSet(charactersIn: " \t\n，,。！!；;"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !rawClauses.isEmpty else { return nil }
 
-        let candidates = rawClauses.count == 1 ? [rawClauses[0]] : [rawClauses.last!, trimmed]
+        let candidates = rawClauses.count == 1 ? [rawClauses[0]] : [rawClauses.last!, normalizedSentence]
         for clause in candidates {
             if let parsed = parseSingleHomeControlClause(
                 clause,
@@ -358,7 +440,8 @@ public enum CompatibleFastPath {
         catalog: HomeCatalog?,
         roomAliases: [String: [String]]
     ) -> DeterministicHomeControl? {
-        var compact = clause.filter { !$0.isWhitespace }
+        var compact = SpokenChineseNormalizer.normalize(clause)
+            .filter { !$0.isWhitespace }
             .trimmingCharacters(in: CharacterSet(charactersIn: "。.!！，,；;"))
         guard !compact.isEmpty else { return nil }
 
@@ -373,6 +456,8 @@ public enum CompatibleFastPath {
                 break
             }
         }
+        // Re-apply stutter cleanup after stripping polite prefixes (e.g. "帮我把我把厨房灯关了" -> "把厨房灯关了").
+        compact = SpokenChineseNormalizer.normalize(compact)
         // Strip trailing modal particles.
         let tailParticles = ["一下吧", "一下啊", "一下", "吧", "啊", "呀", "啦", "呗", "好吗", "谢谢"]
         var strippedTail = true
@@ -392,7 +477,7 @@ public enum CompatibleFastPath {
         var action: Tool?
         var rawTarget: String?
 
-        // Pattern 1: "把<target><verb>" / "将<target><verb>" (e.g. "把客厅灯关了", "把阳台灯打开")
+        // Pattern 1: "把<target><verb>" / "将<target><verb>" (e.g. "把客厅灯关了", "把房间的灯都关掉")
         if compact.hasPrefix("把") || compact.hasPrefix("将") {
             let body = String(compact.dropFirst())
             if let verb = offVerbs.first(where: { body.hasSuffix($0) }) {
@@ -415,11 +500,33 @@ public enum CompatibleFastPath {
             }
         }
 
+        // Pattern 3: "<target><verb>" (e.g. "厨房灯关掉", "卧室的灯都关了")
+        if action == nil {
+            if let verb = offVerbs.first(where: { compact.hasSuffix($0) && $0.count >= 2 }) {
+                action = .homeOff
+                rawTarget = String(compact.dropLast(verb.count))
+            } else if let verb = onVerbs.first(where: { compact.hasSuffix($0) && $0.count >= 2 }) {
+                action = .homeOn
+                rawTarget = String(compact.dropLast(verb.count))
+            }
+        }
+
         guard let resolvedAction = action, var targetName = rawTarget?.trimmingCharacters(in: .whitespacesAndNewlines),
               !targetName.isEmpty else {
             return nil
         }
         if targetName.hasPrefix("一下") { targetName.removeFirst(2) }
+        // Strip pre-verb adverbs left on the tail of "<target>" (e.g. "房间的灯都" -> "房间的灯", "厨房灯全部" -> "厨房灯").
+        let preVerbAdverbs = ["全部都", "全都", "也都", "统统", "一并", "一块", "一起", "全部", "全", "都", "也"]
+        var strippedAdverb = true
+        while strippedAdverb {
+            strippedAdverb = false
+            for adverb in preVerbAdverbs where targetName.hasSuffix(adverb) && targetName.count > adverb.count {
+                targetName.removeLast(adverb.count)
+                strippedAdverb = true
+                break
+            }
+        }
         if targetName.hasSuffix("的") { targetName.removeLast() }
         guard !targetName.isEmpty, targetName.count <= 24 else { return nil }
 
@@ -456,7 +563,14 @@ public enum CompatibleFastPath {
             }
         }
 
-        // Unbound household fixture (e.g. "阳台灯", "书房灯"): only classify as unbound if it clearly names a fixture.
+        // Unbound household fixture (e.g. "阳台灯", "书房灯"): only classify as unbound if it clearly names
+        // a specific qualified fixture (not a bare generic pronoun like "灯" / "那个灯" / "开关").
+        let genericUnqualifiedFixtures: Set<String> = [
+            "灯", "电灯", "灯光", "开关", "那盏灯", "这盏灯", "那个灯", "这个灯", "那灯", "这灯"
+        ]
+        guard !genericUnqualifiedFixtures.contains(normalizedTarget) else {
+            return nil
+        }
         let fixtureEndings = ["灯", "开关", "台灯", "吊灯", "筒灯", "射灯", "吸顶灯", "灯带", "夜灯"]
         guard fixtureEndings.contains(where: { normalizedTarget.hasSuffix($0) }) else {
             return nil
@@ -695,20 +809,25 @@ public enum CompatibleFastPath {
 
 /// Code-level runtime anti-hallucination guardrail for compatible/local LLM turns.
 /// Detects utterances that require real tool execution and blocks fabricated plain-text success/state replies
-/// when `actionsExecuted` is empty.
+/// or unfulfilled promises when `actionsExecuted` is empty.
 public enum CompatibleResponseGuard {
     public enum ActionIntent: Equatable, Sendable {
         case homeStatusQuery
         case homeControl
         case macOpenApp
+        case inspectRequest
     }
 
     private static let nonActionMarkers = [
         "他说", "她说", "刚才说", "刚说", "转述", "引用",
         "如果", "假如", "要是", "万一", "假设",
+        "先别把", "别把", "不要把", "不用把", "不必把",
+        "先别将", "别将", "不要将", "不用将",
+        "先不要", "先不用",
         "别打开", "别关闭", "别关掉", "别开启", "别开", "别关", "别动",
         "不要打开", "不要关闭", "不要关掉", "不要开", "不要关", "不要动",
         "不用打开", "不用关闭", "不用关掉", "不用开", "不用关",
+        "不必开", "不必关", "不想开", "不想关",
         "先别开", "先别关", "先别动", "算了",
         "「", "」", "“", "”", "\""
     ]
@@ -725,46 +844,98 @@ public enum CompatibleResponseGuard {
 
     private static let statusQueryKeywords = [
         "什么情况", "什么状态", "开着吗", "亮着吗", "关着吗", "开了吗", "关了吗", "亮了吗",
-        "开没开", "关没关", "亮没亮", "哪些灯", "哪几盏灯", "有灯开着", "状态怎么样", "查一下"
+        "开没开", "关没关", "亮没亮", "哪些灯", "哪几盏灯", "有灯开着", "状态怎么样", "查一下",
+        "确定关了", "确定开了", "真的关了", "真的开了", "都关了吗", "全关了吗", "还有灯", "还有哪"
+    ]
+
+    private static let inspectRequestTriggers = [
+        "请看", "看我的", "看下我", "看一下我", "看看我", "帮我看", "给我看", "替我看", "看一眼"
+    ]
+
+    private static let advisoryExclusions = [
+        "适合", "建议", "推荐", "天气", "好不好", "怎么样"
+    ]
+
+    private static let honestRefusalMarkers = [
+        "没绑定", "未绑定", "没找到", "未找到", "无法", "不能",
+        "暂不支持", "不支持", "仅支持", "没有安装", "未安装",
+        "请检查", "未执行", "没有执行", "没执行", "没能",
+        "没有权限", "没权限", "需要权限", "去设置"
     ]
 
     private static let fabricatedActionReplyMarkers = [
         "已打开", "已经打开", "打开了", "已为您打开", "帮你打开了", "为你打开",
         "已关闭", "已经关闭", "关上了", "关掉了", "已为您关闭", "帮你关了", "帮你关掉",
         "已调到", "已经调到", "已调暗", "已调亮", "已切换", "已经切换", "已执行", "已经执行",
-        "好的，打开", "好的，已打开", "好的，关", "好的，已经"
+        "好的，打开", "好的，已打开", "好的，关", "好的，已经",
+        "这就帮你", "这就去帮你", "这就给你", "这就为你", "这就替你",
+        "马上帮你", "马上给你", "马上为你", "立刻帮你", "现在帮你", "我去帮你", "我这就去",
+        "正在帮你", "已经帮你", "已经给你", "已经为您", "已帮你", "已给你",
+        "帮你把", "给你把", "为您把", "为你把", "替你把",
+        "好嘞，帮你", "好嘞帮你", "好，帮你关", "好，帮你开", "好的，帮你关", "好的，帮你开"
     ]
+
+    private static let unfulfilledPromiseRegexes: [NSRegularExpression] = {
+        let patterns = [
+            #"(?:这就|马上|立刻|现在|我去|我这就|先去|正在)(?:去)?(?:帮|给|为|替)?(?:你|您)?(?:去)?(?:看|查|关|开|调|找|搜|切|停|播|处理|操作|打开|关闭|关掉|关上|熄灭)"#,
+            #"(?:已经|已)(?:帮|给|为|替)?(?:你|您)?(?:把.{0,16})?(?:打开|关闭|关掉|关上|关了|开了|调到|调暗|调亮|切换|执行|处理|看过|查过|查了|关好|开好)"#,
+            #"(?:帮|给|为|替)(?:你|您)(?:把.{0,16})?(?:打开了|关闭了|关掉了|关上了|关了|开了|关掉|关闭|打开|调好了|切好了|看看|看一下|查一下)"#,
+            #"(?:好的|好嘞|好哒|行|没问题|收到|明白)[，,。！!]*(?:我)?(?:这就|马上|立刻|现在)?(?:去)?(?:帮|给|为|替)?(?:你|您)?(?:把.{0,16})?(?:关|开|看|查|调|切)"#
+        ]
+        return patterns.compactMap { try? NSRegularExpression(pattern: $0) }
+    }()
 
     private static let fabricatedHomeStateMarkers = [
-        "亮着", "开着", "熄着", "关着", "在书房", "在客厅", "在卧室", "看动画片", "看书", "在二楼", "在一楼"
+        "亮着", "开着", "熄着", "关着", "在书房", "在客厅", "在卧室", "看动画片", "看书", "在二楼", "在一楼",
+        "刚才把", "刚才已经"
     ]
 
-    /// Classifies whether the utterance clearly requests a real tool action (home query, home control, or app launch).
-    /// Returns `nil` for pure chitchat, negations, quotes, or hypotheticals.
+    /// Classifies whether the utterance clearly requests a real tool action (home query, home control, app launch, or inspection).
+    /// Applies spoken Chinese ASR normalization while checking negations/retractions on BOTH raw and normalized text.
+    /// Returns `nil` for pure chitchat, negations, cancellations, quotes, or hypotheticals.
     public static func detectActionIntent(_ sentence: String, bindings: [HomeBinding]) -> ActionIntent? {
-        let compact = sentence.filter { !$0.isWhitespace }
+        let rawCompact = sentence.filter { !$0.isWhitespace }
+        guard !rawCompact.isEmpty else { return nil }
+        let normalized = SpokenChineseNormalizer.normalize(sentence)
+        let compact = normalized.filter { !$0.isWhitespace }
         guard !compact.isEmpty else { return nil }
-        if nonActionMarkers.contains(where: compact.contains) { return nil }
+
+        for candidate in [rawCompact, compact] {
+            if nonActionMarkers.contains(where: candidate.contains) { return nil }
+            if candidate.contains("取消") && !candidate.contains("取消静音") { return nil }
+            if ExecutionPolicy.isWriteSuppressedByUtterance(candidate) { return nil }
+        }
 
         let mentionsBound = bindings.contains { !$0.name.isEmpty && compact.contains($0.name) }
         let mentionsHomeWord = mentionsBound || homeTargetKeywords.contains(where: compact.contains)
+        let isQuestion = compact.contains("?") || compact.contains("？")
+        let hasStatusKeyword = statusQueryKeywords.contains(where: compact.contains)
+            || (compact.contains("还有呢") && (mentionsHomeWord || compact.contains("家里") || compact.contains("关了") || compact.contains("开了")))
 
-        // 1. Explicit home control (control verb + home target).
-        if mentionsHomeWord && homeControlVerbs.contains(where: compact.contains) {
-            return .homeControl
-        }
-        // Also catch "把<homeTarget>关了/开了"
-        if mentionsHomeWord && (compact.contains("把") || compact.contains("将")) && (compact.contains("关") || compact.contains("开")) {
-            return .homeControl
-        }
-
-        // 2. Home status query (home/家里 + status question).
-        if (mentionsHomeWord || compact.contains("家里")) && statusQueryKeywords.contains(where: compact.contains) {
+        // 1. Home status query takes priority over control so questions like "把厨房灯关了吗？" or
+        //    "你确定宽了吗?卧室还有呢?" NEVER trigger a write intent.
+        if hasStatusKeyword && (mentionsHomeWord || compact.contains("家里") || compact.contains("确定关了") || compact.contains("都关了吗")) {
             return .homeStatusQuery
         }
 
+        // 2. Explicit home control (control verb + home target, strictly non-question).
+        if !isQuestion && !hasStatusKeyword && mentionsHomeWord {
+            if homeControlVerbs.contains(where: compact.contains) {
+                return .homeControl
+            }
+            // Catch "把<homeTarget>关了/开了" or "<homeTarget>关了/开了"
+            if (compact.contains("把") || compact.contains("将")) && (compact.contains("关") || compact.contains("开")) {
+                return .homeControl
+            }
+            let trailingControlVerbs = ["关掉", "关闭", "关上", "关了", "熄灭", "打开", "开启", "点亮"]
+            let stripped = compact.trimmingCharacters(in: CharacterSet(charactersIn: "。.!！吧啊呀啦呗"))
+            if trailingControlVerbs.contains(where: stripped.hasSuffix) {
+                return .homeControl
+            }
+        }
+
         // 3. Explicit app launch ("打开<app>" / "启动<app>" without home words).
-        if !mentionsHomeWord && (compact.contains("打开") || compact.contains("启动")) {
+        if !isQuestion && !mentionsHomeWord && (compact.contains("打开") || compact.contains("启动")) {
             for app in MacAppCatalog.whitelist {
                 let canonical = app.canonicalName.lowercased().filter { !$0.isWhitespace }
                 let lower = compact.lowercased()
@@ -774,22 +945,51 @@ public enum CompatibleResponseGuard {
             }
         }
 
+        // 4. Explicit screen/visual inspection request (mutes speculative streaming TTS and blocks empty promises).
+        if VisionRouter.isMacScreenInspectIntent(normalized) {
+            return .inspectRequest
+        }
+        if !advisoryExclusions.contains(where: compact.contains),
+           inspectRequestTriggers.contains(where: compact.contains) {
+            return .inspectRequest
+        }
+
         return nil
     }
 
-    /// Returns `true` if the model produced a zero-tool plain-text reply that falsely claims an action succeeded
-    /// or fabricates real-time household/light state without calling any tool.
+    /// Returns `true` ONLY when the model explicitly and honestly states a limitation/refusal/unexecuted status
+    /// WITHOUT making any completion claim or empty action promise.
+    public static func isExplicitHonestRefusal(_ reply: String) -> Bool {
+        let compact = reply.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return false }
+        guard honestRefusalMarkers.contains(where: compact.contains) else { return false }
+        return !containsFabricatedOrPromisePattern(compact)
+    }
+
+    private static func containsFabricatedOrPromisePattern(_ compact: String) -> Bool {
+        if fabricatedActionReplyMarkers.contains(where: compact.contains) {
+            return true
+        }
+        let range = NSRange(compact.startIndex..<compact.endIndex, in: compact)
+        for regex in unfulfilledPromiseRegexes {
+            if regex.firstMatch(in: compact, range: range) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` if the model produced a zero-tool plain-text reply that falsely claims an action succeeded,
+    /// makes an unfulfilled action promise ("好的，这就帮你关/看看"), or fabricates real-time household state.
     public static func isFabricatedReply(_ reply: String, intent: ActionIntent?) -> Bool {
         let compact = reply.filter { !$0.isWhitespace }
         guard !compact.isEmpty else { return false }
 
-        // Explicit honest refusals / clarifications are NOT fabrications.
-        let honestMarkers = ["没绑定", "未绑定", "没找到", "未找到", "无法", "不能", "暂不支持", "仅支持", "没有安装", "未安装", "请检查", "未执行", "没能"]
-        if honestMarkers.contains(where: compact.contains) {
+        if isExplicitHonestRefusal(compact) {
             return false
         }
 
-        if fabricatedActionReplyMarkers.contains(where: compact.contains) {
+        if containsFabricatedOrPromisePattern(compact) {
             return true
         }
         if intent == .homeStatusQuery && fabricatedHomeStateMarkers.contains(where: compact.contains) {
@@ -801,7 +1001,7 @@ public enum CompatibleResponseGuard {
     /// Detects perfunctory non-action acknowledgements (e.g. "好的。") when an action intent got zero tool calls.
     public static func isPerfunctoryAckReply(_ reply: String) -> Bool {
         let compact = reply.filter { !$0.isWhitespace && !$0.isPunctuation }
-        let perfunctory: Set<String> = ["好", "好的", "好哒", "好呀", "没问题", "行", "收到", "明白", "OK", "ok"]
+        let perfunctory: Set<String> = ["好", "好的", "好哒", "好呀", "好嘞", "没问题", "行", "收到", "明白", "OK", "ok"]
         return perfunctory.contains(compact)
     }
 
@@ -815,7 +1015,7 @@ public enum CompatibleResponseGuard {
         return "家里还没找到「\(deviceName)」，目前可以控制的设备有：\(preview)。"
     }
 
-    /// Formats an honest error message when a fabricated zero-tool reply is intercepted at runtime.
+    /// Formats an honest error message when a fabricated zero-tool reply or unexecuted action intent is intercepted at runtime.
     public static func interceptedReply(for intent: ActionIntent?, availableBindings: [HomeBinding]) -> String {
         switch intent {
         case .homeControl:
@@ -824,11 +1024,13 @@ public enum CompatibleResponseGuard {
                 return "刚才没有实际执行设备操作，家里目前还没有已绑定的可控制设备。"
             }
             let preview = usable.prefix(6).joined(separator: "、")
-            return "刚才没有实际执行设备操作，请再明确说一下设备名称（如\(preview)）和开关动作。"
+            return "刚才没有实际执行设备操作，没能确认要操作哪台设备，请再明确说一下房间或设备名称（如\(preview)）和开关动作。"
         case .homeStatusQuery:
             return "刚才没能查到家里的实时设备状态，请确认 Home Assistant 连接后再试一次。"
         case .macOpenApp:
             return "刚才没有实际打开应用，请再明确说一次要打开的应用名称。"
+        case .inspectRequest:
+            return "刚才没有实际查看屏幕或执行操作，如果你是想让我看电脑屏幕，请说「看看电脑屏幕」或具体说明要看的内容。"
         case nil:
             return "刚才没有实际执行这项操作，请再明确说一遍。"
         }

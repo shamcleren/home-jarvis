@@ -127,24 +127,66 @@ public struct VisionRouter: Sendable {
 
     // MARK: - Intent Detection for Explicit Mac Screen Inspection
 
-    private static let screenNouns = [
-        "电脑屏幕", "屏幕", "mac屏幕", "桌面", "画面", "窗口"
+    private static let screenInspectNegationOrQuoteMarkers = [
+        "别看", "不要看", "不用看", "先别看", "别截屏", "不要截屏", "别截图", "不要截图",
+        "算了", "取消", "他说", "她说", "刚才说", "刚说", "转述", "引用",
+        "如果", "假如", "要是", "万一", "「", "」", "“", "”", "\""
+    ]
+
+    private static let strongScreenNouns = [
+        "电脑屏幕", "mac屏幕", "屏幕", "桌面", "画面", "窗口",
+        "浏览器", "标签页", "网页", "网站"
+    ]
+
+    private static let contextScreenNouns = [
+        "电脑", "mac", "应用", "软件", "程序", "页面"
     ]
 
     private static let screenInspectVerbs = [
-        "看看", "看一下", "看下", "帮我看", "读一下", "识别", "什么错", "报什么错",
-        "报错", "在播什么", "播什么", "显示什么", "写了什么", "是什么", "怎么回事", "咋回事"
+        "看看", "看一下", "看下", "请看", "帮我看", "给我看", "替我看", "看一眼",
+        "读一下", "念一下", "识别", "截屏", "截图",
+        "什么错", "报什么错", "报错", "在播什么", "播什么",
+        "显示什么", "写了什么", "开了什么", "开了哪些", "开了那些",
+        "开着什么", "开着哪些", "开着那些", "打开了什么", "打开了哪些", "打开了那些",
+        "什么内容", "什么页面", "什么网站", "怎么回事", "咋回事"
     ]
 
-    /// Detects explicit user requests to inspect the current Mac screen (e.g., error messages or media status).
-    /// Conservative to avoid false triggers on normal home/media/chat utterances.
+    private static let contextInspectTriggers = [
+        "看看", "看一下", "看下", "请看", "帮我看", "给我看", "替我看", "看一眼",
+        "截屏", "截图", "报什么错", "报错", "在播什么", "显示什么", "写了什么",
+        "开了什么", "开了哪些", "开了那些", "开着什么", "开着哪些", "打开了什么", "打开的"
+    ]
+
+    private static let nonScreenSystemMarkers = [
+        "系统状态", "状态怎么样", "磁盘", "硬盘", "内存", "cpu", "重启", "关机", "休眠", "搜一下", "搜索"
+    ]
+
+    /// Detects explicit user requests to inspect the current Mac screen, desktop, windows, or browser tabs.
+    /// Applies spoken Chinese ASR homophone normalization (e.g. "流染器" -> "浏览器") while remaining conservative
+    /// against negations, pure app launches, system health queries, and normal home/media/chat utterances.
     public static func isMacScreenInspectIntent(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 240 else { return false }
-        let lower = trimmed.lowercased()
-        let compact = lower.filter { !$0.isWhitespace }
-        guard screenNouns.contains(where: compact.contains) else { return false }
-        return screenInspectVerbs.contains(where: compact.contains)
+        let normalized = SpokenChineseNormalizer.normalize(trimmed)
+        let compactRaw = trimmed.lowercased().filter { !$0.isWhitespace }
+        let compact = normalized.lowercased().filter { !$0.isWhitespace }
+
+        if screenInspectNegationOrQuoteMarkers.contains(where: { compactRaw.contains($0) || compact.contains($0) }) {
+            return false
+        }
+
+        if strongScreenNouns.contains(where: compact.contains) {
+            return screenInspectVerbs.contains(where: compact.contains) || compact.contains("是什么")
+        }
+
+        if contextScreenNouns.contains(where: compact.contains) {
+            if nonScreenSystemMarkers.contains(where: compact.contains) {
+                return false
+            }
+            return contextInspectTriggers.contains(where: compact.contains)
+        }
+
+        return false
     }
 
     // MARK: - Image Analysis
@@ -160,12 +202,17 @@ public struct VisionRouter: Sendable {
         cloudBrain: CloudBrain? = nil,
         cloudVisionEnabled: Bool = false,
         memberName: String = "默认成员",
+        auditSource: AuditSource? = nil,
+        auditQuestion: String? = nil,
         auditStore: AuditLogStore? = nil,
         maxImageBytes: Int = VisionRouter.maxImageBytes
     ) async throws -> VisionResult {
         let started = ContinuousClock.now
         let cleanQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveQuestion = cleanQuestion.isEmpty ? "请帮我看看这张图里有什么关键信息。" : String(cleanQuestion.prefix(240))
+        let loggedQuestion = (auditQuestion ?? cleanQuestion).trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAuditQuestion = loggedQuestion.isEmpty ? effectiveQuestion : String(loggedQuestion.prefix(240))
+        let effectiveSource = auditSource ?? scene.auditSource
 
         guard !jpeg.isEmpty else {
             throw Problem.message("没有收到有效图片数据，请重新拍照或选图。")
@@ -180,7 +227,8 @@ public struct VisionRouter: Sendable {
             route: AuditRoute,
             outbound: AuditOutbound,
             provider: String,
-            warning: Bool = false
+            warning: Bool = false,
+            actionsExecuted: [String]? = nil
         ) async -> VisionResult {
             let elapsed = Self.elapsedMs(since: started)
             let result = VisionResult(
@@ -192,16 +240,17 @@ public struct VisionRouter: Sendable {
                 latencyMs: elapsed
             )
             if let auditStore {
-                // Strictly log scene label + question + answer text; NEVER log raw image bytes or base64 data.
-                let safeSummary = "[\(scene.label)] \(effectiveQuestion) → \(answer)"
+                let recordedActions = actionsExecuted ?? [scene.label]
+                // Strictly log scene label + original question + answer text; NEVER log raw image bytes or base64 data.
+                let safeSummary = "[\(scene.label)] \(effectiveAuditQuestion) → \(answer)"
                 await auditStore.record(AuditLogEntry(
                     memberName: memberName.isEmpty ? "默认成员" : memberName,
-                    source: scene.auditSource,
+                    source: effectiveSource,
                     route: route,
                     outbound: outbound,
                     summary: safeSummary,
-                    actionsExecuted: [scene.label],
-                    verified: !warning,
+                    actionsExecuted: recordedActions,
+                    verified: !warning && !recordedActions.isEmpty,
                     latencyMs: elapsed,
                     canceled: false
                 ))
@@ -269,7 +318,8 @@ public struct VisionRouter: Sendable {
                     route: .fastPath,
                     outbound: .none,
                     provider: "本地视觉未配置",
-                    warning: false
+                    warning: true,
+                    actionsExecuted: []
                 )
             }
             return try await runLocalVision()
@@ -295,7 +345,8 @@ public struct VisionRouter: Sendable {
                 route: .fastPath,
                 outbound: .none,
                 provider: "视觉未配置",
-                warning: false
+                warning: true,
+                actionsExecuted: []
             )
         }
     }
@@ -303,8 +354,8 @@ public struct VisionRouter: Sendable {
     // MARK: - Read-Only Mac Screen Inspection (Role-Gated)
 
     /// Captures a read-only screenshot of the current Mac screen and answers `question` via `VisionRouter`.
-    /// Strictly enforces `ExecutionPolicy.canCaptureMacScreen(memberRole:)`: `child` and `guest` roles
-    /// are denied BEFORE invoking any screenshot capture.
+    /// Strictly enforces `ExecutionPolicy.canCaptureMacScreen(memberRole:)` and `DataPolicy` vision readiness
+    /// BEFORE invoking any screenshot capture.
     public func inspectMacScreen(
         question: String,
         memberRole: FamilyRole,
@@ -314,14 +365,16 @@ public struct VisionRouter: Sendable {
         localSettings: LocalVisionSettings,
         cloudBrain: CloudBrain? = nil,
         cloudVisionEnabled: Bool = false,
+        auditSource: AuditSource = .mac,
         auditStore: AuditLogStore? = nil
     ) async throws -> VisionResult {
+        let rawQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard ExecutionPolicy.canCaptureMacScreen(memberRole: memberRole) else {
             let denial = FamilyRole.restrictedActionPrompt
             if let auditStore {
                 await auditStore.record(AuditLogEntry(
                     memberName: memberName.isEmpty ? "默认成员" : memberName,
-                    source: .mac,
+                    source: auditSource,
                     route: .fastPath,
                     outbound: .none,
                     summary: "[\(VisionScene.macScreen.label)] 受限角色（\(memberRole.shortLabel)）截屏已拦截",
@@ -341,6 +394,41 @@ public struct VisionRouter: Sendable {
             )
         }
 
+        // Check vision model availability under DataPolicy BEFORE capturing any screenshot,
+        // so unconfigured local/hybrid modes return an honest Mandarin explanation instead of capturing or failing on permissions.
+        let hasLocalConfig = localSettings.enabled && !localSettings.address.isEmpty && !localSettings.model.isEmpty
+        let hasCloudConfig = cloudVisionEnabled && (cloudBrain != nil || cloudVisionOverride != nil)
+        let unconfiguredAnswer: (answer: String, provider: String)? = switch policy {
+        case .local:
+            hasLocalConfig ? nil : (Self.localUnconfiguredPrompt, "本地视觉未配置")
+        case .hybrid, .realtime:
+            (hasLocalConfig || hasCloudConfig) ? nil : (Self.hybridUnconfiguredPrompt, "视觉未配置")
+        }
+        if let unconfigured = unconfiguredAnswer {
+            if let auditStore {
+                let summaryQuestion = rawQuestion.isEmpty ? "查看电脑屏幕" : rawQuestion
+                await auditStore.record(AuditLogEntry(
+                    memberName: memberName.isEmpty ? "默认成员" : memberName,
+                    source: auditSource,
+                    route: .fastPath,
+                    outbound: .none,
+                    summary: "[\(VisionScene.macScreen.label)] \(summaryQuestion) → \(unconfigured.answer)",
+                    actionsExecuted: [],
+                    verified: false,
+                    latencyMs: 0,
+                    canceled: false
+                ))
+            }
+            return VisionResult(
+                answer: unconfigured.answer,
+                route: .fastPath,
+                outbound: .none,
+                provider: unconfigured.provider,
+                warning: true,
+                latencyMs: 0
+            )
+        }
+
         let jpeg: Data
         if let screenCapture {
             jpeg = try await screenCapture()
@@ -348,8 +436,9 @@ public struct VisionRouter: Sendable {
             jpeg = try await Self.captureMainDisplayJPEG()
         }
 
+        let normalizedQuestion = SpokenChineseNormalizer.normalize(rawQuestion)
         return try await analyze(
-            question: question,
+            question: normalizedQuestion,
             jpeg: jpeg,
             scene: .macScreen,
             policy: policy,
@@ -358,6 +447,8 @@ public struct VisionRouter: Sendable {
             cloudBrain: cloudBrain,
             cloudVisionEnabled: cloudVisionEnabled,
             memberName: memberName,
+            auditSource: auditSource,
+            auditQuestion: rawQuestion,
             auditStore: auditStore
         )
     }

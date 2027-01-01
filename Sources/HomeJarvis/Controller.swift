@@ -62,7 +62,7 @@ final class Controller {
     @ObservationIgnored let serviceSupervisor: ServiceSupervisor
     @ObservationIgnored let visionRouter: VisionRouter
     @ObservationIgnored let wakeWordEngine: WakeWordEngine
-    @ObservationIgnored private var visionAuditRecordedThisTurn = false
+    @ObservationIgnored private(set) var visionAuditRecordedThisTurn = false
     @ObservationIgnored private var configAuditRecordedThisTurn = false
     @ObservationIgnored private let familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider?
     @ObservationIgnored var onTimerAlert: ((FamilyTimerItem, String, Bool) -> Void)?
@@ -993,6 +993,7 @@ final class Controller {
                 turnID:turnID,
                 progress:progress,
                 input:input,
+                auditSource: auditSource,
                 onAssistantDelta: onAssistantDelta
             )
         }
@@ -1069,6 +1070,7 @@ final class Controller {
         turnID: UUID?,
         progress: Remote.Progress?,
         input: Remote.Voice?,
+        auditSource: AuditSource = .mac,
         onAssistantDelta: (@Sendable (String) async -> Void)? = nil
     ) async -> Feedback {
         guard !busy, !shortcut || pending == nil else {
@@ -1852,11 +1854,15 @@ final class Controller {
                         localSettings: visionSettings,
                         cloudBrain: brain,
                         cloudVisionEnabled: cloudVision,
+                        auditSource: auditSource,
                         auditStore: auditLogStore
                     )
                     visionAuditRecordedThisTurn = true
                     lastTurnRoute = result.route
                     guard session == generation else { return Feedback("已停止", warning: true) }
+                    if !result.warning && (result.route == .localLLM || result.route == .cloud) {
+                        reportStep("\(VisionScene.macScreen.label)（\(result.provider)）", true, activity: .looking)
+                    }
                     return reply(result.answer, warning: result.warning)
                 }
                 expandThisTurn = !shortcut && compatibleBrain == nil && desktopEnabled && automatic && Media.shouldExpand(sentence,enabled:movieFullScreen)
@@ -1877,15 +1883,16 @@ final class Controller {
                     let previous = recent(channel)
                     let activeBindings = effectiveHomeBindings
                     let readOnlyBindings = activeBindings.filter { !$0.isScene && $0.phoneName == nil }
+                    let normalizedSentence = SpokenChineseNormalizer.normalize(sentence)
                     let targets = try HomeTargets(
-                        sentence,
+                        normalizedSentence,
                         bindings: activeBindings,
                         rooms: rooms,
                         afterQuery: lastWasHomeQuery && !previous.isEmpty,
                         catalog: catalog,
                         roomAliases: roomAliases
                     )
-                    if let fastMatch = CompatibleFastPath.match(sentence, targets: targets, bindings: activeBindings) {
+                    if let fastMatch = CompatibleFastPath.match(normalizedSentence, targets: targets, bindings: activeBindings) {
                         lastTurnUsedFastPath = true
                         switch fastMatch {
                         case .homeStatus(let statusSteps):
@@ -1930,9 +1937,12 @@ final class Controller {
                     let stableFixtures = Self.stableCompatibleFixtures(bindings: activeBindings, rooms: rooms)
                     let currentMember = activeMember?.memoryMemberKey ?? (memberName.isEmpty ? nil : memberName)
                     let activeHub = hub
+                    let actionIntent = CompatibleResponseGuard.detectActionIntent(sentence, bindings: activeBindings)
                     let shouldFetchSnapshot = !readOnlyBindings.isEmpty
                         && !ExecutionPolicy.isWriteSuppressedByUtterance(sentence)
-                        && (Self.mentionsHousehold(sentence, bindings: activeBindings) || lastWasHomeQuery)
+                        && (Self.mentionsHousehold(normalizedSentence, bindings: activeBindings)
+                            || actionIntent == .homeStatusQuery
+                            || lastWasHomeQuery)
                     async let memoryTask = memoryStore.promptContext(member: currentMember, maxItems: 6, maxChars: 360)
                     async let snapshotTask: String? = {
                         guard shouldFetchSnapshot, let activeHub else { return nil }
@@ -1948,10 +1958,10 @@ final class Controller {
                     } else {
                         state = "支持对话与低风险媒体控制"
                     }
-                    let actionIntent = CompatibleResponseGuard.detectActionIntent(sentence, bindings: activeBindings)
                     // Keep SSE streaming transport active when caller supplied `onAssistantDelta`,
                     // but mute speculative TTS deltas whenever the turn clearly requires tool execution
-                    // so a hallucinated zero-tool reply can NEVER be spoken before our runtime guardrail checks it.
+                    // or inspection so a hallucinated/empty-promise zero-tool reply can NEVER be spoken
+                    // before our runtime guardrail verifies it.
                     let useStreamingTransport = onAssistantDelta != nil
                     let streamingDeltaHandler: (@Sendable (String) async -> Void)? = actionIntent == nil ? onAssistantDelta : nil
                     lastTurnRoute = .localLLM
@@ -2004,53 +2014,106 @@ final class Controller {
                     let validatedProposal = try CompatibleBrain.validateCompatiblePlan(proposal)
                     if validatedProposal.steps.isEmpty {
                         let plain = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        let isHonestRefusal = CompatibleResponseGuard.isExplicitHonestRefusal(plain.reply)
                         let fabricated = CompatibleResponseGuard.isFabricatedReply(plain.reply, intent: actionIntent)
-                        let needsDeterministicRecovery = fabricated || CompatibleResponseGuard.isPerfunctoryAckReply(plain.reply)
-                        if needsDeterministicRecovery {
-                            if let appStep = CompatibleFastPath.parseDeterministicMacOpenApp(sentence, bindings: activeBindings) {
-                                return try await executeMacOrLibrarySteps([appStep], entry: .compatible, sentence: sentence)
-                            }
-                            if let deterministicControl = CompatibleFastPath.parseDeterministicHomeControl(
-                                sentence,
-                                targets: targets,
-                                bindings: activeBindings,
-                                rooms: rooms,
-                                catalog: catalog,
-                                roomAliases: roomAliases
-                            ) {
-                                switch deterministicControl {
-                                case .control(let steps):
-                                    return try await dispatchHomeSteps(
-                                        steps,
-                                        entry: .compatible,
-                                        targets: targets,
-                                        sentence: sentence
+                        let perfunctory = CompatibleResponseGuard.isPerfunctoryAckReply(plain.reply)
+
+                        // Structural anti-false-success guardrail:
+                        // When the user expressed an explicit executable intent (control, live status query, or app launch)
+                        // and the LLM returned zero tool calls, NEVER rely solely on a static lie-word list to allow
+                        // unverified prose into TTS or multi-turn memory. Unless the reply is an explicit honest refusal,
+                        // recover deterministically via ExecutionPolicy + verified execution, or return an honest clarification
+                        // WITHOUT writing unverified text into conversation memory.
+                        if let actionIntent, !isHonestRefusal {
+                            switch actionIntent {
+                            case .homeControl:
+                                if let deterministicControl = CompatibleFastPath.parseDeterministicHomeControl(
+                                    sentence,
+                                    targets: targets,
+                                    bindings: activeBindings,
+                                    rooms: rooms,
+                                    catalog: catalog,
+                                    roomAliases: roomAliases
+                                ) {
+                                    switch deterministicControl {
+                                    case .control(let steps):
+                                        return try await dispatchHomeSteps(
+                                            steps,
+                                            entry: .compatible,
+                                            targets: targets,
+                                            sentence: sentence
+                                        )
+                                    case .unbound(let deviceName, _):
+                                        let honest = CompatibleResponseGuard.unboundDeviceReply(
+                                            deviceName: deviceName,
+                                            availableBindings: activeBindings
+                                        )
+                                        return reply(honest, warning: true)
+                                    }
+                                }
+                                let honest = CompatibleResponseGuard.interceptedReply(
+                                    for: .homeControl,
+                                    availableBindings: activeBindings
+                                )
+                                return reply(honest, warning: true)
+
+                            case .homeStatusQuery:
+                                if hub != nil && !readOnlyBindings.isEmpty {
+                                    let queryTargets = Self.deterministicStatusQueryTargets(
+                                        for: normalizedSentence,
+                                        readOnlyBindings: readOnlyBindings,
+                                        rooms: rooms,
+                                        catalog: catalog,
+                                        roomAliases: roomAliases
                                     )
-                                case .unbound(let deviceName, _):
-                                    let honest = CompatibleResponseGuard.unboundDeviceReply(
-                                        deviceName: deviceName,
+                                    if !queryTargets.isEmpty {
+                                        return try await dispatchHomeSteps(
+                                            queryTargets,
+                                            entry: .compatible,
+                                            targets: targets,
+                                            sentence: sentence
+                                        )
+                                    }
+                                }
+                                if fabricated || perfunctory {
+                                    let honest = CompatibleResponseGuard.interceptedReply(
+                                        for: .homeStatusQuery,
+                                        availableBindings: activeBindings
+                                    )
+                                    return reply(honest, warning: true)
+                                }
+
+                            case .macOpenApp:
+                                if let appStep = CompatibleFastPath.parseDeterministicMacOpenApp(sentence, bindings: activeBindings) {
+                                    return try await executeMacOrLibrarySteps([appStep], entry: .compatible, sentence: sentence)
+                                }
+                                let honest = CompatibleResponseGuard.interceptedReply(
+                                    for: .macOpenApp,
+                                    availableBindings: activeBindings
+                                )
+                                return reply(honest, warning: true)
+
+                            case .inspectRequest:
+                                if fabricated || perfunctory {
+                                    let honest = CompatibleResponseGuard.interceptedReply(
+                                        for: .inspectRequest,
                                         availableBindings: activeBindings
                                     )
                                     return reply(honest, warning: true)
                                 }
                             }
-                            if actionIntent == .homeStatusQuery && !readOnlyBindings.isEmpty {
-                                let queryTargets = Array(readOnlyBindings.prefix(CompatibleBrain.maxQueryTargets)).map { ToolCall(.homeStatus, text: $0.name) }
-                                return try await dispatchHomeSteps(
-                                    queryTargets,
-                                    entry: .compatible,
-                                    targets: targets,
-                                    sentence: sentence
-                                )
-                            }
-                            if fabricated {
-                                let honest = CompatibleResponseGuard.interceptedReply(
-                                    for: actionIntent,
-                                    availableBindings: activeBindings
-                                )
-                                return reply(honest, warning: true)
-                            }
                         }
+
+                        // Second line of defense for ALL zero-tool turns (including actionIntent == nil):
+                        // NEVER speak or memorize fabricated completions or empty action promises when actionsExecuted is empty.
+                        if fabricated {
+                            let honest = CompatibleResponseGuard.interceptedReply(
+                                for: actionIntent,
+                                availableBindings: activeBindings
+                            )
+                            return reply(honest, warning: true)
+                        }
+
                         remember(sentence + " → " + plain.reply, channel: channel)
                         return reply(plain.reply)
                     }
@@ -2486,8 +2549,49 @@ final class Controller {
         if bindings.contains(where: { !$0.name.isEmpty && sentence.contains($0.name) }) {
             return true
         }
-        let keywords = ["灯", "开关", "场景", "模式", "亮度", "调暗", "调亮", "全屋", "卧室", "主卧", "客厅", "厨房", "过道", "衣帽间", "小房间", "米家", "家电"]
+        let keywords = ["灯", "开关", "场景", "模式", "亮度", "调暗", "调亮", "全屋", "卧室", "主卧", "房间", "客厅", "厨房", "过道", "衣帽间", "小房间", "米家", "家电"]
         return keywords.contains(where: sentence.contains)
+    }
+
+    /// Computes read-only `home_status` targets for deterministic live HA verification when a status/follow-up
+    /// question gets zero tool calls from the LLM. Broad confirmation questions ("确定关了吗?卧室还有呢?")
+    /// inspect all read-only fixtures (up to `maxQueryTargets`) so no still-lit lamp is missed.
+    private static func deterministicStatusQueryTargets(
+        for normalizedSentence: String,
+        readOnlyBindings: [HomeBinding],
+        rooms: [RoomLighting: String],
+        catalog: HomeCatalog?,
+        roomAliases: [String: [String]]
+    ) -> [ToolCall] {
+        guard !readOnlyBindings.isEmpty else { return [] }
+        let compact = normalizedSentence.filter { !$0.isWhitespace }
+        let broadMarkers = ["家里", "全屋", "所有灯", "全部灯", "哪些灯", "哪几盏灯", "确定关了", "确定开了", "都关了吗", "全关了吗", "还有呢", "还有哪"]
+        if !broadMarkers.contains(where: compact.contains) {
+            let roomCandidates = ["卧室", "主卧", "房间", "客厅", "厨房", "过道", "衣帽间", "小房间", "书房", "阳台", "卫生间", "玄关", "餐厅"]
+            var matched = [HomeBinding]()
+            var seen = Set<String>()
+            for device in readOnlyBindings where compact.contains(device.name) {
+                if seen.insert(device.entity).inserted { matched.append(device) }
+            }
+            if matched.isEmpty {
+                for room in roomCandidates where compact.contains(room) {
+                    let resolved = ExecutionPolicy.resolveTargets(
+                        room,
+                        in: readOnlyBindings,
+                        rooms: rooms,
+                        catalog: catalog,
+                        roomAliases: roomAliases
+                    )
+                    for device in resolved where seen.insert(device.entity).inserted {
+                        matched.append(device)
+                    }
+                }
+            }
+            if !matched.isEmpty {
+                return Array(matched.prefix(CompatibleBrain.maxQueryTargets)).map { ToolCall(.homeStatus, text: $0.name) }
+            }
+        }
+        return Array(readOnlyBindings.prefix(CompatibleBrain.maxQueryTargets)).map { ToolCall(.homeStatus, text: $0.name) }
     }
 
     func stageHomeApproval(items: [HomeOperation], sentence: String, prompt: String) -> HomeApproval {

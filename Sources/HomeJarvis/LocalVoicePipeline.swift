@@ -592,7 +592,7 @@ final class LocalVoicePipeline {
             Self.latencyLogger.info(
                 "voice_turn path=\(metrics.path, privacy: .public) ack=\(metrics.ackSpoken) asr_ms=\(metrics.asrMs) plan_ms=\(metrics.planMs) llm_ttft_ms=\(metrics.llmTTFTMs) first_audio_ms=\(metrics.firstAudioMs) tts_ttfb_ms=\(metrics.ttsTTFBMs) tts_total_ms=\(metrics.ttsTotalMs) e2e_ms=\(metrics.e2eMs) canceled=\(metrics.canceled)"
             )
-            if let controller {
+            if let controller, !controller.visionAuditRecordedThisTurn {
                 let route: AuditRoute = path == "fast" ? .fastPath : controller.lastTurnRoute
                 let outbound = controller.resolvedAuditOutbound(
                     route: route,

@@ -562,3 +562,97 @@ private func makeTempAuditURL(_ name: String) -> URL {
     let stats = await auditStore.stats()
     #expect(stats.cloudOutboundCount == 0)
 }
+
+@Test @MainActor func visionRouterMatchesColloquialBrowserAndDesktopPhrasesWithASRNormalizationAndPolicyGates() async throws {
+    // Regression 5: ASR homophone "流染器" -> "浏览器" & natural desktop/browser/app inspection phrasings
+    #expect(VisionRouter.isMacScreenInspectIntent("看下我流染器上面开了那些网站"))
+    #expect(VisionRouter.isMacScreenInspectIntent("看下我浏览器上面开了哪些网站"))
+    #expect(VisionRouter.isMacScreenInspectIntent("看看我电脑上开了什么"))
+    #expect(VisionRouter.isMacScreenInspectIntent("看看我桌面上开了什么"))
+    #expect(VisionRouter.isMacScreenInspectIntent("帮我看下屏幕上和窗口里的内容"))
+    #expect(VisionRouter.isMacScreenInspectIntent("看下我刚才打开的网页"))
+    #expect(VisionRouter.isMacScreenInspectIntent("看下我刚才打开的应用"))
+
+    // Conservative negatives: must NOT false-trigger on pure app launches, negations, home control, or unknown abbreviations
+    #expect(!VisionRouter.isMacScreenInspectIntent("打开浏览器"))
+    #expect(!VisionRouter.isMacScreenInspectIntent("打开 Safari"))
+    #expect(!VisionRouter.isMacScreenInspectIntent("别看我的浏览器"))
+    #expect(!VisionRouter.isMacScreenInspectIntent("Mac mini 现在状态怎么样"))
+    #expect(!VisionRouter.isMacScreenInspectIntent("帮我重启一下 Mac mini"))
+    #expect(!VisionRouter.isMacScreenInspectIntent("把客厅灯关了"))
+    #expect(!VisionRouter.isMacScreenInspectIntent("请看我的O卡!"))
+
+    // End-to-end Controller test: 「看下我流染器上面开了那些网站」
+    let captureCount = LockedBox(0)
+    let capturedPrompt = LockedBox<String?>(nil)
+    let auditURL = makeTempAuditURL("browser-homophone")
+    defer { try? FileManager.default.removeItem(at: auditURL) }
+    let auditStore = AuditLogStore(fileURL: auditURL)
+
+    let router = VisionRouter(
+        transport: { req in
+            if let body = req.httpBody,
+               let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let messages = root["messages"] as? [[String: Any]],
+               let content = messages.last?["content"] as? [[String: Any]],
+               let text = content.first?["text"] as? String {
+                capturedPrompt.set(text)
+            }
+            let json = #"{"choices":[{"message":{"role":"assistant","content":"浏览器当前打开了 GitHub 和 Home Assistant 两个网页。"}}]}"#
+            return (Data(json.utf8), 200)
+        },
+        screenCapture: {
+            captureCount.modify { $0 += 1 }
+            return makeSyntheticJPEG()
+        }
+    )
+
+    // 1. Local mode with local vision UNCONFIGURED -> honest Mandarin prompt BEFORE any screen capture, never empty promise
+    let unconfiguredController = Controller(
+        auditLogStore: auditStore,
+        visionRouter: router,
+        visionSettings: LocalVisionSettings(enabled: false)
+    )
+    unconfiguredController.applyDataPolicy(.local, allowLAN: false)
+    unconfiguredController.setActiveMember(FamilyMember(name: "主人", role: .owner))
+    let unconfiguredReply = await unconfiguredController.handle(.text("看下我流染器上面开了那些网站"), auditSource: .iphone)
+    #expect(unconfiguredReply.warning == true)
+    #expect(unconfiguredReply.answer == VisionRouter.localUnconfiguredPrompt)
+    #expect(unconfiguredReply.answer?.contains("这就去") != true)
+    #expect(captureCount.get() == 0)
+
+    // 2. Child role blocked BEFORE any screen capture even when local vision is configured
+    let configuredController = Controller(
+        auditLogStore: auditStore,
+        visionRouter: router,
+        visionSettings: LocalVisionSettings(
+            enabled: true,
+            address: "http://127.0.0.1:11434/v1",
+            model: "qwen3-vl:4b-instruct",
+            preferLocal: true
+        )
+    )
+    configuredController.applyDataPolicy(.local, allowLAN: false)
+    configuredController.setActiveMember(FamilyMember(name: "宝宝", role: .child))
+    let childReply = await configuredController.handle(.text("看下我流染器上面开了那些网站"), auditSource: .iphone)
+    #expect(childReply.warning == true)
+    #expect(childReply.answer == FamilyRole.restrictedActionPrompt)
+    #expect(captureCount.get() == 0)
+
+    // 3. Owner role with local vision configured -> captures screen, normalizes prompt to "浏览器", preserves original ASR in audit
+    configuredController.setActiveMember(FamilyMember(name: "主人", role: .owner))
+    let ownerReply = await configuredController.handle(.text("看下我流染器上面开了那些网站"), auditSource: .iphone)
+    #expect(ownerReply.warning != true)
+    #expect(captureCount.get() == 1)
+    #expect(ownerReply.answer?.contains("GitHub") == true)
+    #expect(!(ownerReply.actions ?? []).isEmpty)
+    #expect(capturedPrompt.get()?.contains("浏览器") == true)
+
+    let entries = await auditStore.list(limit: 10)
+    let successAudit = try #require(entries.first { $0.verified })
+    #expect(successAudit.source == .iphone)
+    #expect(successAudit.route == .localLLM)
+    #expect(successAudit.outbound == .none)
+    #expect(successAudit.summary.contains("流染器"))
+    #expect(!successAudit.actionsExecuted.isEmpty)
+}

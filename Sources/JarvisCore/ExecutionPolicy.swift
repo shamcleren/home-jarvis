@@ -151,12 +151,16 @@ public enum ExecutionPolicy {
     private static let writeSuppressionMarkers = [
         "他说", "她说", "刚才说", "刚说", "转述", "引用",
         "如果", "假如", "要是", "万一",
+        "先别把", "别把", "不要把", "不用把", "不必把",
+        "先别将", "别将", "不要将", "不用将",
+        "先不要", "先不用",
         "别打开", "别关闭", "别关掉", "别开启", "别调暗", "别调亮", "别切换",
         "别开", "别关", "别调", "别切", "别动",
         "不要打开", "不要关闭", "不要关掉", "不要开启",
         "不要开", "不要关", "不要调", "不要切", "不要动",
         "不用打开", "不用关闭", "不用关掉",
         "不用开", "不用关", "不用调", "不用切",
+        "不必开", "不必关", "不想开", "不想关",
         "先别打开", "先别关闭", "先别关掉",
         "先别开", "先别关", "先别调", "先别动",
         "算了", "「", "」", "“", "”", "\""
@@ -185,6 +189,9 @@ public enum ExecutionPolicy {
         let compact = raw.filter { !$0.isWhitespace }
         guard !compact.isEmpty else { return false }
         if writeSuppressionMarkers.contains(where: compact.contains) {
+            return true
+        }
+        if compact.contains("取消") && !compact.contains("取消静音") {
             return true
         }
         return false

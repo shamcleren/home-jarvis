@@ -537,11 +537,11 @@ extension CompatibleBrain: TextPlanner {
     """
 
     private static let toolSystemBasePrefix = """
-    用tool_calls调工具(媒体调\(mediaToolName))，禁编造或未执行说已执行，禁高危/桌面操作，否定/假设/转述禁写或记忆。
+    动作必调tool_calls(媒体调\(mediaToolName))，严禁不调工具说"这就帮你关/看"或"已执行"；禁高危/桌面，否定/取消/转述禁写。
     """
 
     private static let homeToolsSystemSuffix = """
-    查状态(开着吗、亮着吗、关着吗)调\(statusToolName)，控灯/场景调\(homeControlToolName)(批量用targets)，仅限已绑定设备。
+    查状态(开着吗、亮着吗、关着吗)必调\(statusToolName)，控灯必调\(homeControlToolName)(批量targets)，仅限已绑定设备。
     """
 
     /// Compactly groups bound fixtures by room prefix so the inventory appears ONCE in the system prompt

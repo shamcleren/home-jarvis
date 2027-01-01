@@ -753,7 +753,7 @@ public final class AckFirstVoicePolicy: @unchecked Sendable {
     public static func classify(_ transcript: String, bindings: [HomeBinding]) -> AckIntentCategory {
         if let intent = CompatibleResponseGuard.detectActionIntent(transcript, bindings: bindings) {
             switch intent {
-            case .homeStatusQuery: return .homeStatus
+            case .homeStatusQuery, .inspectRequest: return .homeStatus
             case .homeControl: return .homeControl
             case .macOpenApp: return .configOrUtility
             }
