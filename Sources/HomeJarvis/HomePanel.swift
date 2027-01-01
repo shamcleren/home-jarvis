@@ -226,7 +226,26 @@ struct HomePanel: View {
             }
             Text("客厅灯=light.living_room\n客厅开关左键=switch.living_left\n观影模式=scene.movie\n关掉所有灯=iphone.关掉所有灯").font(.callout.monospaced()).textSelection(.enabled)
             TextEditor(text:$lines).font(.body.monospaced()).frame(height:100)
-            Text("云端规划只使用别名，不发送实体 ID 和访问令牌。明确指定的灯直接开关并核对结果。调光、场景和手机快捷指令仍需确认。").font(.caption).foregroundStyle(.secondary)
+            Divider()
+            HStack {
+                Text("家居控制确认策略").bold()
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { controller.confirmationMode },
+                    set: { controller.confirmationMode = $0 }
+                )) {
+                    ForEach(ExecutionConfirmationMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 200)
+            }
+            Toggle("仅限手工绑定设备（关闭时允许控制 Home Assistant 已同步的全部设备）", isOn: Binding(
+                get: { controller.restrictToBoundTargets },
+                set: { controller.restrictToBoundTargets = $0 }
+            ))
+            Text("云端规划只使用别名，不发送实体 ID 和访问令牌。手机快捷指令仍在 iPhone 上核对。").font(.caption).foregroundStyle(.secondary)
             if !result.isEmpty { Text(result).lineLimit(4).textSelection(.enabled) }
             HStack {
                 Button("只读检查") { Task { await configure(save:false) } }
@@ -247,17 +266,18 @@ extension Controller {
         do {
             let next = try await hub.catalog()
             guard revision == catalogRevision, !Task.isCancelled else { return }
-            let merged = next.merged(with:HomeSettings.bindings())
+            let discovered = next.devices.flatMap(\.controls)
             guard !busy, pending == nil else {
                 syncDue = .now.addingTimeInterval(5)
                 return
             }
             catalog = next
-            bindings = merged
+            discoveredHomeBindings = discovered
+            bindings = HomeSettings.bindings()
             catalogNotice = "已同步 " + String(next.devices.count) + " 台 · " + String(next.entityCount) + " 个实体"
             syncDue = .now.addingTimeInterval(300)
             if CommandLine.arguments.contains("--device-status") {
-                print("catalog devices=\(next.devices.count) entities=\(next.entityCount) bindings=\(merged.count) rooms=\(rooms.values.filter { !$0.isEmpty }.count)")
+                print("catalog devices=\(next.devices.count) entities=\(next.entityCount) bindings=\(effectiveHomeBindings.count) rooms=\(rooms.values.filter { !$0.isEmpty }.count)")
                 fflush(stdout)
             }
         } catch {

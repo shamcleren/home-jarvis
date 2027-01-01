@@ -64,6 +64,7 @@ private actor FakeHA {
 @Test @MainActor func pairedHomeApprovalAndReadback() async throws {
     let fake = FakeHA()
     let model = Controller()
+    model.confirmationMode = .highRiskOnly
     model.bindings = try HomeBinding.parse("客厅灯=light.living_room\n观影模式=scene.movie\n关掉所有灯=iphone.关掉所有灯")
     model.hub = try HomeHub(address:"http://127.0.0.1:8123",key:"fixture",transport:{ try await fake.send($0) })
     func issue(_ call:ToolCall) async throws -> Feedback {

@@ -379,6 +379,7 @@ private actor SwitchHouse {
 @Test @MainActor func multipleRooms() async throws {
     let house = SwitchHouse()
     let controller = Controller()
+    controller.confirmationMode = .highRiskOnly
     controller.bindings = try HomeBinding.parse("灯甲=switch.a\n灯乙=switch.b\n灯组=switch.both\n别名=switch.a")
     controller.hub = try HomeHub(address:"http://localhost:8123",key:"fixture") { try await house.send($0) }
     controller.configure(CloudBrain(model:.helium,key:"fixture") { request in

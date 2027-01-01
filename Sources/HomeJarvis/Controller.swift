@@ -370,6 +370,8 @@ final class Controller {
         userDefaults = defaults
         movieFullScreen = defaults.object(forKey:"jarvis.movieFullScreen") as? Bool ?? true
         automatic = defaults.object(forKey:"jarvis.autoDesktop") as? Bool ?? true
+        confirmationMode = ExecutionPolicy.loadConfirmationMode(in: defaults)
+        restrictToBoundTargets = ExecutionPolicy.loadRestrictToBoundTargets(in: defaults)
 
         let resolvedPolicy = withoutActuallyEscaping(cloudKeyLoader) { escapingLoader in
             BrainSettings.dataPolicy(defaults, loadKey: escapingLoader)
@@ -503,6 +505,37 @@ final class Controller {
     }
     var bindings = HomeSettings.bindings() {
         didSet { realtimeHub.refreshSessionConfig() }
+    }
+    var discoveredHomeBindings = [HomeBinding]() {
+        didSet { realtimeHub.refreshSessionConfig() }
+    }
+    var confirmationMode: ExecutionConfirmationMode = .defaultMode {
+        didSet {
+            if let userDefaults {
+                ExecutionPolicy.saveConfirmationMode(confirmationMode, in: userDefaults)
+            } else if restored {
+                ExecutionPolicy.saveConfirmationMode(confirmationMode)
+            }
+        }
+    }
+    var restrictToBoundTargets: Bool = false {
+        didSet {
+            if let userDefaults {
+                ExecutionPolicy.saveRestrictToBoundTargets(restrictToBoundTargets, in: userDefaults)
+            } else if restored {
+                ExecutionPolicy.saveRestrictToBoundTargets(restrictToBoundTargets)
+            }
+            realtimeHub.refreshSessionConfig()
+        }
+    }
+    var effectiveHomeBindings: [HomeBinding] {
+        let catalogControls = catalog?.devices.flatMap(\.controls) ?? []
+        let allDiscovered = discoveredHomeBindings + catalogControls
+        return ExecutionPolicy.effectiveBindings(
+            bound: bindings,
+            discovered: allDiscovered,
+            restrictToBoundTargets: restrictToBoundTargets
+        )
     }
     var hub:HomeHub?
     enum Approval {
@@ -818,8 +851,9 @@ final class Controller {
             return reply(answers.joined())
         }
         func executeHome(_ home:HomeApproval) async throws -> Feedback {
+            let activePool = effectiveHomeBindings
             guard ContinuousClock.now < home.expires, let hub,
-                  home.items.allSatisfy({ bindings.contains($0.device) }) else {
+                  home.items.allSatisfy({ activePool.contains($0.device) }) else {
                 throw Problem.message("确认已失效，请重新说一遍。")
             }
             reportStep("我先看看设备在不在线…",activity:.looking)
@@ -827,7 +861,7 @@ final class Controller {
             var spokenReplies = [String]()
             for item in home.items {
                 try Task.checkCancellation()
-                guard session == generation, bindings.contains(item.device), ContinuousClock.now < home.expires
+                guard session == generation, effectiveHomeBindings.contains(item.device), ContinuousClock.now < home.expires
                 else { throw Problem.message("操作已取消，未继续执行。") }
                 let phrase = item.call.action == .homeBrightness ? "我来把" : "我来"
                 reportStep(phrase + item.description + "…")
@@ -853,9 +887,10 @@ final class Controller {
             guard !shortcut else { throw Problem.message("请使用原生遥控器") }
             try Task.checkCancellation()
             guard session == generation else { return Feedback("已停止", warning: true) }
+            let activePool = effectiveHomeBindings
             var displayMap = [String: String]()
             if let targets {
-                for device in bindings {
+                for device in activePool {
                     displayMap[device.name] = targets.displayName(device)
                 }
             }
@@ -863,9 +898,12 @@ final class Controller {
                 steps,
                 entry: entry,
                 bindings: bindings,
+                discoveredBindings: discoveredHomeBindings + (catalog?.devices.flatMap(\.controls) ?? []),
                 rooms: rooms,
                 displayNames: displayMap,
-                desktopEnabled: desktopEnabled
+                desktopEnabled: desktopEnabled,
+                confirmationMode: confirmationMode,
+                restrictToBoundTargets: restrictToBoundTargets
             )
             switch decision {
             case .deny(let message):
@@ -1045,10 +1083,11 @@ final class Controller {
                         return reply("好的，保持不变。")
                     }
                     let previous = recent(channel)
-                    let readOnlyBindings = bindings.filter { !$0.isScene && $0.phoneName == nil }
-                    let targets = try HomeTargets(sentence, bindings: bindings, rooms: rooms,
+                    let activeBindings = effectiveHomeBindings
+                    let readOnlyBindings = activeBindings.filter { !$0.isScene && $0.phoneName == nil }
+                    let targets = try HomeTargets(sentence, bindings: activeBindings, rooms: rooms,
                         afterQuery: lastWasHomeQuery && !previous.isEmpty)
-                    if let fastMatch = CompatibleFastPath.match(sentence, targets: targets, bindings: bindings) {
+                    if let fastMatch = CompatibleFastPath.match(sentence, targets: targets, bindings: activeBindings) {
                         lastTurnUsedFastPath = true
                         switch fastMatch {
                         case .homeStatus(let statusSteps):
@@ -1092,8 +1131,8 @@ final class Controller {
                     let fixtures: [String]?
                     if let focusedNames = targets.allowedNames, !focusedNames.isEmpty {
                         fixtures = focusedNames
-                    } else if Self.mentionsHousehold(sentence, bindings: bindings) {
-                        let allBound = bindings.map { targets.displayName($0) }
+                    } else if Self.mentionsHousehold(sentence, bindings: activeBindings) {
+                        let allBound = activeBindings.map { targets.displayName($0) }
                         fixtures = allBound.isEmpty ? nil : allBound
                     } else {
                         fixtures = nil
@@ -1197,7 +1236,8 @@ final class Controller {
                     let previous = recent(channel)
                     var state = "全局媒体键，播放状态未知"
                     if !shortcut && desktopEnabled { state += " · 目标应用 " + (target?.localizedName ?? "未选择") }
-                    let targets = shortcut ? nil : try HomeTargets(sentence,bindings:bindings,rooms:rooms,
+                    let activeBindings = effectiveHomeBindings
+                    let targets = shortcut ? nil : try HomeTargets(sentence,bindings:activeBindings,rooms:rooms,
                         afterQuery:lastWasHomeQuery && !previous.isEmpty)
                     let thought: String
                     if let targets, targets.statusFollowUp, let name = targets.allowedNames?.first {
@@ -1375,8 +1415,9 @@ final class Controller {
     func confirmPendingHomeFromRealtime() async throws -> (spoken: String, details: [String], warning: Bool)? {
         guard case .home(let home) = pending else { return nil }
         pending = nil
+        let activePool = effectiveHomeBindings
         guard ContinuousClock.now < home.expires, let hub,
-              home.items.allSatisfy({ bindings.contains($0.device) }) else {
+              home.items.allSatisfy({ activePool.contains($0.device) }) else {
             throw Problem.message("确认已失效，请重新说一遍。")
         }
         try await hub.validateBatch(home.items.map(\.device))
@@ -1384,7 +1425,7 @@ final class Controller {
         var details = [String]()
         for item in home.items {
             try Task.checkCancellation()
-            guard bindings.contains(item.device), ContinuousClock.now < home.expires else {
+            guard effectiveHomeBindings.contains(item.device), ContinuousClock.now < home.expires else {
                 throw Problem.message("操作已取消，未继续执行。")
             }
             let outcome = try await hub.executeAndVerify(item.call, device: item.device, displayName: item.displayName)

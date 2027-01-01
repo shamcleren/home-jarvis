@@ -219,7 +219,7 @@ final class RealtimeHub {
         var switches = [String]()
         var scenes = [String]()
         var shortcuts = [String]()
-        for item in controller.bindings {
+        for item in controller.effectiveHomeBindings {
             if item.phoneName != nil { shortcuts.append(item.name) }
             else if item.isScene { scenes.append(item.name) }
             else if item.isSwitch { switches.append(item.name) }
@@ -234,7 +234,7 @@ final class RealtimeHub {
         var roomLines = [String]()
         for room in RoomLighting.allCases {
             if let entityID = controller.rooms[room], !entityID.isEmpty,
-               let target = controller.bindings.first(where: { $0.entity == entityID }) {
+               let target = controller.effectiveHomeBindings.first(where: { $0.entity == entityID }) {
                 roomLines.append("\(room.label)→\(target.name)")
             }
         }
@@ -1183,7 +1183,7 @@ final class RealtimeHub {
             return Self.json(["ok": false, "error": "一次最多执行 6 项米家操作"])
         }
 
-        let bindings = controller.bindings
+        let bindings = controller.effectiveHomeBindings
         let rooms = controller.rooms
         let allAliases = bindings.map(\.name)
 
@@ -1200,9 +1200,13 @@ final class RealtimeHub {
                     !name.isEmpty && (alias.contains(name) || name.contains(alias))
                 }
                 let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = clean.isEmpty ? "这台设备" : clean
+                let errorText = controller.restrictToBoundTargets
+                    ? "还没绑定\(label)，暂时没法控制它。"
+                    : "家里没找到\(label)，暂时没法控制它。"
                 return Self.json([
                     "ok": false,
-                    "error": "还没绑定\(clean.isEmpty ? "这台设备" : clean)，暂时没法控制它。",
+                    "error": errorText,
                     "candidates": candidates.isEmpty ? Array(allAliases.prefix(10)) : candidates
                 ])
             }
@@ -1246,13 +1250,16 @@ final class RealtimeHub {
             return Self.json(["ok": true, "results": results])
         }
 
-        // Unified code-level whitelist & risk-tier evaluation (no Realtime bypass for high-risk writes).
+        // Unified code-level device scope & configurable confirmation evaluation.
         let decision = ExecutionPolicy.evaluate(
             toolCalls,
             entry: .realtime,
-            bindings: bindings,
+            bindings: controller.bindings,
+            discoveredBindings: controller.discoveredHomeBindings + (controller.catalog?.devices.flatMap(\.controls) ?? []),
             rooms: rooms,
-            desktopEnabled: controller.desktopEnabled
+            desktopEnabled: controller.desktopEnabled,
+            confirmationMode: controller.confirmationMode,
+            restrictToBoundTargets: controller.restrictToBoundTargets
         )
 
         let resolvedSteps: [HomeResolvedStep]

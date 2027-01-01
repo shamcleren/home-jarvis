@@ -145,48 +145,88 @@ private func mockCompatibleToolCalls(_ calls: [(name: String, arguments: String)
                 bindings: bindings
             )
             if case .deny(let msg) = unknown {
-                #expect(msg.contains("还没绑定地下室灯"))
+                #expect(msg.contains("没找到地下室灯"))
             } else {
-                Issue.record("\(entry) 未绑定设备必须硬拒绝")
+                Issue.record("\(entry) 未知设备必须硬拒绝")
             }
 
-            // 5. Batch write (2+ devices) -> highRiskWrite requiring confirmation
-            let batch = ExecutionPolicy.evaluate(
+            // 5. Batch write (2+ devices) -> autonomous allows directly; highRiskOnly requires confirmation
+            let batchAuto = ExecutionPolicy.evaluate(
                 [ToolCall(.homeOff, text: "客厅灯"), ToolCall(.homeOff, text: "卧室灯")],
                 entry: entry,
-                bindings: bindings
+                bindings: bindings,
+                confirmationMode: .autonomous
             )
-            if case .requireConfirmation(let risk, let prompt, let resolved) = batch {
+            if case .allow(_, let resolved) = batchAuto {
+                #expect(resolved.count == 2)
+            } else {
+                Issue.record("\(entry) 默认 autonomous 模式下批量写应直接放行")
+            }
+
+            let batchHighRisk = ExecutionPolicy.evaluate(
+                [ToolCall(.homeOff, text: "客厅灯"), ToolCall(.homeOff, text: "卧室灯")],
+                entry: entry,
+                bindings: bindings,
+                confirmationMode: .highRiskOnly
+            )
+            if case .requireConfirmation(let risk, let prompt, let resolved) = batchHighRisk {
                 #expect(risk == .highRiskWrite)
                 #expect(prompt.contains("客厅灯") && prompt.contains("卧室灯") && prompt.contains("确认"))
                 #expect(resolved.count == 2)
             } else {
-                Issue.record("\(entry) 批量写操作必须要求二次确认")
+                Issue.record("\(entry) highRiskOnly 模式下批量写操作必须要求二次确认")
             }
 
-            // 6. Scene activation -> highRiskWrite requiring confirmation
-            let scene = ExecutionPolicy.evaluate(
+            // 6. Scene activation -> autonomous allows directly; highRiskOnly requires confirmation
+            let sceneAuto = ExecutionPolicy.evaluate(
                 [ToolCall(.homeScene, text: "观影模式")],
                 entry: entry,
-                bindings: bindings
+                bindings: bindings,
+                confirmationMode: .autonomous
             )
-            if case .requireConfirmation(let risk, let prompt, _) = scene {
+            if case .allow = sceneAuto {
+                // ok
+            } else {
+                Issue.record("\(entry) 默认 autonomous 模式下常规场景应直接放行")
+            }
+
+            let sceneHighRisk = ExecutionPolicy.evaluate(
+                [ToolCall(.homeScene, text: "观影模式")],
+                entry: entry,
+                bindings: bindings,
+                confirmationMode: .highRiskOnly
+            )
+            if case .requireConfirmation(let risk, let prompt, _) = sceneHighRisk {
                 #expect(risk == .highRiskWrite)
                 #expect(prompt.contains("观影模式") && prompt.contains("确认"))
             } else {
-                Issue.record("\(entry) 场景切换必须要求二次确认")
+                Issue.record("\(entry) highRiskOnly 模式下场景切换必须要求二次确认")
             }
 
-            // 7. Sensitive non-lighting switch -> highRiskWrite requiring confirmation
+            // 7. Sensitive non-lighting switch -> requires confirmation even in autonomous mode
             let sensitive = ExecutionPolicy.evaluate(
                 [ToolCall(.homeOff, text: "客厅总闸开关")],
                 entry: entry,
-                bindings: bindings
+                bindings: bindings,
+                confirmationMode: .autonomous
             )
             if case .requireConfirmation(let risk, _, _) = sensitive {
                 #expect(risk == .highRiskWrite)
             } else {
                 Issue.record("\(entry) 敏感设备必须要求二次确认")
+            }
+
+            // 8. Strict mode requires confirmation even for single light
+            let strictSingle = ExecutionPolicy.evaluate(
+                [ToolCall(.homeOn, text: "客厅灯")],
+                entry: entry,
+                bindings: bindings,
+                confirmationMode: .strict
+            )
+            if case .requireConfirmation = strictSingle {
+                // ok
+            } else {
+                Issue.record("\(entry) strict 模式下单灯写操作必须要求二次确认")
             }
         }
 
@@ -295,6 +335,7 @@ private func mockCompatibleToolCalls(_ calls: [(name: String, arguments: String)
     @Test @MainActor func compatibleAndStandardHighRiskConfirmationLoopViaSpokenConfirmAndCancel() async throws {
         let ha = VerificationHA(states: ["light.living": "on", "light.kitchen": "on", "scene.movie": "unknown"])
         let controller = Controller()
+        controller.confirmationMode = .highRiskOnly
         controller.bindings = try sampleBindings()
         controller.hub = try HomeHub(
             address: "http://127.0.0.1:8123",
@@ -366,6 +407,7 @@ private func mockCompatibleToolCalls(_ calls: [(name: String, arguments: String)
     @Test @MainActor func realtimeEntryEnforcesUnifiedHighRiskConfirmationAndNeverBypasses() async throws {
         let ha = VerificationHA(states: ["light.living": "on", "light.kitchen": "on", "scene.movie": "unknown"])
         let controller = Controller()
+        controller.confirmationMode = .highRiskOnly
         controller.bindings = try sampleBindings()
         controller.hub = try HomeHub(
             address: "http://127.0.0.1:8123",
@@ -441,7 +483,7 @@ private func mockCompatibleToolCalls(_ calls: [(name: String, arguments: String)
         )
         let unknownJSON = try #require(JSONSerialization.jsonObject(with: Data(unknownOut.utf8)) as? JSONObj)
         #expect(unknownJSON["ok"] as? Bool == false)
-        #expect((unknownJSON["error"] as? String)?.contains("还没绑定地下室灯") == true)
+        #expect((unknownJSON["error"] as? String)?.contains("地下室灯") == true)
         #expect(await ha.posts.count == 2)
     }
 
@@ -482,6 +524,7 @@ private func mockCompatibleToolCalls(_ calls: [(name: String, arguments: String)
             stuckEntities: ["light.living"]
         )
         let controller = Controller()
+        controller.confirmationMode = .highRiskOnly
         controller.bindings = try sampleBindings()
         controller.hub = try HomeHub(
             address: "http://127.0.0.1:8123",
@@ -528,5 +571,141 @@ private func mockCompatibleToolCalls(_ calls: [(name: String, arguments: String)
         #expect(postsAfterConfirm.count == postsBeforeConfirm + 1)
         #expect(!postsAfterConfirm.contains(where: { $0.entity == "light.kitchen" }))
         #expect(await stuckHA.states["light.kitchen"] == "off")
+    }
+
+    @Test @MainActor func defaultAutonomousExecutesDirectlyAndStrictModeConfirmsSingleLight() async throws {
+        let ha = VerificationHA(states: ["light.living": "off", "light.kitchen": "off", "scene.movie": "unknown"])
+        let controller = Controller()
+        #expect(controller.confirmationMode == .autonomous)
+        #expect(controller.restrictToBoundTargets == false)
+        controller.bindings = try sampleBindings()
+        controller.hub = try HomeHub(
+            address: "http://127.0.0.1:8123",
+            key: "fixture",
+            verificationDelaysMs: [0]
+        ) { try await ha.send($0) }
+
+        let compatBrain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen2.5:7b"
+        ) { request in
+            let raw = try #require(request.httpBody)
+            let body = try #require(JSONSerialization.jsonObject(with: raw) as? JSONObj)
+            let userMsg = ((body["messages"] as? [JSONObj])?.last)?["content"] as? String ?? ""
+            let current = userMsg.components(separatedBy: "当前输入：\n").last ?? userMsg
+            if current.contains("都打开") {
+                return try mockCompatibleToolCalls([
+                    (CompatibleBrain.homeControlToolName, #"{"action":"turn_on","target":"客厅灯"}"#),
+                    (CompatibleBrain.homeControlToolName, #"{"action":"turn_on","target":"厨房灯"}"#)
+                ])
+            }
+            if current.contains("观影模式") {
+                return try mockCompatibleToolCalls([
+                    (CompatibleBrain.homeControlToolName, #"{"action":"activate_scene","target":"观影模式"}"#)
+                ])
+            }
+            return try mockCompatibleToolCalls([
+                (CompatibleBrain.homeControlToolName, #"{"action":"turn_off","target":"客厅灯"}"#)
+            ])
+        }
+        controller.configureCompatible(compatBrain)
+
+        // Default autonomous mode: batch write and scene execute directly without confirmation!
+        let batchRes = await controller.handle(.text("把客厅灯和厨房灯都打开"))
+        #expect(batchRes.warning != true)
+        #expect(batchRes.pending == nil)
+        #expect(await ha.states["light.living"] == "on")
+        #expect(await ha.states["light.kitchen"] == "on")
+
+        let sceneRes = await controller.handle(.text("切换观影模式"))
+        #expect(sceneRes.warning != true)
+        #expect(sceneRes.pending == nil)
+        #expect(await ha.posts.count == 3)
+
+        // Realtime in default autonomous mode also executes batch directly.
+        let rtOut = await controller.realtimeHub.runSingleTool(
+            RealtimeFunctionCall(
+                callID: "rt_auto_batch",
+                name: "control_home",
+                arguments: #"{"operations":[{"op":"off","device":"客厅灯"},{"op":"off","device":"厨房灯"}]}"#
+            ),
+            turnID: UUID()
+        )
+        let rtJSON = try #require(JSONSerialization.jsonObject(with: Data(rtOut.utf8)) as? JSONObj)
+        #expect(rtJSON["ok"] as? Bool == true)
+        #expect(rtJSON["requires_confirmation"] == nil)
+        #expect(await ha.states["light.living"] == "off")
+        #expect(await ha.states["light.kitchen"] == "off")
+
+        // Switch to strict mode: even a single light write requires confirmation (0 HA writes until confirmed).
+        controller.confirmationMode = .strict
+        let postsBeforeStrict = await ha.posts.count
+        let strictPrompt = await controller.handle(.text("关闭客厅灯"))
+        #expect(strictPrompt.pending != nil)
+        #expect(await ha.posts.count == postsBeforeStrict)
+
+        let strictCancel = await controller.handle(.text("取消"))
+        #expect(strictCancel.pending == nil)
+        #expect(await ha.posts.count == postsBeforeStrict)
+    }
+
+    @Test @MainActor func configurableDeviceScopeAllowsDiscoveredHACatalogAndBlocksHallucinations() async throws {
+        let suite = "local.homejarvis.policy.scope." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let ha = VerificationHA(states: ["light.living": "off", "light.study": "off"])
+        let controller = Controller()
+        controller.bindings = try HomeBinding.parse("客厅灯=light.living")
+        controller.discoveredHomeBindings = try HomeBinding.parse("书房吸顶灯=light.study")
+        controller.hub = try HomeHub(
+            address: "http://127.0.0.1:8123",
+            key: "fixture",
+            verificationDelaysMs: [0]
+        ) { try await ha.send($0) }
+
+        let brain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen2.5:7b"
+        ) { request in
+            let raw = try #require(request.httpBody)
+            let body = try #require(JSONSerialization.jsonObject(with: raw) as? JSONObj)
+            let userMsg = ((body["messages"] as? [JSONObj])?.last)?["content"] as? String ?? ""
+            let current = userMsg.components(separatedBy: "当前输入：\n").last ?? userMsg
+            if current.contains("书房吸顶灯") {
+                return try mockCompatibleToolCalls([
+                    (CompatibleBrain.homeControlToolName, #"{"action":"turn_on","target":"书房吸顶灯"}"#)
+                ])
+            }
+            return try mockCompatibleToolCalls([
+                (CompatibleBrain.homeControlToolName, #"{"action":"turn_on","target":"地下室灯"}"#)
+            ])
+        }
+        controller.configureCompatible(brain)
+
+        // 1. Default restrictToBoundTargets == false: AI can control real HA-discovered device ("书房吸顶灯").
+        #expect(controller.restrictToBoundTargets == false)
+        let studyRes = await controller.handle(.text("打开书房吸顶灯"))
+        #expect(studyRes.warning != true)
+        #expect(studyRes.answer == "书房吸顶灯已经打开了。")
+        #expect(await ha.states["light.study"] == "on")
+
+        // 2. Hallucinated device ("地下室灯") not in manual bindings or HA catalog -> blocked with 0 HA writes.
+        let postsBeforeHallucination = await ha.posts.count
+        let hallucinatedRes = await controller.handle(.text("打开地下室灯"))
+        #expect(hallucinatedRes.warning == true)
+        #expect(await ha.posts.count == postsBeforeHallucination)
+
+        // 3. Switch restrictToBoundTargets = true: non-manual HA-discovered device ("书房吸顶灯") is blocked!
+        controller.restrictToBoundTargets = true
+        let restrictedRes = await controller.handle(.text("打开书房吸顶灯"))
+        #expect(restrictedRes.warning == true)
+        #expect(await ha.posts.count == postsBeforeHallucination)
+
+        // 4. Persistence round-trip via UserDefaults (zero Keychain access).
+        ExecutionPolicy.saveConfirmationMode(.strict, in: defaults)
+        ExecutionPolicy.saveRestrictToBoundTargets(true, in: defaults)
+        #expect(ExecutionPolicy.loadConfirmationMode(in: defaults) == .strict)
+        #expect(ExecutionPolicy.loadRestrictToBoundTargets(in: defaults) == true)
     }
 }

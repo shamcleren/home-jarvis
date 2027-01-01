@@ -7,6 +7,27 @@ public enum ExecutionEntry: String, Equatable, Sendable {
     case compatible
 }
 
+/// Configurable confirmation policy shared across Standard, Realtime, and Compatible/Local paths.
+public enum ExecutionConfirmationMode: String, CaseIterable, Codable, Sendable {
+    /// Default: single-device, batch lighting, and regular scenes execute directly without extra confirmation.
+    case autonomous
+    /// Single-device common controls execute directly; batch writes (2+) and scenes require confirmation.
+    case highRiskOnly
+    /// All household write operations require explicit confirmation.
+    case strict
+
+    public static let preferenceKey = "jarvis.execution.confirmationMode"
+    public static let defaultMode: Self = .autonomous
+
+    public var label: String {
+        switch self {
+        case .autonomous: "免确认（直接执行）"
+        case .highRiskOnly: "仅批量与场景确认"
+        case .strict: "全部写操作确认"
+        }
+    }
+}
+
 /// Unified risk tier shared across standard, Realtime, and compatible/local entry points.
 public enum ExecutionRiskLevel: String, Equatable, Sendable {
     case readOnly
@@ -47,9 +68,55 @@ public enum ExecutionDecision: Equatable, Sendable {
     case deny(message: String)
 }
 
-/// Unified code-level whitelist verification, risk tiering, and confirmation policy
+/// Unified code-level device scope verification, configurable confirmation policy, and risk tiering
 /// shared across Standard (CloudBrain), OpenAI Realtime, and Compatible/Local paths.
 public enum ExecutionPolicy {
+    public static let restrictToBoundTargetsPreferenceKey = "jarvis.execution.restrictToBoundTargets"
+
+    public static func loadConfirmationMode(in defaults: UserDefaults = .standard) -> ExecutionConfirmationMode {
+        guard let raw = defaults.string(forKey: ExecutionConfirmationMode.preferenceKey),
+              let mode = ExecutionConfirmationMode(rawValue: raw) else {
+            return .defaultMode
+        }
+        return mode
+    }
+
+    public static func saveConfirmationMode(_ mode: ExecutionConfirmationMode, in defaults: UserDefaults = .standard) {
+        defaults.set(mode.rawValue, forKey: ExecutionConfirmationMode.preferenceKey)
+    }
+
+    public static func loadRestrictToBoundTargets(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: restrictToBoundTargetsPreferenceKey) as? Bool ?? false
+    }
+
+    public static func saveRestrictToBoundTargets(_ restricted: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(restricted, forKey: restrictToBoundTargetsPreferenceKey)
+    }
+
+    /// Computes the effective home device pool according to `restrictToBoundTargets`.
+    /// - When `true`: strictly returns manually bound whitelist devices (`bound`).
+    /// - When `false` (default): merges manually bound devices with HA-discovered real devices,
+    ///   preserving manual aliases on conflict and sorting newly discovered devices deterministically for KV cache stability.
+    public static func effectiveBindings(
+        bound: [HomeBinding],
+        discovered: [HomeBinding],
+        restrictToBoundTargets: Bool
+    ) -> [HomeBinding] {
+        if restrictToBoundTargets || discovered.isEmpty {
+            return bound
+        }
+        var seenEntities = Set(bound.map(\.entity))
+        var seenNames = Set(bound.map(\.name))
+        var extra = [HomeBinding]()
+        for item in discovered {
+            guard seenEntities.insert(item.entity).inserted,
+                  seenNames.insert(item.name).inserted else { continue }
+            extra.append(item)
+        }
+        extra.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return bound + extra
+    }
+
     private static let confirmPhrases: Set<String> = [
         "确认", "确认执行", "好的", "好", "好啊", "好呀", "好吧",
         "执行", "执行吧", "可以", "行", "没问题", "嗯", "嗯嗯",
@@ -68,7 +135,7 @@ public enum ExecutionPolicy {
         "电源", "总开关", "插座", "空调", "热水器", "净水", "扫地"
     ]
 
-    /// Parses a standalone confirmation or cancellation reply when a high-risk action is pending.
+    /// Parses a standalone confirmation or cancellation reply when a pending action is awaiting approval.
     /// Compound utterances with extra instructions return `nil` so they are never misclassified.
     public static func parseConfirmationIntent(_ raw: String) -> ConfirmationIntent? {
         let compact = raw.filter { !$0.isWhitespace && !$0.isPunctuation }
@@ -104,8 +171,8 @@ public enum ExecutionPolicy {
         return false
     }
 
-    /// Resolves a user/model-supplied device name strictly against the bound `HomeBinding` whitelist.
-    /// Never guesses or substitutes an unbound device.
+    /// Resolves a user/model-supplied device name strictly against the active device pool.
+    /// Never guesses or substitutes an unknown/hallucinated device.
     public static func resolveBinding(
         _ rawName: String,
         in bindings: [HomeBinding],
@@ -140,27 +207,29 @@ public enum ExecutionPolicy {
         return nil
     }
 
-    /// Returns true if the bound device is a sensitive non-lighting control that requires confirmation.
+    /// Returns true if the bound device is a sensitive non-lighting control (e.g., lock, breaker, alarm).
     public static func isSensitiveDevice(_ device: HomeBinding, rooms: [RoomLighting: String] = [:]) -> Bool {
-        if device.isScene { return true }
+        if device.isScene { return false }
         if sensitiveDeviceKeywords.contains(where: { device.name.contains($0) }) {
             return true
         }
-        // Standard lights and room-mapped lighting switches are treated as regular lighting controls.
         if !device.isSwitch { return false }
         if rooms.values.contains(device.entity) { return false }
         if device.name.contains("灯") || device.name.contains("开关") { return false }
         return true
     }
 
-    /// Evaluates a sequence of tool calls against the unified whitelist and risk-tier policy.
+    /// Evaluates a sequence of tool calls against the unified device scope, confirmation mode, and risk-tier policy.
     public static func evaluate(
         _ steps: [ToolCall],
         entry: ExecutionEntry,
         bindings: [HomeBinding],
+        discoveredBindings: [HomeBinding] = [],
         rooms: [RoomLighting: String] = [:],
         displayNames: [String: String] = [:],
-        desktopEnabled: Bool = false
+        desktopEnabled: Bool = false,
+        confirmationMode: ExecutionConfirmationMode = .defaultMode,
+        restrictToBoundTargets: Bool = false
     ) -> ExecutionDecision {
         guard !steps.isEmpty else {
             return .allow(risk: .readOnly, resolvedHome: [])
@@ -180,8 +249,13 @@ public enum ExecutionPolicy {
             return .allow(risk: .highRiskWrite, resolvedHome: [])
         }
 
-        // 2. Household actions: strict code-level whitelist verification + unified risk tiering.
+        // 2. Household actions: code-level device scope verification + configurable confirmation policy.
         if steps.contains(where: { $0.action.household }) {
+            let allowedPool = effectiveBindings(
+                bound: bindings,
+                discovered: discoveredBindings,
+                restrictToBoundTargets: restrictToBoundTargets
+            )
             var resolved = [HomeResolvedStep]()
             resolved.reserveCapacity(steps.count)
 
@@ -193,9 +267,13 @@ public enum ExecutionPolicy {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .replacingOccurrences(of: "「", with: "")
                     .replacingOccurrences(of: "」", with: "")
-                guard let device = resolveBinding(rawTarget, in: bindings, rooms: rooms) else {
+                guard let device = resolveBinding(rawTarget, in: allowedPool, rooms: rooms) else {
                     let label = rawTarget.isEmpty ? "这台设备" : rawTarget
-                    return .deny(message: "还没绑定\(label)，暂时没法控制它。")
+                    if restrictToBoundTargets {
+                        return .deny(message: "还没绑定\(label)，暂时没法控制它。")
+                    } else {
+                        return .deny(message: "家里没找到\(label)，暂时没法控制它。")
+                    }
                 }
                 let normalizedCall = ToolCall(step.action, value: step.value, text: device.name)
                 let description: String
@@ -223,20 +301,29 @@ public enum ExecutionPolicy {
                 return .allow(risk: .standardWrite, resolvedHome: resolved)
             }
 
-            // High-risk writes require explicit confirmation across ALL three entry points:
-            // - Batch writes (2+ home write steps)
-            // - Scene activations
-            // - Sensitive non-lighting devices
             let isBatchWrite = writeSteps.count >= 2
             let hasScene = writeSteps.contains { $0.call.action == .homeScene || $0.device.isScene }
             let hasSensitive = writeSteps.contains { isSensitiveDevice($0.device, rooms: rooms) }
 
-            if isBatchWrite || hasScene || hasSensitive {
+            let needsConfirmation: Bool
+            switch confirmationMode {
+            case .autonomous:
+                // Default trusted mode: single-device, batch lighting, and regular scenes execute directly;
+                // only truly sensitive non-lighting devices (locks, breakers, alarms) still prompt.
+                needsConfirmation = hasSensitive
+            case .highRiskOnly:
+                needsConfirmation = isBatchWrite || hasScene || hasSensitive
+            case .strict:
+                needsConfirmation = true
+            }
+
+            if needsConfirmation {
                 let prompt = confirmationPrompt(for: writeSteps)
                 return .requireConfirmation(risk: .highRiskWrite, prompt: prompt, resolvedHome: resolved)
             }
 
-            return .allow(risk: .standardWrite, resolvedHome: resolved)
+            let risk: ExecutionRiskLevel = (isBatchWrite || hasScene || hasSensitive) ? .highRiskWrite : .standardWrite
+            return .allow(risk: risk, resolvedHome: resolved)
         }
 
         // 3. Low-risk local media playback and system-audio controls.
@@ -250,7 +337,7 @@ public enum ExecutionPolicy {
         return .deny(message: "这个操作暂时不支持。")
     }
 
-    /// Generates a concise, natural Mandarin confirmation prompt for high-risk home writes.
+    /// Generates a concise, natural Mandarin confirmation prompt for pending home writes.
     public static func confirmationPrompt(for writeSteps: [HomeResolvedStep]) -> String {
         guard !writeSteps.isEmpty else { return "确认执行这个操作吗？" }
         if writeSteps.count == 1, let only = writeSteps.first {
