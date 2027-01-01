@@ -156,6 +156,8 @@ def build_request_payload(
     turns: list[dict],
     tools: list[dict] | None = None,
     use_max_completion_tokens: bool = False,
+    reasoning_effort_override: str | None = None,
+    drop_temperature: bool = False,
 ) -> dict:
     """Build OpenAI-compatible Chat Completions request body.
 
@@ -165,7 +167,8 @@ def build_request_payload(
       sent as `reasoning_effort` (which Google maps to native `thinkingLevel`
       on Gemini 3/4). `thinking_budget` is NEVER sent.
     - For OpenAI newer reasoning models, `max_tokens` falls back to
-      `max_completion_tokens` when `use_max_completion_tokens=True`.
+      `max_completion_tokens` when `use_max_completion_tokens=True`, and
+      function-tool conflicts fall back to `reasoning_effort="none"`.
     """
     payload: dict = {
         "model": options.model,
@@ -180,13 +183,19 @@ def build_request_payload(
     reasoning_effort = getattr(options, "reasoning_effort", None)
     thinking_level = getattr(options, "thinking_level", None)
 
-    if provider == "gemini":
+    if reasoning_effort_override is not None:
+        payload["reasoning_effort"] = reasoning_effort_override
+    elif provider == "gemini":
         level = thinking_level or reasoning_effort
         if level:
             payload["reasoning_effort"] = level
     else:
         if reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort
+
+    temperature = getattr(options, "temperature", None)
+    if temperature is not None and not drop_temperature:
+        payload["temperature"] = temperature
 
     max_tokens = getattr(options, "max_tokens", None)
     if isinstance(max_tokens, int) and max_tokens > 0:
@@ -218,6 +227,37 @@ def _should_retry_max_completion_tokens(status: int, body_text: str, payload: di
     )
 
 
+def _should_retry_reasoning_effort_none(
+    provider: str,
+    status: int,
+    body_text: str,
+    payload: dict,
+) -> bool:
+    if provider not in ("gpt", "openai") or status != 400:
+        return False
+    if payload.get("reasoning_effort") == "none":
+        return False
+    lower = body_text.lower()
+    return (
+        "function tools conflict" in lower
+        or ("reasoning_effort" in lower and "none" in lower)
+    )
+
+
+def _should_retry_drop_temperature(
+    provider: str,
+    status: int,
+    body_text: str,
+    payload: dict,
+) -> bool:
+    if provider not in ("gpt", "openai") or status != 400 or "temperature" not in payload:
+        return False
+    lower = body_text.lower()
+    return "temperature" in lower and (
+        "unsupported" in lower or "not supported" in lower or "only the default" in lower
+    )
+
+
 def request_completion(
     options,
     turns: list[dict],
@@ -237,12 +277,16 @@ def request_completion(
             headers["Authorization"] = "Bearer " + api_key
 
     use_mct = False
-    for attempt in range(2):
+    reasoning_override: str | None = None
+    drop_temperature = False
+    for attempt in range(4):
         payload = build_request_payload(
             options,
             turns,
             tools=tools,
             use_max_completion_tokens=use_mct,
+            reasoning_effort_override=reasoning_override,
+            drop_temperature=drop_temperature,
         )
         try:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -264,9 +308,23 @@ def request_completion(
                 ) from exc
             if response.status != 200:
                 text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-                if attempt == 0 and _should_retry_max_completion_tokens(response.status, text, payload):
-                    use_mct = True
-                    continue
+                if attempt < 3:
+                    retried = False
+                    if not use_mct and _should_retry_max_completion_tokens(response.status, text, payload):
+                        use_mct = True
+                        retried = True
+                    if reasoning_override != "none" and _should_retry_reasoning_effort_none(
+                        endpoint["provider"], response.status, text, payload
+                    ):
+                        reasoning_override = "none"
+                        retried = True
+                    if not drop_temperature and _should_retry_drop_temperature(
+                        endpoint["provider"], response.status, text, payload
+                    ):
+                        drop_temperature = True
+                        retried = True
+                    if retried:
+                        continue
                 detail = sanitize_error_text(text)
                 raise ServiceError(f"HTTP {response.status}" + (f": {detail}" if detail else ""))
             return json.loads(raw)

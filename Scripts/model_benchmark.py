@@ -208,7 +208,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--allow-paid", action="store_true")
     run.add_argument(
         "--reasoning-effort",
-        choices=["minimal", "low", "medium", "high"],
+        choices=["none", "minimal", "low", "medium", "high"],
         default=None,
     )
     run.add_argument(

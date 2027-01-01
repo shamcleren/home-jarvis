@@ -143,6 +143,62 @@ class ModelBenchmarkTests(unittest.TestCase):
                 self.assertNotIn("max_tokens", second_body)
                 self.assertEqual(second_body["reasoning_effort"], "low")
 
+    def test_openai_reasoning_effort_none_passthrough_and_400_tools_conflict_fallback(self):
+        # 1. CLI parser accepts --reasoning-effort none and passes it through
+        parsed = bench._build_parser().parse_args(
+            ["run", "openai", "gpt-6-luna", "--reasoning-effort", "none", "--allow-paid"]
+        )
+        self.assertEqual(parsed.reasoning_effort, "none")
+        payload = providers.build_request_payload(
+            parsed,
+            [{"role": "user", "content": "hi"}],
+            tools=jarvis_v2.JARVIS_V2_TOOLS,
+        )
+        self.assertEqual(payload["reasoning_effort"], "none")
+
+        # 2. Automatic fallback on HTTP 400 function-tools conflict (+ unsupported temperature drop)
+        opts = SimpleNamespace(
+            provider="openai",
+            model="gpt-6.3-astra",
+            temperature=0.2,
+            allow_paid=True,
+        )
+        turns = [{"role": "user", "content": "把客厅灯关了"}]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-dummy-test-key-5678"}, clear=False):
+            with patch.object(bench, "HTTPSConnection") as https_cls:
+                r1 = SimpleNamespace(
+                    status=400,
+                    read=lambda _n=None: (
+                        b'{"error":{"message":"On this model, function tools conflict with the default '
+                        b'\'reasoning_effort\' in Chat Completions. To disable reasoning in Chat, set '
+                        b'\'reasoning_effort\' to \'none\'."}}'
+                    ),
+                )
+                r2 = SimpleNamespace(
+                    status=400,
+                    read=lambda _n=None: (
+                        b'{"error":{"message":"Unsupported value: \'temperature\' does not support 0.2 with this model. Only the default (1) value is supported."}}'
+                    ),
+                )
+                r3 = SimpleNamespace(
+                    status=200,
+                    read=lambda _n=None: json.dumps(
+                        {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}
+                    ).encode(),
+                )
+                https_cls.return_value.getresponse.side_effect = [r1, r2, r3]
+                out = bench.request_completion(opts, turns, tools=jarvis_v2.JARVIS_V2_TOOLS)
+                self.assertEqual(out["choices"][0]["message"]["content"], "ok")
+                b1 = json.loads(https_cls.return_value.request.call_args_list[0].args[2])
+                b2 = json.loads(https_cls.return_value.request.call_args_list[1].args[2])
+                b3 = json.loads(https_cls.return_value.request.call_args_list[2].args[2])
+                self.assertNotIn("reasoning_effort", b1)
+                self.assertEqual(b1["temperature"], 0.2)
+                self.assertEqual(b2["reasoning_effort"], "none")
+                self.assertEqual(b2["temperature"], 0.2)
+                self.assertEqual(b3["reasoning_effort"], "none")
+                self.assertNotIn("temperature", b3)
+
     def test_secret_sanitization_and_cost_estimation(self):
         cleaned = providers.sanitize_error_text("Auth failed: Bearer sk-secret1234567890 AIzaSySecretKey999999")
         self.assertNotIn("sk-secret", cleaned)
