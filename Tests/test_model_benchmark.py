@@ -199,6 +199,221 @@ class ModelBenchmarkTests(unittest.TestCase):
                 self.assertEqual(b3["reasoning_effort"], "none")
                 self.assertNotIn("temperature", b3)
 
+    def test_responses_api_request_and_output_normalization(self):
+        # Verify Chat -> Responses multi-turn conversion (system, user, assistant tool_calls, tool output)
+        opts = SimpleNamespace(
+            provider="openai",
+            model="gpt-6.3-astra",
+            reasoning_effort="low",
+            max_tokens=512,
+            api_mode="responses",
+        )
+        turns = [
+            {"role": "system", "content": "你是家庭语音助手。"},
+            {"role": "user", "content": "把客厅灯关了"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_123",
+                        "type": "function",
+                        "function": {
+                            "name": "home_control",
+                            "arguments": json.dumps({"action": "turn_off", "target": "客厅灯"}, ensure_ascii=False),
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_123",
+                "name": "home_control",
+                "content": json.dumps({"ok": True, "device": "客厅灯", "state": "off"}, ensure_ascii=False),
+            },
+        ]
+        req = providers.build_responses_payload(opts, turns, tools=jarvis_v2.JARVIS_V2_TOOLS)
+        self.assertEqual(req["model"], "gpt-6.3-astra")
+        self.assertEqual(req["instructions"], "你是家庭语音助手。")
+        self.assertEqual(req["reasoning"], {"effort": "low"})
+        self.assertEqual(req["max_output_tokens"], 512)
+        self.assertEqual(req["tools"][0]["type"], "function")
+        self.assertEqual(req["tools"][0]["name"], "home_status")
+        self.assertNotIn("function", req["tools"][0])
+        self.assertEqual(req["input"][0], {"role": "user", "content": "把客厅灯关了"})
+        self.assertEqual(req["input"][1]["type"], "function_call")
+        self.assertEqual(req["input"][1]["call_id"], "call_123")
+        self.assertEqual(req["input"][2]["type"], "function_call_output")
+        self.assertEqual(req["input"][2]["call_id"], "call_123")
+
+        # Verify Responses -> Chat normalization for tool call + usage
+        resp_fc = {
+            "id": "resp_1",
+            "model": "gpt-6.3-astra",
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "summary": []},
+                {
+                    "type": "function_call",
+                    "call_id": "call_abc",
+                    "name": "home_control",
+                    "arguments": '{"action":"turn_off","target":"客厅灯"}',
+                },
+            ],
+            "usage": {"input_tokens": 210, "output_tokens": 35, "total_tokens": 245},
+        }
+        norm_fc = providers.normalize_responses_output(resp_fc)
+        self.assertEqual(norm_fc["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(norm_fc["choices"][0]["message"]["tool_calls"][0]["id"], "call_abc")
+        self.assertEqual(norm_fc["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "home_control")
+        self.assertEqual(providers.extract_usage(norm_fc), {"promptTokens": 210, "completionTokens": 35, "totalTokens": 245})
+
+        # Verify Responses -> Chat normalization for text message
+        resp_msg = {
+            "id": "resp_2",
+            "model": "gpt-6.3-astra",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "已为您关闭客厅灯。"}],
+                }
+            ],
+            "usage": {"input_tokens": 260, "output_tokens": 12, "total_tokens": 272},
+        }
+        norm_msg = providers.normalize_responses_output(resp_msg)
+        self.assertEqual(norm_msg["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(norm_msg["choices"][0]["message"]["content"], "已为您关闭客厅灯。")
+        self.assertNotIn("tool_calls", norm_msg["choices"][0]["message"])
+
+    def test_no_think_flag_passthrough_for_local_and_compatible_only(self):
+        parser = bench._build_parser()
+        local_opts = parser.parse_args(["run", "local", "qwen3:8b", "--no-think"])
+        self.assertTrue(local_opts.no_think)
+        local_payload = providers.build_request_payload(local_opts, [{"role": "user", "content": "hi"}])
+        self.assertIs(local_payload["think"], False)
+        self.assertEqual(local_payload["chat_template_kwargs"], {"enable_thinking": False})
+
+        compat_opts = parser.parse_args(
+            ["run", "compatible", "qwen3:8b", "--base-url", "http://127.0.0.1:11435/v1", "--no-think"]
+        )
+        compat_payload = providers.build_request_payload(compat_opts, [{"role": "user", "content": "hi"}])
+        self.assertIs(compat_payload["think"], False)
+        self.assertEqual(compat_payload["chat_template_kwargs"], {"enable_thinking": False})
+
+        # Not injected when omitted or on cloud openai provider
+        default_local = parser.parse_args(["run", "local", "qwen3:8b"])
+        self.assertNotIn("think", providers.build_request_payload(default_local, [{"role": "user", "content": "hi"}]))
+        cloud_opts = parser.parse_args(["run", "openai", "gpt-6-luna", "--no-think", "--allow-paid"])
+        self.assertNotIn("think", providers.build_request_payload(cloud_opts, [{"role": "user", "content": "hi"}]))
+
+    def test_real_loopback_http_400_auto_switches_to_v1_responses(self):
+        def responder(payload, path):
+            if path == "/v1/chat/completions":
+                if payload.get("reasoning_effort") == "none":
+                    return 400, {
+                        "error": {
+                            "message": "Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', 'high', 'xhigh'."
+                        }
+                    }
+                return 400, {
+                    "error": {
+                        "message": "On this model, function tools conflict with the default 'reasoning_effort' in Chat Completions. To disable reasoning in Chat, set 'reasoning_effort' to 'none'. For reasoning across tool turns, check whether /v1/responses supports your model and settings."
+                    }
+                }
+            if path == "/v1/responses":
+                inp = payload.get("input") or []
+                has_tool_out = any(isinstance(i, dict) and i.get("type") == "function_call_output" for i in inp)
+                if not has_tool_out:
+                    return 200, {
+                        "id": "resp_step1",
+                        "model": payload["model"],
+                        "status": "completed",
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "call_lr_off",
+                                "name": "home_control",
+                                "arguments": json.dumps({"action": "turn_off", "target": "客厅灯"}, ensure_ascii=False),
+                            }
+                        ],
+                        "usage": {"input_tokens": 150, "output_tokens": 25, "total_tokens": 175},
+                    }
+                return 200, {
+                    "id": "resp_step2",
+                    "model": payload["model"],
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "好的，已经把客厅灯关掉了。"}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 220, "output_tokens": 16, "total_tokens": 236},
+                }
+            return 404, {"error": f"unexpected path {path}"}
+
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                received.append({"path": self.path, "payload": payload})
+                status, body = responder(payload, self.path)
+                encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            turn_off_case = next(c for c in jarvis_v2.JARVIS_V2_CASES if c["id"] == "A-L1-03")
+            opts = SimpleNamespace(
+                provider="openai",
+                model="gpt-6.3-astra",
+                base_url=f"http://127.0.0.1:{port}/v1/chat/completions",
+                api_mode="auto",
+                allow_paid=True,
+            )
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-loopback-key"}, clear=False):
+                row = jarvis_v2.evaluate_jarvis_v2_case(turn_off_case, opts, bench.request_completion)
+            self.assertTrue(row["passed"], f"row failed: {row}")
+            self.assertEqual(row["verdict"], "correct")
+            self.assertEqual(row["totalTokens"], 175 + 236)
+            paths = [r["path"] for r in received]
+            self.assertIn("/v1/chat/completions", paths)
+            self.assertEqual(paths.count("/v1/responses"), 2)
+
+            # Also verify explicit --api-mode responses skips /v1/chat/completions entirely
+            received.clear()
+            opts_explicit = SimpleNamespace(
+                provider="openai",
+                model="gpt-6.3-astra",
+                base_url=f"http://127.0.0.1:{port}/v1/chat/completions",
+                api_mode="responses",
+                reasoning_effort="low",
+                allow_paid=True,
+            )
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-loopback-key"}, clear=False):
+                row2 = jarvis_v2.evaluate_jarvis_v2_case(turn_off_case, opts_explicit, bench.request_completion)
+            self.assertTrue(row2["passed"])
+            self.assertEqual([r["path"] for r in received], ["/v1/responses", "/v1/responses"])
+            self.assertEqual(received[0]["payload"]["reasoning"], {"effort": "low"})
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_secret_sanitization_and_cost_estimation(self):
         cleaned = providers.sanitize_error_text("Auth failed: Bearer sk-secret1234567890 AIzaSySecretKey999999")
         self.assertNotIn("sk-secret", cleaned)

@@ -208,8 +208,18 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--allow-paid", action="store_true")
     run.add_argument(
         "--reasoning-effort",
-        choices=["none", "minimal", "low", "medium", "high"],
+        choices=["none", "minimal", "low", "medium", "high", "xhigh"],
         default=None,
+    )
+    run.add_argument(
+        "--api-mode",
+        choices=["auto", "chat", "responses"],
+        default="auto",
+    )
+    run.add_argument(
+        "--no-think",
+        action="store_true",
+        default=False,
     )
     run.add_argument(
         "--thinking-level",

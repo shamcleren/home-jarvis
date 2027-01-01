@@ -24,6 +24,7 @@ class RequestError(Exception):
 PROVIDERS = ("local", "gpt", "openai", "gemini", "compatible")
 
 OPENAI_DEFAULT_URL = "https://api.openai.com/v1/chat/completions"
+OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 GEMINI_OPENAI_COMPAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 
 # Public reference pricing in USD per 1M tokens (input, output).
@@ -72,6 +73,8 @@ def normalize_chat_url(raw_url: str) -> str:
     path = parsed.path.rstrip("/")
     if not path:
         path = "/v1/chat/completions"
+    elif path.endswith("/responses"):
+        pass
     elif path.endswith("/v1") or path.endswith("/openai"):
         path = f"{path}/chat/completions"
     elif not path.endswith("/chat/completions"):
@@ -197,12 +200,200 @@ def build_request_payload(
     if temperature is not None and not drop_temperature:
         payload["temperature"] = temperature
 
+    if getattr(options, "no_think", False) and provider in ("local", "compatible"):
+        payload["think"] = False
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+
     max_tokens = getattr(options, "max_tokens", None)
     if isinstance(max_tokens, int) and max_tokens > 0:
         key = "max_completion_tokens" if use_max_completion_tokens else "max_tokens"
         payload[key] = max_tokens
 
     return payload
+
+
+def derive_responses_endpoint(endpoint: dict) -> dict:
+    """Derive the OpenAI /v1/responses endpoint metadata from a resolved endpoint."""
+    derived = dict(endpoint)
+    path = endpoint["path"]
+    if path.endswith("/chat/completions"):
+        new_path = path[: -len("/chat/completions")] + "/responses"
+    elif path.endswith("/responses"):
+        new_path = path
+    else:
+        parsed = urlparse(OPENAI_RESPONSES_URL)
+        derived.update(
+            scheme=parsed.scheme,
+            host=parsed.hostname,
+            port=parsed.port,
+            path=parsed.path,
+            url=OPENAI_RESPONSES_URL,
+            is_loopback=is_loopback_host(parsed.hostname),
+        )
+        return derived
+    port_part = f":{derived['port']}" if derived.get("port") else ""
+    host_part = f"[{derived['host']}]" if ":" in derived["host"] else derived["host"]
+    derived["path"] = new_path
+    derived["url"] = f"{derived['scheme']}://{host_part}{port_part}{new_path}"
+    return derived
+
+
+def build_responses_payload(
+    options,
+    turns: list[dict],
+    tools: list[dict] | None = None,
+) -> dict:
+    """Convert Chat Completions turns & tools into an OpenAI /v1/responses payload."""
+    instructions_parts: list[str] = []
+    input_items: list[dict] = []
+
+    for msg in turns:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "system":
+            if content:
+                instructions_parts.append(str(content))
+            continue
+
+        if role == "user":
+            input_items.append({"role": "user", "content": "" if content is None else str(content)})
+            continue
+
+        if role == "assistant":
+            if content:
+                input_items.append({"role": "assistant", "content": str(content)})
+            for idx, tc in enumerate(msg.get("tool_calls") or []):
+                fn = tc.get("function") or {}
+                raw_args = fn.get("arguments", "{}")
+                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+                input_items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": str(tc.get("id") or f"call_{idx}"),
+                        "name": str(fn.get("name") or ""),
+                        "arguments": args_str,
+                    }
+                )
+            continue
+
+        if role == "tool":
+            out_str = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            input_items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": str(msg.get("tool_call_id") or ""),
+                    "output": out_str,
+                }
+            )
+
+    payload: dict = {
+        "model": options.model,
+        "input": input_items,
+    }
+    if instructions_parts:
+        payload["instructions"] = "\n\n".join(instructions_parts)
+
+    if tools:
+        flat_tools: list[dict] = []
+        for tool in tools:
+            if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+                fn = tool["function"]
+                item = {
+                    "type": "function",
+                    "name": fn["name"],
+                    "description": fn.get("description", ""),
+                    "parameters": fn.get("parameters", {"type": "object", "properties": {}}),
+                }
+                flat_tools.append(item)
+            else:
+                flat_tools.append(tool)
+        payload["tools"] = flat_tools
+        payload["tool_choice"] = "auto"
+
+    reasoning_effort = getattr(options, "reasoning_effort", None)
+    if reasoning_effort:
+        payload["reasoning"] = {"effort": reasoning_effort}
+
+    max_tokens = getattr(options, "max_tokens", None)
+    if isinstance(max_tokens, int) and max_tokens > 0:
+        payload["max_output_tokens"] = max_tokens
+
+    return payload
+
+
+def normalize_responses_output(data: dict) -> dict:
+    """Normalize an OpenAI /v1/responses body back into Chat Completions shape."""
+    output_items = data.get("output") or []
+    text_parts: list[str] = []
+    tool_calls: list[dict] = []
+
+    for idx, item in enumerate(output_items):
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype == "message":
+            content = item.get("content")
+            if isinstance(content, str):
+                text_parts.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype in ("output_text", "text") and isinstance(block.get("text"), str):
+                        text_parts.append(block["text"])
+        elif itype == "function_call":
+            raw_args = item.get("arguments", "{}")
+            args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+            tool_calls.append(
+                {
+                    "id": str(item.get("call_id") or item.get("id") or f"call_{idx}"),
+                    "type": "function",
+                    "function": {
+                        "name": str(item.get("name") or ""),
+                        "arguments": args_str,
+                    },
+                }
+            )
+
+    if not text_parts and isinstance(data.get("output_text"), str):
+        text_parts.append(data["output_text"])
+
+    message: dict = {"role": "assistant", "content": "".join(text_parts)}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+
+    if tool_calls:
+        finish_reason = "tool_calls"
+    elif data.get("status") == "incomplete":
+        finish_reason = "length"
+    else:
+        finish_reason = "stop"
+
+    normalized: dict = {
+        "id": data.get("id"),
+        "model": data.get("model"),
+        "choices": [{"index": 0, "finish_reason": finish_reason, "message": message}],
+    }
+
+    raw_usage = data.get("usage")
+    if isinstance(raw_usage, dict):
+        usage: dict[str, int] = {}
+        prompt_t = raw_usage.get("input_tokens", raw_usage.get("prompt_tokens"))
+        completion_t = raw_usage.get("output_tokens", raw_usage.get("completion_tokens"))
+        total_t = raw_usage.get("total_tokens")
+        if type(prompt_t) is int:
+            usage["prompt_tokens"] = prompt_t
+        if type(completion_t) is int:
+            usage["completion_tokens"] = completion_t
+        if type(total_t) is int:
+            usage["total_tokens"] = total_t
+        elif "prompt_tokens" in usage and "completion_tokens" in usage:
+            usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+        if usage:
+            normalized["usage"] = usage
+
+    return normalized
 
 
 def _open_connection(endpoint: dict, timeout: int, http_conn_cls, https_conn_cls):
@@ -258,6 +449,85 @@ def _should_retry_drop_temperature(
     )
 
 
+def _should_switch_to_responses(
+    provider: str,
+    api_mode: str,
+    status: int,
+    body_text: str,
+    payload: dict,
+    had_tools_conflict: bool,
+    explicit_reasoning_effort: str | None,
+) -> bool:
+    if provider not in ("gpt", "openai") or api_mode != "auto" or status != 400:
+        return False
+    lower = body_text.lower()
+    mentions_responses = "/v1/responses" in lower or "responses api" in lower
+    tools_conflict = "function tools conflict" in lower
+    none_rejected = (
+        payload.get("reasoning_effort") == "none"
+        and "reasoning_effort" in lower
+        and ("unsupported" in lower or "not supported" in lower or "invalid" in lower or "supported values" in lower)
+    )
+    if none_rejected and (had_tools_conflict or bool(payload.get("tools"))):
+        return True
+    if explicit_reasoning_effort and explicit_reasoning_effort != "none" and (tools_conflict or mentions_responses):
+        return True
+    if mentions_responses and not ("'none'" in lower or '"none"' in lower):
+        return True
+    return False
+
+
+def _send_json_post(
+    endpoint: dict,
+    payload: dict,
+    headers: dict,
+    timeout: int,
+    http_conn_cls,
+    https_conn_cls,
+) -> tuple[int, bytes]:
+    try:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise RequestError(
+            f"{type(exc).__name__}: {sanitize_error_text(str(exc))}"
+        ) from exc
+    connection = _open_connection(endpoint, timeout, http_conn_cls, https_conn_cls)
+    try:
+        try:
+            connection.request("POST", endpoint["path"], body, headers)
+            response = connection.getresponse()
+            raw = response.read(2_097_152)
+            return response.status, raw
+        except (OSError, HTTPException):
+            raise
+        except Exception as exc:
+            raise RequestError(
+                f"{type(exc).__name__}: {sanitize_error_text(str(exc))}"
+            ) from exc
+    finally:
+        connection.close()
+
+
+def _request_responses(
+    options,
+    endpoint: dict,
+    turns: list[dict],
+    tools: list[dict] | None,
+    headers: dict,
+    timeout: int,
+    http_conn_cls,
+    https_conn_cls,
+) -> dict:
+    resp_endpoint = derive_responses_endpoint(endpoint)
+    payload = build_responses_payload(options, turns, tools=tools)
+    status, raw = _send_json_post(resp_endpoint, payload, headers, timeout, http_conn_cls, https_conn_cls)
+    if status != 200:
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        detail = sanitize_error_text(text)
+        raise ServiceError(f"HTTP {status}" + (f": {detail}" if detail else ""))
+    return normalize_responses_output(json.loads(raw))
+
+
 def request_completion(
     options,
     turns: list[dict],
@@ -267,7 +537,7 @@ def request_completion(
     http_conn_cls=HTTPConnection,
     https_conn_cls=HTTPSConnection,
 ) -> dict:
-    """Execute a Chat Completions request with safe error handling and auto-fallback."""
+    """Execute a Chat Completions (or OpenAI /v1/responses) request with auto-fallback."""
     endpoint = resolve_endpoint(options)
     headers = {"Content-Type": "application/json"}
     env_name = endpoint["api_key_env"]
@@ -276,9 +546,18 @@ def request_completion(
         if api_key:
             headers["Authorization"] = "Bearer " + api_key
 
+    api_mode = getattr(options, "api_mode", "auto") or "auto"
+    if api_mode == "responses" or endpoint["path"].endswith("/responses"):
+        return _request_responses(
+            options, endpoint, turns, tools, headers, timeout, http_conn_cls, https_conn_cls
+        )
+
     use_mct = False
     reasoning_override: str | None = None
     drop_temperature = False
+    had_tools_conflict = False
+    explicit_reasoning = getattr(options, "reasoning_effort", None)
+
     for attempt in range(4):
         payload = build_request_payload(
             options,
@@ -288,48 +567,47 @@ def request_completion(
             reasoning_effort_override=reasoning_override,
             drop_temperature=drop_temperature,
         )
-        try:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        except (TypeError, ValueError) as exc:
-            raise RequestError(
-                f"{type(exc).__name__}: {sanitize_error_text(str(exc))}"
-            ) from exc
-        connection = _open_connection(endpoint, timeout, http_conn_cls, https_conn_cls)
-        try:
-            try:
-                connection.request("POST", endpoint["path"], body, headers)
-                response = connection.getresponse()
-                raw = response.read(2_097_152)
-            except (OSError, HTTPException):
-                raise
-            except Exception as exc:
-                raise RequestError(
-                    f"{type(exc).__name__}: {sanitize_error_text(str(exc))}"
-                ) from exc
-            if response.status != 200:
-                text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-                if attempt < 3:
-                    retried = False
-                    if not use_mct and _should_retry_max_completion_tokens(response.status, text, payload):
-                        use_mct = True
-                        retried = True
-                    if reasoning_override != "none" and _should_retry_reasoning_effort_none(
-                        endpoint["provider"], response.status, text, payload
-                    ):
-                        reasoning_override = "none"
-                        retried = True
-                    if not drop_temperature and _should_retry_drop_temperature(
-                        endpoint["provider"], response.status, text, payload
-                    ):
-                        drop_temperature = True
-                        retried = True
-                    if retried:
-                        continue
-                detail = sanitize_error_text(text)
-                raise ServiceError(f"HTTP {response.status}" + (f": {detail}" if detail else ""))
+        status, raw = _send_json_post(endpoint, payload, headers, timeout, http_conn_cls, https_conn_cls)
+        if status == 200:
             return json.loads(raw)
-        finally:
-            connection.close()
+
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        if "function tools conflict" in text.lower():
+            had_tools_conflict = True
+
+        if _should_switch_to_responses(
+            endpoint["provider"],
+            api_mode,
+            status,
+            text,
+            payload,
+            had_tools_conflict,
+            explicit_reasoning,
+        ):
+            return _request_responses(
+                options, endpoint, turns, tools, headers, timeout, http_conn_cls, https_conn_cls
+            )
+
+        if attempt < 3:
+            retried = False
+            if not use_mct and _should_retry_max_completion_tokens(status, text, payload):
+                use_mct = True
+                retried = True
+            if reasoning_override != "none" and _should_retry_reasoning_effort_none(
+                endpoint["provider"], status, text, payload
+            ):
+                reasoning_override = "none"
+                retried = True
+            if not drop_temperature and _should_retry_drop_temperature(
+                endpoint["provider"], status, text, payload
+            ):
+                drop_temperature = True
+                retried = True
+            if retried:
+                continue
+
+        detail = sanitize_error_text(text)
+        raise ServiceError(f"HTTP {status}" + (f": {detail}" if detail else ""))
     raise ServiceError("HTTP 400")
 
 
