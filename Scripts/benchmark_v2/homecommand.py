@@ -16,7 +16,7 @@ import urllib.request
 from http.client import HTTPException
 from pathlib import Path
 
-from .providers import ServiceError, estimate_cost_usd, extract_usage
+from .providers import RequestError, ServiceError, estimate_cost_usd, extract_usage, sanitize_error_text
 
 
 HOMECOMMAND_REPO = "haglotech/homecommand-bench"
@@ -692,10 +692,14 @@ def evaluate_homecommand_case(case: dict, home_def: dict, options, completion_fn
         )
     except ServiceError as error:
         row["error"] = str(error)
-    except (OSError, HTTPException):
+    except RequestError as error:
+        row["error"] = f"request-error: {error}"
+    except (OSError, HTTPException) as error:
         row["error"] = "connection"
-    except (ValueError, TypeError, KeyError, AttributeError):
+        row["errorDetail"] = sanitize_error_text(f"{type(error).__name__}: {error}")
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
         row["error"] = "invalid-response"
+        row["errorDetail"] = sanitize_error_text(f"{type(error).__name__}: {error}")
 
     elapsed = round((time.monotonic() - start) * 1000, 1)
     row["ms"] = elapsed

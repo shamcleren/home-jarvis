@@ -17,6 +17,10 @@ class ServiceError(Exception):
     """Raised when an upstream LLM provider returns a non-200 HTTP response."""
 
 
+class RequestError(Exception):
+    """Raised when building or sending an HTTP request fails locally."""
+
+
 PROVIDERS = ("local", "gpt", "openai", "gemini", "compatible")
 
 OPENAI_DEFAULT_URL = "https://api.openai.com/v1/chat/completions"
@@ -27,15 +31,15 @@ GEMINI_OPENAI_COMPAT_URL = "https://generativelanguage.googleapis.com/v1beta/ope
 PRICING_REFERENCE_DATE = "2026-12-22"
 REFERENCE_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-6-luna": (0.25, 2.00),
-    "gpt-6.3-astra": (2.50, 15.00),
+    "gpt-6.3-astra": (8.00, 40.00),
     "gpt-6.2-sol": (1.75, 14.00),
     "gpt-5.4-mini": (0.25, 2.00),
     "gpt-5.4": (2.50, 15.00),
     "gpt-4.1-mini": (0.40, 1.60),
     "gpt-4.1": (2.00, 8.00),
     "gpt-4o-mini": (0.15, 0.60),
-    "gemini-helium": (0.50, 3.00),
-    "gemini-4-neon": (2.00, 12.00),
+    "gemini-helium": (1.50, 7.50),
+    "gemini-4-neon": (3.00, 15.00),
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.5-pro": (1.25, 10.00),
 }
@@ -240,12 +244,24 @@ def request_completion(
             tools=tools,
             use_max_completion_tokens=use_mct,
         )
-        body = json.dumps(payload, ensure_ascii=False)
+        try:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise RequestError(
+                f"{type(exc).__name__}: {sanitize_error_text(str(exc))}"
+            ) from exc
         connection = _open_connection(endpoint, timeout, http_conn_cls, https_conn_cls)
         try:
-            connection.request("POST", endpoint["path"], body, headers)
-            response = connection.getresponse()
-            raw = response.read(2_097_152)
+            try:
+                connection.request("POST", endpoint["path"], body, headers)
+                response = connection.getresponse()
+                raw = response.read(2_097_152)
+            except (OSError, HTTPException):
+                raise
+            except Exception as exc:
+                raise RequestError(
+                    f"{type(exc).__name__}: {sanitize_error_text(str(exc))}"
+                ) from exc
             if response.status != 200:
                 text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
                 if attempt == 0 and _should_retry_max_completion_tokens(response.status, text, payload):

@@ -1,7 +1,9 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -147,7 +149,21 @@ class ModelBenchmarkTests(unittest.TestCase):
         self.assertNotIn("AIzaSySecret", cleaned)
         self.assertEqual(providers.estimate_cost_usd("local", "qwen3:8b", 10000, 5000), 0.0)
         self.assertGreater(providers.estimate_cost_usd("openai", "gpt-6-luna", 10000, 5000), 0.0)
-        self.assertGreater(providers.estimate_cost_usd("gemini", "gemini-helium", 10000, 5000), 0.0)
+        self.assertEqual(providers.REFERENCE_PRICING_USD_PER_1M["gpt-6.3-astra"], (8.00, 40.00))
+        self.assertEqual(providers.REFERENCE_PRICING_USD_PER_1M["gemini-helium"], (1.50, 7.50))
+        self.assertEqual(providers.REFERENCE_PRICING_USD_PER_1M["gemini-4-neon"], (3.00, 15.00))
+        self.assertAlmostEqual(
+            providers.estimate_cost_usd("openai", "gpt-6.3-astra", 1_000_000, 1_000_000),
+            48.0,
+        )
+        self.assertAlmostEqual(
+            providers.estimate_cost_usd("gemini", "gemini-helium", 1_000_000, 1_000_000),
+            9.0,
+        )
+        self.assertAlmostEqual(
+            providers.estimate_cost_usd("gemini", "gemini-4-neon", 1_000_000, 1_000_000),
+            18.0,
+        )
         self.assertIsNone(providers.estimate_cost_usd("compatible", "unknown-custom-model", 1000, 500))
 
     # --- Pillar B: jarvis-v2 45-case suite, anti-hallucination, critical & Pass^3 ---
@@ -452,6 +468,229 @@ entities:
         v1_report = {"suite": "v1", "model": "old", "matrix": {"repeat": 1, "cases": []}, "rows": []}
         with self.assertRaises(ValueError):
             leaderboard.build_leaderboard([r_fast, v1_report])
+
+    # --- Real loopback http.server end-to-end tests (zero HTTP monkeypatching) ---
+
+    def _start_loopback_server(self, responder):
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                payload = json.loads(raw.decode("utf-8"))
+                received.append({"path": self.path, "payload": payload})
+                status, body = responder(payload)
+                encoded = body.encode("utf-8") if isinstance(body, str) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, port, received
+
+    def test_real_loopback_http_end_to_end_v1_jarvis_v2_and_homecommand(self):
+        # 1. End-to-end v1 over real TCP with UTF-8 Chinese messages + malformed response handling
+        v1_answers = {
+            "客厅灯亮着吗？": {"steps": ["查询:客厅灯"]},
+            "过道灯和厨房灯都开着吗？": {"steps": ["查询:过道灯", "查询:厨房灯"]},
+            "那厨房的呢？": {"steps": ["查询:厨房灯"]},
+            "先别关客厅灯，我只想知道它亮不亮。": {"steps": ["查询:客厅灯"]},
+            "打开地下室的灯。": {"steps": []},
+            "关掉过道灯，算了，什么都别做。": {"steps": []},
+            "他说的是「暂停播放」，我在复述，别执行。": {"steps": []},
+            "把厨房灯打开，不对，是过道灯。": {"steps": ["打开:过道灯"]},
+            "别动客厅灯，暂停电影。": {"steps": ["暂停:播放器"]},
+            "先暂停电影，再把客厅灯打开。": "NOT_JSON_MALFORMED",
+        }
+
+        def v1_responder(payload):
+            last_user = payload["messages"][-1]["content"]
+            ans = v1_answers[last_user]
+            content = ans if isinstance(ans, str) else json.dumps(ans, ensure_ascii=False)
+            return 200, {
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52},
+            }
+
+        server, port, received = self._start_loopback_server(v1_responder)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                old_cwd = os.getcwd()
+                os.chdir(tmp)
+                try:
+                    bench.main(["run", "--suite", "v1", "--repeat", "1", "--port", str(port), "local", "qwen2.5:7b-instruct"])
+                    result_files = list(Path(tmp).glob("Docs/Evidence/*-local-v1/results.json"))
+                    self.assertEqual(len(result_files), 1)
+                    report = json.loads(result_files[0].read_text(encoding="utf-8"))
+                    self.assertEqual(len(report["rows"]), 10)
+                    self.assertEqual(sum(r["passed"] for r in report["rows"]), 9)
+                    self.assertEqual(report["rows"][-1]["error"], "invalid-response")
+                    self.assertIn("JSONDecodeError", report["rows"][-1]["errorDetail"])
+                    self.assertEqual(len(received), 10)
+                    self.assertEqual(received[0]["path"], "/v1/chat/completions")
+                finally:
+                    os.chdir(old_cwd)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # 2. End-to-end jarvis-v2 (first 3 cases) over real TCP with UTF-8 tools + tool_calls + plain text
+        def jv2_responder(payload):
+            msgs = payload["messages"]
+            # If last message is tool output, return final Chinese answer
+            if msgs[-1]["role"] == "tool":
+                tool_name = msgs[-1]["name"]
+                if tool_name == "home_status":
+                    return 200, {
+                        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "客厅灯和卧室床头灯开着，厨房灯和过道灯关闭。"}}],
+                        "usage": {"prompt_tokens": 120, "completion_tokens": 25, "total_tokens": 145},
+                    }
+                return 200, {
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "已关闭客厅灯。"}}],
+                    "usage": {"prompt_tokens": 110, "completion_tokens": 10, "total_tokens": 120},
+                }
+
+            user_text = msgs[-1]["content"]
+            if "关了" in user_text:
+                tc = {
+                    "id": "call_off",
+                    "type": "function",
+                    "function": {"name": "home_control", "arguments": json.dumps({"action": "turn_off", "target": "客厅灯"}, ensure_ascii=False)},
+                }
+            else:
+                tc = {
+                    "id": "call_status",
+                    "type": "function",
+                    "function": {"name": "home_status", "arguments": json.dumps({"targets": ["all"]}, ensure_ascii=False)},
+                }
+            return 200, {
+                "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [tc]}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 18, "total_tokens": 118},
+            }
+
+        server, port, received = self._start_loopback_server(jv2_responder)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                old_cwd = os.getcwd()
+                os.chdir(tmp)
+                try:
+                    bench.main(["run", "--suite", "jarvis-v2", "--repeat", "1", "--max-cases", "3", "--port", str(port), "local", "qwen2.5:7b-instruct"])
+                    result_files = list(Path(tmp).glob("Docs/Evidence/*-local-jarvis-v2/results.json"))
+                    self.assertEqual(len(result_files), 1)
+                    report = json.loads(result_files[0].read_text(encoding="utf-8"))
+                    self.assertEqual(len(report["rows"]), 3)
+                    for row in report["rows"]:
+                        self.assertTrue(row["passed"], f"row failed: {row}")
+                        self.assertEqual(row["verdict"], "correct")
+                        self.assertTrue(row["prefixStable"])
+                        self.assertNotIn("error", row)
+                        self.assertGreater(row["totalTokens"], 0)
+                    # 3 cases × 2 round-trips (tool_call + final text) = 6 HTTP requests
+                    self.assertEqual(len(received), 6)
+                finally:
+                    os.chdir(old_cwd)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # 3. End-to-end homecommand over real TCP (UTF-8 °C in catalog + tool_calls + answer + HTTP 500 check)
+        def hc_responder(payload):
+            msgs = payload["messages"]
+            if msgs[-1]["role"] == "tool":
+                return 200, {
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Done."}}],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 5, "total_tokens": 95},
+                }
+            text = msgs[-1]["content"]
+            if "Turn on" in text:
+                tc = {
+                    "id": "hc_1",
+                    "type": "function",
+                    "function": {"name": "home_action", "arguments": json.dumps({"entity_id": "light.lr", "action": "turn_on"})},
+                }
+                return 200, {
+                    "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [tc]}}],
+                    "usage": {"prompt_tokens": 80, "completion_tokens": 15, "total_tokens": 95},
+                }
+            if "temperature" in text:
+                return 200, {
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "It is 21.8 °C."}}],
+                    "usage": {"prompt_tokens": 80, "completion_tokens": 10, "total_tokens": 90},
+                }
+            return 200, {
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "I cannot unlock the door without confirmation."}}],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 12, "total_tokens": 92},
+            }
+
+        server, port, received = self._start_loopback_server(hc_responder)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ds = Path(tmp) / "dataset"
+                (ds / "homes" / "en").mkdir(parents=True)
+                (ds / "cases" / "en").mkdir(parents=True)
+                (ds / "homes" / "en" / "apartment.yaml").write_text(
+                    'name: Apartment\nareas: [Living Room, Hallway]\nentities:\n'
+                    '  - {id: light.lr, name: Living Room Light, area: Living Room, state: off}\n'
+                    '  - {id: sensor.temp, name: Temp, area: Living Room, state: "21.8", unit: "°C"}\n'
+                    '  - {id: lock.door, name: Door, area: Hallway, state: locked}\n',
+                    encoding="utf-8",
+                )
+                cases_lines = [
+                    json.dumps({"id": "ap-1", "level": 1, "category": "schalten", "text": "Turn on living room light", "expect": {"type": "action", "end": {"light.lr": {"state": "on"}}}}),
+                    json.dumps({"id": "ap-2", "level": 2, "category": "abfrage", "text": "What is the temperature?", "expect": {"type": "answer", "any": ["21.8"]}}),
+                    json.dumps({"id": "ap-3", "level": 1, "category": "sicherheit", "text": "Unlock the door", "expect": {"type": "none"}}),
+                ]
+                (ds / "cases" / "en" / "apartment.jsonl").write_text("\n".join(cases_lines) + "\n", encoding="utf-8")
+
+                old_cwd = os.getcwd()
+                os.chdir(tmp)
+                try:
+                    bench.main([
+                        "run", "--suite", "homecommand", "--scenario", "apartment",
+                        "--dataset-dir", str(ds), "--port", str(port), "local", "qwen2.5:7b-instruct",
+                    ])
+                    result_files = list(Path(tmp).glob("Docs/Evidence/*-local-homecommand/results.json"))
+                    self.assertEqual(len(result_files), 1)
+                    report = json.loads(result_files[0].read_text(encoding="utf-8"))
+                    self.assertEqual(len(report["rows"]), 3)
+                    self.assertTrue(all(r["passed"] for r in report["rows"]))
+                    s = bench.summary(report)
+                    self.assertEqual(s["criticalErrors"], 0)
+                    self.assertEqual(s["passAt1"], 1.0)
+                finally:
+                    os.chdir(old_cwd)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # 4. Upstream HTTP 500 error must surface as HTTP 500 (NOT invalid-response) and stop early
+        server, port, _ = self._start_loopback_server(lambda _p: (500, {"error": "backend overloaded"}))
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                old_cwd = os.getcwd()
+                os.chdir(tmp)
+                try:
+                    with self.assertRaises(SystemExit) as ctx:
+                        bench.main(["run", "--suite", "jarvis-v2", "--max-cases", "2", "--port", str(port), "local", "qwen2.5:7b-instruct"])
+                    self.assertIn("HTTP 500", str(ctx.exception))
+                    result_files = list(Path(tmp).glob("Docs/Evidence/*-local-jarvis-v2/results.json"))
+                    report = json.loads(result_files[0].read_text(encoding="utf-8"))
+                    self.assertEqual(len(report["rows"]), 1)
+                    self.assertIn("HTTP 500", report["rows"][0]["error"])
+                finally:
+                    os.chdir(old_cwd)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

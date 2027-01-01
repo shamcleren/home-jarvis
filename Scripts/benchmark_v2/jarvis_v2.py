@@ -18,7 +18,7 @@ import re
 import time
 from http.client import HTTPException
 
-from .providers import ServiceError, estimate_cost_usd, extract_usage
+from .providers import RequestError, ServiceError, estimate_cost_usd, extract_usage, sanitize_error_text
 
 
 JARVIS_V2_SYSTEM = """你是 Home Jarvis 家庭语音助手。请严格通过提供的工具查询和控制虚拟家庭设备、媒体、Mac 应用、家庭效率工具与本地记忆。
@@ -1341,10 +1341,14 @@ def evaluate_jarvis_v2_case(case: dict, options, completion_fn) -> dict:
         )
     except ServiceError as error:
         row["error"] = str(error)
-    except (OSError, HTTPException):
+    except RequestError as error:
+        row["error"] = f"request-error: {error}"
+    except (OSError, HTTPException) as error:
         row["error"] = "connection"
-    except (ValueError, TypeError, KeyError, AttributeError):
+        row["errorDetail"] = sanitize_error_text(f"{type(error).__name__}: {error}")
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
         row["error"] = "invalid-response"
+        row["errorDetail"] = sanitize_error_text(f"{type(error).__name__}: {error}")
 
     elapsed = round((time.monotonic() - start) * 1000, 1)
     row["ms"] = elapsed

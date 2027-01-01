@@ -16,6 +16,7 @@ except ImportError:
     from benchmark_v2 import homecommand, jarvis_v2, leaderboard, providers
 
 ServiceError = providers.ServiceError
+RequestError = providers.RequestError
 
 
 SYSTEM = """你是家庭指令规划器。只输出一个 JSON 对象 {"steps":["动作:对象"]}，不要解释。
@@ -103,10 +104,14 @@ def evaluate(case, options):
                 row["completionTokens"] = usage["completionTokens"]
     except ServiceError as error:
         row["error"] = str(error)
-    except (OSError, HTTPException):
+    except RequestError as error:
+        row["error"] = f"request-error: {error}"
+    except (OSError, HTTPException) as error:
         row["error"] = "connection"
-    except (ValueError, TypeError, KeyError, AttributeError):
+        row["errorDetail"] = providers.sanitize_error_text(f"{type(error).__name__}: {error}")
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
         row["error"] = "invalid-response"
+        row["errorDetail"] = providers.sanitize_error_text(f"{type(error).__name__}: {error}")
     elapsed = round((time.monotonic() - start) * 1000, 1)
     row["ms"] = elapsed
     row["latencyMs"] = elapsed
