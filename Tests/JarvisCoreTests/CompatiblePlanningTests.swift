@@ -846,4 +846,216 @@ private actor Signal {
         #expect(customBodies[0]["max_tokens"] as? Int == 128)
         #expect(customBodies[1]["max_tokens"] as? Int == 64)
     }
+
+    @Test func reasoningEffortSuppressionAppliesToLoopbackAndReasoningFamiliesAcrossAllPaths() async throws {
+        actor RequestLog {
+            var bodies = [Data]()
+            func record(_ request: URLRequest) throws {
+                bodies.append(try #require(request.httpBody))
+            }
+            func all() -> [Data] { bodies }
+        }
+
+        // 1. Loopback endpoints always include "reasoning_effort": "none" for plan, planStreaming, probe, and askVision.
+        for modelName in ["gemma4:12b", "qwen3:8b", "qwen2.5:7b-instruct", "qwen3-vl:4b-instruct"] {
+            let log = RequestLog()
+            let endpoint = try CompatibleEndpoint("http://127.0.0.1:11434/v1")
+            let brain = try CompatibleBrain(
+                endpoint: endpoint,
+                model: modelName,
+                transport: { request in
+                    try await log.record(request)
+                    return (try chatResponse(content: "已收到"), 200)
+                },
+                streamTransport: { request in
+                    try await log.record(request)
+                    let sse = Data("data: {\"choices\":[{\"delta\":{\"content\":\"流式回复\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".utf8)
+                    let stream = AsyncThrowingStream<Data, Error> { continuation in
+                        continuation.yield(sse)
+                        continuation.finish()
+                    }
+                    return (stream, 200, "text/event-stream")
+                }
+            )
+            #expect(brain.shouldSuppressReasoningEffort)
+            _ = try await brain.plan("你好", context: [], state: "", mediaOnly: false)
+            _ = try await brain.planStreaming("你好", context: [], state: "", mediaOnly: false)
+            _ = try await brain.probe()
+            _ = try await brain.askVision(question: "这是什么？", jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]))
+
+            let recorded = try await log.all().map { try #require(JSONSerialization.jsonObject(with: $0) as? JSONObject) }
+            #expect(recorded.count == 4)
+            for req in recorded {
+                #expect(req["reasoning_effort"] as? String == "none", "Model \(modelName) on loopback must set reasoning_effort=none")
+            }
+        }
+
+        // 2. Remote HTTPS reasoning-family models (case-insensitive prefix) also include "reasoning_effort": "none".
+        for remoteReasoningModel in ["Gemma4:12b", "qwen3:32b", "DeepSeek-R1:8b", "qwq:32b", "ollama/gemma4:12b"] {
+            let log = RequestLog()
+            let remoteBrain = try makeBrain(address: "https://example.org/v1", model: remoteReasoningModel) { request in
+                try await log.record(request)
+                return (try chatResponse(content: "收到"), 200)
+            }
+            #expect(remoteBrain.shouldSuppressReasoningEffort)
+            _ = try await remoteBrain.plan("你好", context: [], state: "", mediaOnly: false)
+            let recorded = try await log.all().map { try #require(JSONSerialization.jsonObject(with: $0) as? JSONObject) }
+            #expect(recorded.count == 1)
+            #expect(recorded[0]["reasoning_effort"] as? String == "none")
+        }
+
+        // 3. Remote HTTPS non-reasoning model omits "reasoning_effort".
+        let remotePlainLog = RequestLog()
+        let remotePlainBrain = try makeBrain(address: "https://example.org/v1", model: "llama-3.3") { request in
+            try await remotePlainLog.record(request)
+            return (try chatResponse(content: "收到"), 200)
+        }
+        #expect(!remotePlainBrain.shouldSuppressReasoningEffort)
+        _ = try await remotePlainBrain.plan("你好", context: [], state: "", mediaOnly: false)
+        let plainRecorded = try await remotePlainLog.all().map { try #require(JSONSerialization.jsonObject(with: $0) as? JSONObject) }
+        #expect(plainRecorded.count == 1)
+        #expect(plainRecorded[0]["reasoning_effort"] == nil)
+    }
+
+    @Test func reasoningEffortHttp400AutoStripsAndRetriesOnceForNonStreamingAndStreaming() async throws {
+        actor AttemptTracker {
+            var bodies = [Data]()
+            func append(_ request: URLRequest) throws -> Int {
+                bodies.append(try #require(request.httpBody))
+                return bodies.count
+            }
+            func all() -> [Data] { bodies }
+        }
+
+        // 1. Non-streaming plan: first request gets HTTP 400 mentioning reasoning_effort -> auto retries without it and succeeds.
+        let nonStreamTracker = AttemptTracker()
+        let nonStreamBrain = try makeBrain(address: "http://127.0.0.1:11434/v1", model: "gemma4:12b") { request in
+            let attempt = try await nonStreamTracker.append(request)
+            if attempt == 1 {
+                let err = Data(#"{"error":{"message":"Unknown field: reasoning_effort"}}"#.utf8)
+                return (err, 400)
+            }
+            return (try chatResponse(content: "降级重试成功。"), 200)
+        }
+        let nonStreamPlan = try await nonStreamBrain.plan("你好", context: [], state: "", mediaOnly: false)
+        #expect(nonStreamPlan.reply == "降级重试成功。")
+        let nonStreamBodies = try await nonStreamTracker.all().map { try #require(JSONSerialization.jsonObject(with: $0) as? JSONObject) }
+        #expect(nonStreamBodies.count == 2)
+        #expect(nonStreamBodies[0]["reasoning_effort"] as? String == "none")
+        #expect(nonStreamBodies[1]["reasoning_effort"] == nil)
+
+        // 2. Streaming SSE planStreaming: first request gets HTTP 400 unknown parameter -> retries without reasoning_effort and streams cleanly.
+        let streamTracker = AttemptTracker()
+        let streamBrain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen3:8b",
+            streamTransport: { request in
+                let attempt = try await streamTracker.append(request)
+                if attempt == 1 {
+                    let errStream = AsyncThrowingStream<Data, Error> { continuation in
+                        continuation.yield(Data(#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#.utf8))
+                        continuation.finish()
+                    }
+                    return (errStream, 400, "application/json")
+                }
+                let okStream = AsyncThrowingStream<Data, Error> { continuation in
+                    let line = Data("data: {\"choices\":[{\"delta\":{\"content\":\"流式重试成功。\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".utf8)
+                    continuation.yield(line)
+                    continuation.finish()
+                }
+                return (okStream, 200, "text/event-stream")
+            }
+        )
+        let streamPlan = try await streamBrain.planStreaming("你好", context: [], state: "", mediaOnly: false)
+        #expect(streamPlan.reply == "流式重试成功。")
+        let streamBodies = try await streamTracker.all().map { try #require(JSONSerialization.jsonObject(with: $0) as? JSONObject) }
+        #expect(streamBodies.count == 2)
+        #expect(streamBodies[0]["reasoning_effort"] as? String == "none")
+        #expect(streamBodies[1]["reasoning_effort"] == nil)
+
+        // 3. Unrelated HTTP 400 (e.g. model not found) must NOT retry and must redact raw error details.
+        let unrelatedTracker = AttemptTracker()
+        let unrelatedBrain = try makeBrain(address: "http://127.0.0.1:11434/v1", model: "gemma4:12b") { request in
+            _ = try await unrelatedTracker.append(request)
+            return (Data(#"{"error":{"message":"model gemma4:12b not found SECRET_INTERNAL"}}"#.utf8), 400)
+        }
+        do {
+            _ = try await unrelatedBrain.plan("你好", context: [], state: "", mediaOnly: false)
+            Issue.record("无关 HTTP 400 不应成功")
+        } catch {
+            #expect(error.localizedDescription.contains("400"))
+            #expect(!error.localizedDescription.contains("SECRET_INTERNAL"))
+        }
+        #expect(await unrelatedTracker.all().count == 1)
+    }
+
+    @Test func reasoningOnlyEmptyContentNeverSucceedsSilentlyInNonStreamingStreamingOrVision() async throws {
+        // 1. Non-streaming response where thinking burned max_tokens: content == "" and reasoning != "".
+        for finishReason in ["length", "stop"] {
+            let payload: JSONObject = [
+                "choices": [[
+                    "index": 0,
+                    "finish_reason": finishReason,
+                    "message": [
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning": "Thinking Process: let me think for 200 tokens..."
+                    ] as JSONObject
+                ]]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let brain = try makeBrain(model: "gemma4:12b") { _ in (data, 200) }
+            await #expect(throws: Problem.self) {
+                try await brain.plan("你好", context: [], state: "", mediaOnly: false)
+            }
+        }
+
+        // 2. Streaming SSE response emitting only delta.reasoning with empty content must fail cleanly without leaking reasoning.
+        actor DeltaRecorder {
+            var chunks = [String]()
+            func append(_ s: String) { chunks.append(s) }
+            func all() -> [String] { chunks }
+        }
+        let deltas = DeltaRecorder()
+        let sseBrain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "gemma4:12b",
+            streamTransport: { _ in
+                let c1 = Data("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"Internal chain of thought\"},\"finish_reason\":null}]}\n\n".utf8)
+                let c2 = Data("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n".utf8)
+                let stream = AsyncThrowingStream<Data, Error> { continuation in
+                    continuation.yield(c1)
+                    continuation.yield(c2)
+                    continuation.finish()
+                }
+                return (stream, 200, "text/event-stream")
+            }
+        )
+        await #expect(throws: Problem.self) {
+            try await sseBrain.planStreaming(
+                "你好",
+                context: [],
+                state: "",
+                mediaOnly: false,
+                onContentDelta: { delta in await deltas.append(delta) }
+            )
+        }
+        #expect(await deltas.all().isEmpty)
+
+        // 3. Vision response with reasoning only and empty content must also fail cleanly.
+        let visionReasoningOnly = try JSONSerialization.data(withJSONObject: [
+            "choices": [[
+                "finish_reason": "length",
+                "message": [
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning": "Analyzing image..."
+                ]
+            ]]
+        ])
+        let visionBrain = try makeBrain(model: "qwen3-vl:4b-instruct") { _ in (visionReasoningOnly, 200) }
+        await #expect(throws: Problem.self) {
+            try await visionBrain.askVision(question: "图里有什么？", jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]))
+        }
+    }
 }

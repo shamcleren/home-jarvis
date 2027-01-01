@@ -73,6 +73,10 @@ public struct CompatibleBrain: Sendable {
     /// while preventing runaway multi-sentence refusals that inflate LLM + TTS latency.
     public static let defaultMaxTokens = 200
 
+    /// Case-insensitive model prefixes for thinking/reasoning families that default to hidden reasoning tokens
+    /// on Ollama / OpenAI-compatible servers unless `"reasoning_effort": "none"` is sent.
+    public static let reasoningModelPrefixes = ["gemma4", "qwen3", "deepseek-r1", "qwq"]
+
     /// Injectable streaming transport returning `(byteChunkStream, httpStatusCode, contentTypeHeader)`.
     public typealias StreamTransport = @Sendable (URLRequest) async throws -> (AsyncThrowingStream<Data, Error>, Int, String?)
 
@@ -84,6 +88,27 @@ public struct CompatibleBrain: Sendable {
     private let allowLAN: Bool
     private let transport: CloudBrain.Transport?
     private let streamTransport: StreamTransport?
+
+    /// Returns `true` if this request should include `"reasoning_effort": "none"` to prevent local/thinking models
+    /// from burning `max_tokens` inside hidden `reasoning` fields and returning an empty `content`.
+    public var shouldSuppressReasoningEffort: Bool {
+        Self.shouldSuppressReasoningEffort(endpoint: endpoint, model: model)
+    }
+
+    public static func shouldSuppressReasoningEffort(endpoint: CompatibleEndpoint, model: String) -> Bool {
+        if endpoint.isLoopback {
+            return true
+        }
+        return isReasoningModelName(model)
+    }
+
+    public static func isReasoningModelName(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let leaf = lower.split(separator: "/").last.map(String.init) ?? lower
+        return reasoningModelPrefixes.contains { prefix in
+            lower.hasPrefix(prefix) || leaf.hasPrefix(prefix)
+        }
+    }
 
     public init(endpoint: CompatibleEndpoint, model: String, key: String = "",
                 policy: DataPolicy? = nil, allowLAN: Bool = false,
@@ -112,16 +137,77 @@ public struct CompatibleBrain: Sendable {
         self.streamTransport = streamTransport
     }
 
+    private func makeChatRequest(body: Data, acceptSSE: Bool) -> URLRequest {
+        var request = URLRequest(url: endpoint.chatURL, timeoutInterval: 45)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if acceptSSE {
+            request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
+        }
+        if !key.isEmpty { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        request.httpBody = body
+        return request
+    }
+
+    static func shouldRetryWithoutReasoningEffort(status: Int, errorBody: Data, requestBody: Data) -> Bool {
+        guard status == 400, bodyContainsReasoningEffort(requestBody) else { return false }
+        let lower = String(decoding: errorBody, as: UTF8.self).lowercased()
+        let markers = [
+            "reasoning_effort",
+            "unknown field",
+            "unknown parameter",
+            "unrecognized request argument",
+            "extra inputs are not permitted",
+            "additional properties are not allowed",
+            "unsupported parameter",
+            "invalid field",
+            "unexpected keyword"
+        ]
+        return markers.contains(where: lower.contains)
+    }
+
+    static func bodyContainsReasoningEffort(_ body: Data) -> Bool {
+        guard !body.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+            return false
+        }
+        return obj["reasoning_effort"] != nil
+    }
+
+    static func strippingReasoningEffort(from body: Data) -> Data? {
+        guard !body.isEmpty,
+              var obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              obj.removeValue(forKey: "reasoning_effort") != nil else {
+            return nil
+        }
+        return try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
+    }
+
     func postChat(_ body: Data) async throws -> Data {
         if let policy {
             try endpoint.validate(against: policy, allowLAN: allowLAN)
         }
-        var request = URLRequest(url: endpoint.chatURL, timeoutInterval: 45)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !key.isEmpty { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
-        request.httpBody = body
-        return try await CompatibleHTTP.fetch(request, transport: transport)
+        let (data, status) = try await CompatibleHTTP.fetchRaw(
+            makeChatRequest(body: body, acceptSSE: false),
+            transport: transport
+        )
+        if status == 400,
+           Self.shouldRetryWithoutReasoningEffort(status: status, errorBody: data, requestBody: body),
+           let stripped = Self.strippingReasoningEffort(from: body) {
+            try Task.checkCancellation()
+            let (retryData, retryStatus) = try await CompatibleHTTP.fetchRaw(
+                makeChatRequest(body: stripped, acceptSSE: false),
+                transport: transport
+            )
+            guard retryStatus == 200 else {
+                throw Problem.message("兼容服务请求失败（HTTP \(retryStatus)），请检查地址、模型名和访问权限")
+            }
+            return retryData
+        }
+        guard status == 200 else {
+            throw Problem.message("兼容服务请求失败（HTTP \(status)），请检查地址、模型名和访问权限")
+        }
+        return data
     }
 
     public func streamChat(_ body: Data) async throws -> AsyncThrowingStream<CompatibleStreamEvent, Error> {
@@ -129,19 +215,31 @@ public struct CompatibleBrain: Sendable {
         if let policy {
             try endpoint.validate(against: policy, allowLAN: allowLAN)
         }
-        var request = URLRequest(url: endpoint.chatURL, timeoutInterval: 45)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
-        if !key.isEmpty { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
-        request.httpBody = body
-
-        let (rawStream, contentType) = try await CompatibleHTTP.stream(
-            request,
+        let (rawStream, status, contentType) = try await CompatibleHTTP.streamRaw(
+            makeChatRequest(body: body, acceptSSE: true),
             streamTransport: streamTransport,
             fallbackTransport: transport
         )
-        return CompatibleSSEParser.parse(stream: rawStream, contentType: contentType)
+        if status == 200 {
+            return CompatibleSSEParser.parse(stream: rawStream, contentType: contentType)
+        }
+        if status == 400, Self.bodyContainsReasoningEffort(body) {
+            let errorData = await CompatibleHTTP.drainBounded(rawStream, maxBytes: 8_192)
+            if Self.shouldRetryWithoutReasoningEffort(status: status, errorBody: errorData, requestBody: body),
+               let stripped = Self.strippingReasoningEffort(from: body) {
+                try Task.checkCancellation()
+                let (retryStream, retryStatus, retryContentType) = try await CompatibleHTTP.streamRaw(
+                    makeChatRequest(body: stripped, acceptSSE: true),
+                    streamTransport: streamTransport,
+                    fallbackTransport: transport
+                )
+                guard retryStatus == 200 else {
+                    throw Problem.message("兼容服务请求失败（HTTP \(retryStatus)），请检查地址、模型名和访问权限")
+                }
+                return CompatibleSSEParser.parse(stream: retryStream, contentType: retryContentType)
+            }
+        }
+        throw Problem.message("兼容服务请求失败（HTTP \(status)），请检查地址、模型名和访问权限")
     }
 
     // MARK: - Multimodal OpenAI-Compatible Vision (`image_url`)
@@ -162,7 +260,8 @@ public struct CompatibleBrain: Sendable {
         jpeg: Data,
         systemPrompt: String = defaultVisionSystemPrompt,
         maxTokens: Int = 320,
-        maxImageBytes: Int = maxVisionImageBytes
+        maxImageBytes: Int = maxVisionImageBytes,
+        suppressReasoningEffort: Bool = false
     ) throws -> Data {
         let trimmedQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedQuestion.isEmpty else {
@@ -184,14 +283,17 @@ public struct CompatibleBrain: Sendable {
             ["role": "system", "content": systemPrompt],
             ["role": "user", "content": userContent]
         ]
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "model": model,
             "messages": messages,
             "temperature": 0.2,
             "max_tokens": max(64, min(1024, maxTokens)),
             "stream": false
         ]
-        return try JSONSerialization.data(withJSONObject: payload)
+        if suppressReasoningEffort {
+            payload["reasoning_effort"] = "none"
+        }
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
     }
 
     /// Sends a multimodal vision question to this OpenAI-compatible endpoint (e.g., Ollama `qwen3-vl:4b-instruct`),
@@ -213,7 +315,8 @@ public struct CompatibleBrain: Sendable {
             jpeg: jpeg,
             systemPrompt: systemPrompt,
             maxTokens: maxTokens,
-            maxImageBytes: maxImageBytes
+            maxImageBytes: maxImageBytes,
+            suppressReasoningEffort: shouldSuppressReasoningEffort
         )
         let data = try await postChat(body)
         return try Self.parseVisionResponse(data)
@@ -259,7 +362,7 @@ private enum CompatibleHTTP {
         return URLSession(configuration: config, delegate: NoCloudRedirect(), delegateQueue: nil)
     }()
 
-    static func fetch(_ request: URLRequest, transport: CloudBrain.Transport?) async throws -> Data {
+    static func fetchRaw(_ request: URLRequest, transport: CloudBrain.Transport?) async throws -> (Data, Int) {
         try Task.checkCancellation()
         let data: Data, status: Int
         do {
@@ -275,17 +378,22 @@ private enum CompatibleHTTP {
             throw Problem.message("无法连接兼容服务，请检查地址、服务状态及超时设置")
         }
         try Task.checkCancellation()
+        return (data, status)
+    }
+
+    static func fetch(_ request: URLRequest, transport: CloudBrain.Transport?) async throws -> Data {
+        let (data, status) = try await fetchRaw(request, transport: transport)
         guard status == 200 else {
             throw Problem.message("兼容服务请求失败（HTTP \(status)），请检查地址、模型名和访问权限")
         }
         return data
     }
 
-    static func stream(
+    static func streamRaw(
         _ request: URLRequest,
         streamTransport: CompatibleBrain.StreamTransport?,
         fallbackTransport: CloudBrain.Transport?
-    ) async throws -> (AsyncThrowingStream<Data, Error>, String?) {
+    ) async throws -> (AsyncThrowingStream<Data, Error>, Int, String?) {
         try Task.checkCancellation()
         let upstream: AsyncThrowingStream<Data, Error>
         let status: Int
@@ -315,10 +423,21 @@ private enum CompatibleHTTP {
             throw Problem.message("无法连接兼容服务，请检查地址、服务状态及超时设置")
         }
         try Task.checkCancellation()
-        guard status == 200 else {
-            throw Problem.message("兼容服务请求失败（HTTP \(status)），请检查地址、模型名和访问权限")
+        return (upstream, status, contentType)
+    }
+
+    static func drainBounded(_ stream: AsyncThrowingStream<Data, Error>, maxBytes: Int) async -> Data {
+        var collected = Data()
+        do {
+            for try await chunk in stream {
+                if collected.count >= maxBytes { break }
+                let remaining = maxBytes - collected.count
+                collected.append(chunk.prefix(remaining))
+            }
+        } catch {
+            // Best-effort read of error payload for 400 fallback detection.
         }
-        return (upstream, contentType)
+        return collected
     }
 
     private static func makeLineChunkStream(from bytes: URLSession.AsyncBytes) -> AsyncThrowingStream<Data, Error> {

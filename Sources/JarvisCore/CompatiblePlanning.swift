@@ -586,6 +586,9 @@ extension CompatibleBrain: TextPlanner {
                 ["role": "user", "content": userContent]
             ]
         ]
+        if shouldSuppressReasoningEffort {
+            payload["reasoning_effort"] = "none"
+        }
 
         if allowTools {
             var tools: [[String: Any]] = []
@@ -916,7 +919,8 @@ extension CompatibleBrain: TextPlanner {
             return Plan(reply: reply, steps: steps)
         }
 
-        // Plain assistant text path: never parse natural language into actions.
+        // Plain assistant text path: never parse natural language into actions,
+        // and never silently succeed when a reasoning model spent its budget in `reasoning` with empty `content`.
         guard finishReason == "stop" else {
             throw Problem.message("模型话没说完，请再试一次。")
         }
