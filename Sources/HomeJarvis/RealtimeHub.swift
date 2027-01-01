@@ -43,6 +43,10 @@ final class RealtimeHub {
     private var cachedVaultWritable = false
     private var cachedMCPServerNames = [String]()
 
+    // A listening socket and an enabled model are not evidence of a live session.
+    var hasPhoneConnection: Bool { !links.isEmpty }
+    var isRealtimeConnected: Bool { session?.isConnected == true }
+
     var isRealtimeReady: Bool {
         enabled
             && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
