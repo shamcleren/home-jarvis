@@ -109,6 +109,7 @@ public enum Request: Codable, Sendable {
     case confirm(UUID)
     case cancel(UUID)
     case realtimeSession
+    case imageQuestion(question: String, jpeg: Data)
 }
 
 /// Activity drives the UI and diagnostics independently of localized phrases.
@@ -168,6 +169,7 @@ public enum StreamControl: Codable, Equatable, Sendable {
     case confirm(id: UUID)
     case cancelPending(id: UUID)
     case ping
+    case imageTurn(turnID: UUID, question: String, jpeg: Data)
 }
 
 /// The phone owns the recording ID until release. A legacy interrupt has no
@@ -565,7 +567,7 @@ public final class Remote {
 
     private func readPersistentFrames(_ link: NWConnection) {
         let id = ObjectIdentifier(link)
-        Packet.receive(on: link, limit: 65536, onClose: { [weak self] in
+        Packet.receive(on: link, limit: 1_500_000, onClose: { [weak self] in
             Task { @MainActor in
                 self?.persistentDeadlines.removeValue(forKey: id)?.cancel()
                 self?.persistentStreams.removeValue(forKey: id)?.finish()
@@ -694,7 +696,7 @@ public final class Remote {
                     do { try await Task.sleep(for: .seconds(120)) } catch { return }
                     weakLink?.cancel()
                 }
-                Packet.receive(on: link, limit: 520000) { [weak self, weak server] data in
+                Packet.receive(on: link, limit: 1_500_000) { [weak self, weak server] data in
                     Task { @MainActor in
                         guard let self, let server, self.listener === server,
                               let request = try? JSONDecoder().decode(Request.self, from: data) else {

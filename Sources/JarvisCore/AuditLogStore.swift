@@ -76,7 +76,9 @@ public enum AuditRedactor {
             // JWTs
             #"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"#,
             // Key-value secrets / tokens / keychain values
-            #"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|authorization|keychain)\s*[:=]\s*[^\s,;'"）)]+"#
+            #"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|authorization|keychain)\s*[:=]\s*[^\s,;'"）)]+"#,
+            // Inline base64 data URIs (never leak raw image payloads into audit logs)
+            #"(?i)data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+"#
         ]
         return rawPatterns.compactMap { try? NSRegularExpression(pattern: $0) }
     }()

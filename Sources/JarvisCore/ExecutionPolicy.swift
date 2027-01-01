@@ -444,6 +444,12 @@ public enum ExecutionPolicy {
         return .deny(message: "这个操作暂时不支持。")
     }
 
+    /// Permission gate for read-only Mac screen inspection:
+    /// `child` and `guest` roles are strictly prohibited from triggering Mac screenshots.
+    public static func canCaptureMacScreen(memberRole: FamilyRole) -> Bool {
+        !memberRole.isRestricted
+    }
+
     /// Generates a concise, natural Mandarin confirmation prompt for pending home writes.
     public static func confirmationPrompt(for writeSteps: [HomeResolvedStep]) -> String {
         guard !writeSteps.isEmpty else { return "确认执行这个操作吗？" }

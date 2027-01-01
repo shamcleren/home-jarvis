@@ -1,4 +1,5 @@
 import AVFoundation
+import PhotosUI
 import SwiftUI
 import VisionKit
 
@@ -343,6 +344,27 @@ import VisionKit
         }
     }
 
+    func sendImageQuestion(_ question: String, jpeg: Data) {
+        guard pairing != nil, !sending, !stopping, !jpeg.isEmpty else { return }
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = trimmed.isEmpty ? "请帮我看看这张图里有什么关键信息。" : String(trimmed.prefix(240))
+        errorHint = nil
+        if connectionState == .connected {
+            voice.interruptPlayback()
+            scene = nil
+            pending = nil
+            feedback = nil
+            let turnID = UUID()
+            turn.begin(turnID, recording: false)
+            sending = true
+            history.beginTurn(id: turnID, request: "[图片] " + prompt, stage: "我来看看这张图…", activity: .looking)
+            persistent.sendControl(.imageTurn(turnID: turnID, question: prompt, jpeg: jpeg))
+            status = "我来看看这张图…"
+        } else {
+            sendLegacy(.imageQuestion(question: prompt, jpeg: jpeg))
+        }
+    }
+
     func confirmPending(_ id: UUID) {
         pending = nil
         if connectionState == .connected {
@@ -471,6 +493,7 @@ import VisionKit
         pending = nil
         switch request {
         case .text(let text), .conversation(let text): history.begin(text)
+        case .imageQuestion(let question, _): history.begin("[图片] " + question)
         case .live, .audio, .dictation: history.begin("语音指令")
         case .confirm: history.begin("确认这一步")
         case .cancel: history.begin("取消这一步")
@@ -630,6 +653,11 @@ private struct RemoteScreen: View {
     @State private var cancelling = false
     @State private var clear = false
     @State private var scanError: String?
+    @State private var showCamera = false
+    @State private var showPhotoPicker = false
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var pendingImage: UIImage?
+    @State private var imageQuestion = ""
     @FocusState private var writing: Bool
     @Environment(\.scenePhase) private var phase
 
@@ -655,6 +683,37 @@ private struct RemoteScreen: View {
         keyboard = false
         draft = ""
         phone.sendText(message)
+    }
+
+    private func openCameraForQuestion() {
+        if phone.talk.enabled { phone.talk.stop() }
+        writing = false
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            scanError = "当前设备不支持相机拍照，可以从相册选图提问。"
+            return
+        }
+        Task {
+            guard await AVCaptureDevice.requestAccess(for: .video) else {
+                scanError = "请在系统设置中允许「家庭遥控」使用相机。"
+                return
+            }
+            showCamera = true
+        }
+    }
+
+    private func submitPendingImage() {
+        guard let image = pendingImage, !locked else { return }
+        guard let jpeg = PhoneImageCompressor.compressJPEG(image) else {
+            phone.errorHint = "无法处理这张图片，请换一张再试。"
+            pendingImage = nil
+            return
+        }
+        let question = imageQuestion
+        pendingImage = nil
+        imageQuestion = ""
+        writing = false
+        keyboard = false
+        phone.sendImageQuestion(question, jpeg: jpeg)
     }
 
     private func scanCode() {
@@ -730,6 +789,39 @@ private struct RemoteScreen: View {
                     phone.pair(pair)
                 }.navigationTitle("扫描 Mac 配对码").navigationBarTitleDisplayMode(.inline)
                     .toolbar { Button("取消") { scan = false } }
+            }
+        }
+        .sheet(isPresented: $showCamera) {
+            CameraCaptureSheet(
+                onPicked: { img in
+                    showCamera = false
+                    imageQuestion = ""
+                    pendingImage = img
+                },
+                onCancel: { showCamera = false }
+            )
+            .ignoresSafeArea()
+        }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItem, matching: .images)
+        .onChange(of: selectedPhotoItem) {
+            guard let item = selectedPhotoItem else { return }
+            selectedPhotoItem = nil
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   let img = UIImage(data: data) {
+                    imageQuestion = ""
+                    pendingImage = img
+                }
+            }
+        }
+        .sheet(isPresented: Binding(get: { pendingImage != nil }, set: { if !$0 { pendingImage = nil } })) {
+            if let img = pendingImage {
+                ImageQuestionSheet(
+                    image: img,
+                    question: $imageQuestion,
+                    onCancel: { pendingImage = nil },
+                    onSend: submitPendingImage
+                )
             }
         }
     }
@@ -912,6 +1004,12 @@ private struct RemoteScreen: View {
                         Button { compose() } label: {
                             icon("keyboard", active: !draft.isEmpty)
                         }.accessibilityLabel("输入文字").disabled(locked)
+                        Menu {
+                            Button { openCameraForQuestion() } label: { Label("拍照提问", systemImage: "camera") }
+                            Button { showPhotoPicker = true } label: { Label("从相册选图", systemImage: "photo") }
+                        } label: {
+                            icon("camera.fill")
+                        }.accessibilityLabel("拍照或选图提问").disabled(locked)
                         holdButton
                         Button { Task { await phone.toggleTalk() } } label: {
                             icon(phone.talk.enabled ? "waveform.circle.fill" : "waveform", active: phone.talk.enabled)
@@ -920,6 +1018,7 @@ private struct RemoteScreen: View {
                     }.buttonStyle(.plain)
                     HStack {
                         Text("键盘").frame(width: 50)
+                        Text("拍图").frame(width: 50)
                         Spacer()
                         Text(phone.talk.enabled ? "免按键中" : "免按键").frame(width: 55)
                     }.font(.caption).foregroundStyle(Palette.subtle)

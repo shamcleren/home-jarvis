@@ -60,6 +60,9 @@ final class Controller {
     @ObservationIgnored let familyMemberStore: FamilyMemberStore
     @ObservationIgnored let auditLogStore: AuditLogStore
     @ObservationIgnored let serviceSupervisor: ServiceSupervisor
+    @ObservationIgnored let visionRouter: VisionRouter
+    @ObservationIgnored let wakeWordEngine: WakeWordEngine
+    @ObservationIgnored private var visionAuditRecordedThisTurn = false
     @ObservationIgnored private let familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider?
     @ObservationIgnored var onTimerAlert: ((FamilyTimerItem, String, Bool) -> Void)?
     @ObservationIgnored private let dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)?
@@ -67,6 +70,8 @@ final class Controller {
     @ObservationIgnored let mcpRegistry = MCPRegistry(configs: MCPServerConfig.loadAll())
     var librarySearchRoots: [String] = LibrarySearchSettings.loadRoots()
     var persona: AssistantPersona = AssistantPersona.load()
+    var visionSettings: LocalVisionSettings = LocalVisionSettings.load()
+    var wakeWordConfig: WakeWordConfig = WakeWordConfig.load()
     var activeMemberRole: FamilyRole = .owner
     var activeMember: FamilyMember?
     var servicesSnapshot: LocalServicesSnapshot?
@@ -88,6 +93,17 @@ final class Controller {
         persona = normalized
         normalized.save(to: defaults ?? userDefaults ?? .standard)
         realtimeHub.refreshSessionConfig()
+    }
+
+    func updateVisionSettings(_ next: LocalVisionSettings, defaults: UserDefaults? = nil) {
+        visionSettings = next
+        next.save(to: defaults ?? userDefaults ?? .standard)
+    }
+
+    func updateWakeWordConfig(_ next: WakeWordConfig, defaults: UserDefaults? = nil) {
+        wakeWordConfig = next
+        next.save(to: defaults ?? userDefaults ?? .standard)
+        wakeWordEngine.updateConfig(next)
     }
 
     var memberName: String {
@@ -215,6 +231,10 @@ final class Controller {
         familyMemberStore: FamilyMemberStore = FamilyMemberStore(),
         auditLogStore: AuditLogStore = AuditLogStore(),
         serviceSupervisor: ServiceSupervisor = ServiceSupervisor(),
+        visionRouter: VisionRouter = VisionRouter(),
+        visionSettings: LocalVisionSettings? = nil,
+        wakeWordEngine: WakeWordEngine? = nil,
+        wakeWordConfig: WakeWordConfig? = nil,
         familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider? = nil,
         dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)? = nil
     ) {
@@ -230,6 +250,13 @@ final class Controller {
         self.familyMemberStore = familyMemberStore
         self.auditLogStore = auditLogStore
         self.serviceSupervisor = serviceSupervisor
+        self.visionRouter = visionRouter
+        let resolvedWakeConfig = wakeWordConfig ?? WakeWordConfig.load()
+        self.wakeWordConfig = resolvedWakeConfig
+        self.wakeWordEngine = wakeWordEngine ?? WakeWordEngine(config: resolvedWakeConfig)
+        if let visionSettings {
+            self.visionSettings = visionSettings
+        }
         self.familyBriefingExternalProvider = familyBriefingExternalProvider
         self.dangerousMacHandler = dangerousMacHandler
         if let librarySearchRoots {
@@ -956,7 +983,7 @@ final class Controller {
         } onCancel: {
             task.cancel()
         }
-        if recordAudit {
+        if recordAudit && !visionAuditRecordedThisTurn {
             let skipAudit: Bool
             switch request {
             case .ping, .stop, .interrupt, .realtimeSession: skipAudit = true
@@ -968,6 +995,7 @@ final class Controller {
                 let rawSummary: String
                 switch request {
                 case .text(let s), .conversation(let s): rawSummary = s
+                case .imageQuestion(let q, _): rawSummary = "[图片] " + q
                 case .confirm: rawSummary = "确认操作"
                 case .cancel: rawSummary = "取消操作"
                 case .audio, .live, .dictation: rawSummary = feedback.transcript ?? "语音指令"
@@ -1033,6 +1061,9 @@ final class Controller {
         case .ping, .stop, .interrupt, .realtimeSession: return Feedback("已连接")
         case .audio, .live, .dictation: beginHistoryTurn("语音指令")
         case .text(let original), .conversation(let original): beginHistoryTurn(String(original.prefix(240)))
+        case .imageQuestion(let question, _):
+            let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+            beginHistoryTurn("[图片] " + (q.isEmpty ? "看图提问" : String(q.prefix(220))))
         case .confirm: beginHistoryTurn("确认这一步")
         case .cancel: beginHistoryTurn("取消这一步")
         case nil: beginHistoryTurn(String(text.prefix(240)))
@@ -1042,6 +1073,7 @@ final class Controller {
         lastTurnUsedFastPath = false
         lastTurnRoute = .fastPath
         lastTurnUsedHomeAssistant = false
+        visionAuditRecordedThisTurn = false
         defer {
             if history.turns.last?.id == historyTurnID, history.turns.last?.stage != nil {
                 history.update(Feedback("已停止",warning:true))
@@ -1594,6 +1626,24 @@ final class Controller {
                     guard generation == session else { return Feedback("已停止",warning:true) }
                     try await prepare(action.remaining)
                 }
+            case .imageQuestion(let question, let jpeg):
+                reportStep("我来看看这张图…", activity: .looking)
+                let result = try await visionRouter.analyze(
+                    question: question,
+                    jpeg: jpeg,
+                    scene: .phonePhoto,
+                    policy: dataPolicy,
+                    allowLAN: allowLAN,
+                    localSettings: visionSettings,
+                    cloudBrain: brain,
+                    cloudVisionEnabled: cloudVision,
+                    memberName: memberName,
+                    auditStore: auditLogStore
+                )
+                visionAuditRecordedThisTurn = true
+                lastTurnRoute = result.route
+                guard session == generation else { return Feedback("已停止", warning: true) }
+                return reply(result.answer, warning: result.warning)
             case .audio, .live, .dictation, .text, .conversation, nil:
                 let activePending = pending
                 var sentence = text
@@ -1696,6 +1746,24 @@ final class Controller {
                     }
                     // A new unrelated instruction supersedes the previous pending confirmation.
                     pending = nil
+                }
+                if !shortcut && VisionRouter.isMacScreenInspectIntent(sentence) {
+                    reportStep("我看看电脑屏幕…", activity: .looking)
+                    let result = try await visionRouter.inspectMacScreen(
+                        question: sentence,
+                        memberRole: activeMemberRole,
+                        memberName: memberName,
+                        policy: dataPolicy,
+                        allowLAN: allowLAN,
+                        localSettings: visionSettings,
+                        cloudBrain: brain,
+                        cloudVisionEnabled: cloudVision,
+                        auditStore: auditLogStore
+                    )
+                    visionAuditRecordedThisTurn = true
+                    lastTurnRoute = result.route
+                    guard session == generation else { return Feedback("已停止", warning: true) }
+                    return reply(result.answer, warning: result.warning)
                 }
                 expandThisTurn = !shortcut && compatibleBrain == nil && desktopEnabled && automatic && Media.shouldExpand(sentence,enabled:movieFullScreen)
                 if !shortcut, compatibleBrain == nil, desktopEnabled, cloudVision, live.opened == nil, LiveSpeech.refersToScreen(sentence),

@@ -801,6 +801,32 @@ final class RealtimeHub {
             let turnID = UUID()
             let reply = await controller.handle(.cancel(id))
             link.send(.turnDone(turnID: turnID, feedback: reply))
+
+        case .imageTurn(let turnID, let question, let jpeg):
+            guard let controller else { return }
+            if activeTurnID != nil || responseInFlight || slowTask != nil || localVoicePipeline.isActive {
+                await interruptCurrentTurn(notifyLinks: true)
+            }
+            activeTurnID = turnID
+            activeTurnSourceLink = link.id
+            let reply = await controller.handle(
+                .imageQuestion(question: question, jpeg: jpeg),
+                turnID: turnID,
+                progress: { [weak self] update in
+                    guard self?.activeTurnID == turnID else { return }
+                    link.send(.toolStatus(
+                        turnID: turnID,
+                        label: update.message,
+                        activity: update.activity ?? .looking,
+                        completed: false,
+                        observing: update.observing
+                    ))
+                },
+                auditSource: .iphone
+            )
+            guard activeTurnID == turnID else { return }
+            activeTurnID = nil
+            link.send(.turnDone(turnID: turnID, feedback: reply))
         }
     }
 

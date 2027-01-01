@@ -280,6 +280,14 @@ struct BrainPanel: View {
     @State private var auditStats = AuditSummaryStats(total: 0, cloudOutboundCount: 0, localOnlyCount: 0, deviceChangeCount: 0)
     @State private var showClearAuditConfirm = false
 
+    // v0.4.7: Multimodal vision routing & living-room offline wake word
+    @State private var localVisionEnabled: Bool
+    @State private var localVisionAddress: String
+    @State private var localVisionModel: String
+    @State private var localVisionPreferLocal: Bool
+    @State private var wakeWordEnabled: Bool
+    @State private var wakeWordsText: String
+
     init(
         controller: Controller,
         defaults: UserDefaults = .standard,
@@ -357,6 +365,18 @@ struct BrainPanel: View {
         _personaCustomTrait = State(initialValue: savedPersona.customTrait)
         _geminiLimit = AppStorage(wrappedValue: 0, "jarvis.limit.Gemini", store: defaults)
         _openAILimit = AppStorage(wrappedValue: 0, "jarvis.limit.OpenAI", store: defaults)
+        let savedVision = defaults === UserDefaults.standard
+            ? controller.visionSettings
+            : LocalVisionSettings.load(from: defaults)
+        _localVisionEnabled = State(initialValue: savedVision.enabled)
+        _localVisionAddress = State(initialValue: savedVision.address)
+        _localVisionModel = State(initialValue: savedVision.model)
+        _localVisionPreferLocal = State(initialValue: savedVision.preferLocal)
+        let savedWake = defaults === UserDefaults.standard
+            ? controller.wakeWordConfig
+            : WakeWordConfig.load(from: defaults)
+        _wakeWordEnabled = State(initialValue: savedWake.enabled)
+        _wakeWordsText = State(initialValue: savedWake.wakeWords.joined(separator: ", "))
     }
 
     private var draftPersona: AssistantPersona {
@@ -513,6 +533,43 @@ struct BrainPanel: View {
         personaCustomTrait = next.customTrait
         controller.updatePersona(next, defaults: defaults)
         summary = "已保存人设与称呼设置"
+    }
+
+    private func saveVisionSettingsOnly(silent: Bool = false) {
+        let trimmedAddress = localVisionAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = localVisionModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if localVisionEnabled {
+            do {
+                let endpoint = try CompatibleEndpoint(trimmedAddress.isEmpty ? LocalVisionSettings.defaultAddress : trimmedAddress)
+                try dataPolicy.validateEndpoint(endpoint, allowLAN: allowLAN)
+            } catch {
+                if !silent { summary = error.localizedDescription }
+                return
+            }
+        }
+        let next = LocalVisionSettings(
+            enabled: localVisionEnabled,
+            address: trimmedAddress.isEmpty ? LocalVisionSettings.defaultAddress : trimmedAddress,
+            model: trimmedModel.isEmpty ? LocalVisionSettings.defaultModel : trimmedModel,
+            preferLocal: localVisionPreferLocal
+        )
+        localVisionAddress = next.address
+        localVisionModel = next.model
+        controller.updateVisionSettings(next, defaults: defaults)
+        if !silent { summary = "已保存视觉模型与数据去向设置" }
+    }
+
+    private func saveWakeWordSettingsOnly(silent: Bool = false) {
+        let words = WakeWordConfig.parseWakeWordsInput(wakeWordsText)
+        let next = WakeWordConfig(
+            enabled: wakeWordEnabled,
+            wakeWords: words,
+            commandTimeoutSeconds: controller.wakeWordConfig.commandTimeoutSeconds,
+            playbackCooldownMs: controller.wakeWordConfig.playbackCooldownMs
+        )
+        wakeWordsText = next.wakeWords.joined(separator: ", ")
+        controller.updateWakeWordConfig(next, defaults: defaults)
+        if !silent { summary = wakeWordEnabled ? "已保存并开启客厅离线唤醒配置" : "已保存唤醒词配置（远场监听保持关闭）" }
     }
 
     private func submitMemoryDraft() {
@@ -811,6 +868,8 @@ struct BrainPanel: View {
 
     private func saveExtensions() {
         controller.updatePersona(draftPersona, defaults: defaults)
+        saveVisionSettingsOnly(silent: true)
+        saveWakeWordSettingsOnly(silent: true)
         guard defaults === UserDefaults.standard else { return }
         controller.memberName = memberName
         let dirs = vaultReadSubdirs
@@ -1634,6 +1693,80 @@ struct BrainPanel: View {
         }
     }
 
+    private var visionSettingsSection: some View {
+        GroupBox("视觉模型与数据去向（拍照识图 / 屏幕排障）") {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("启用本地视觉模型（OpenAI 兼容多模态）", isOn: $localVisionEnabled)
+                HStack(spacing: 8) {
+                    TextField(LocalVisionSettings.defaultAddress, text: $localVisionAddress)
+                        .textFieldStyle(.roundedBorder)
+                    TextField(LocalVisionSettings.defaultModel, text: $localVisionModel)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 170)
+                }
+                .disabled(!localVisionEnabled)
+
+                if dataPolicy != .local {
+                    Toggle("混合 / 实时模式下优先使用本地视觉（避免图片上云）", isOn: $localVisionPreferLocal)
+                        .font(.caption)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("• 推荐本机 Ollama 地址 \(LocalVisionSettings.defaultAddress)，模型 \(LocalVisionSettings.defaultModel)。")
+                    Text("• 本地 Local 策略下严禁向任何公网地址发送图片；若未开启本地视觉，会返回温和中文提示。")
+                    Text("• 混合 / 实时策略下，若已开启上方「允许云端识别所选应用窗口」，可按偏好在本地视觉与云端视觉之间路由。")
+                    Text("• 每次识图仅记录路由与去向到审计台账，严禁将图片 base64 原文写入日志；儿童 / 访客禁止触发 Mac 截屏。")
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+                HStack {
+                    Spacer()
+                    Button("保存视觉设置") { saveVisionSettingsOnly() }.controlSize(.small)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
+    private var wakeWordSection: some View {
+        let engineState = controller.wakeWordEngine.state()
+        let statusLabel = wakeWordEnabled ? engineState.badgeLabel : "已关闭（默认不开启麦克风）"
+        let statusColor: Color = !wakeWordEnabled ? .secondary : (engineState == .suppressed ? .orange : .green)
+        return GroupBox("客厅离线唤醒与卫星麦") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Toggle("启用客厅远场离线唤醒词", isOn: $wakeWordEnabled)
+                    Spacer()
+                    Text(statusLabel)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(statusColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(statusColor)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("自定义唤醒词（逗号或顿号分隔）").font(.caption.bold())
+                    TextField("嘿 Jarvis, 你好 Jarvis, 小贾, 贾维斯", text: $wakeWordsText)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("• 100% 本机离线检测，零云端上传。")
+                    Text("• 默认关闭远场监听，启动时绝不私自开启麦克风；内置 16kHz 能量 VAD 与同音容错。")
+                    Text("• 助手播报语音期间及播报结束后冷却窗口内自动丢弃麦克风输入，杜绝自唤醒。")
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+                HStack {
+                    Spacer()
+                    Button("保存唤醒词设置") { saveWakeWordSettingsOnly() }.controlSize(.small)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
     private var localServicesOpsSection: some View {
         GroupBox("7×24 本地三服务运维（LLM / ASR / TTS）") {
             VStack(alignment: .leading, spacing: 8) {
@@ -1887,6 +2020,10 @@ struct BrainPanel: View {
                 }
 
                 localSpeechSection
+
+                visionSettingsSection
+
+                wakeWordSection
 
                 localServicesOpsSection
 

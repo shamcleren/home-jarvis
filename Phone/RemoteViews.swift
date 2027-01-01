@@ -211,3 +211,143 @@ private struct TurnView: View {
         }
     }
 }
+
+// MARK: - Compact Multimodal Image Capture & Question Sheet
+
+enum PhoneImageCompressor {
+    /// Downscales an image to fit within `maxDimension` and compresses to bounded JPEG bytes for TLS-PSK delivery.
+    static func compressJPEG(_ image: UIImage, maxDimension: CGFloat = 1024, maxBytes: Int = 700_000) -> Data? {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let longest = max(size.width, size.height)
+        let scale = longest > maxDimension ? (maxDimension / longest) : 1.0
+        let targetSize = CGSize(
+            width: max(1, (size.width * scale).rounded()),
+            height: max(1, (size.height * scale).rounded())
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let resized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        for quality in [CGFloat(0.75), 0.58, 0.42] {
+            if let data = resized.jpegData(compressionQuality: quality), data.count <= maxBytes {
+                return data
+            }
+        }
+        return resized.jpegData(compressionQuality: 0.30)
+    }
+}
+
+struct CameraCaptureSheet: UIViewControllerRepresentable {
+    let onPicked: (UIImage) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPicked: onPicked, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.allowsEditing = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        let onPicked: (UIImage) -> Void
+        let onCancel: () -> Void
+
+        init(onPicked: @escaping (UIImage) -> Void, onCancel: @escaping () -> Void) {
+            self.onPicked = onPicked
+            self.onCancel = onCancel
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            if let image = info[.originalImage] as? UIImage {
+                onPicked(image)
+            } else {
+                onCancel()
+            }
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            onCancel()
+        }
+    }
+}
+
+struct ImageQuestionSheet: View {
+    let image: UIImage
+    @Binding var question: String
+    let onCancel: () -> Void
+    let onSend: () -> Void
+
+    private let quickPresets: [(String, String)] = [
+        ("药品说明", "帮我看看这个药品的用法用量和注意事项"),
+        ("报错码", "帮我看看这个报错码是什么意思，怎么处理"),
+        ("冰箱食材", "帮我看看这些食材能做什么家常菜")
+    ]
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 14) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxHeight: 260)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Palette.aqua.opacity(0.18)))
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(quickPresets, id: \.0) { title, prompt in
+                            Button(title) {
+                                question = prompt
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Palette.aqua)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Palette.panel, in: Capsule())
+                        }
+                    }
+                }
+
+                TextField("想问什么？（例如：这药怎么吃 / 报错码啥意思）", text: $question, axis: .vertical)
+                    .lineLimit(1...3)
+                    .padding(14)
+                    .background(Palette.panel, in: RoundedRectangle(cornerRadius: 16))
+
+                Text("图片将压缩后发给家中 Mac 中枢解答，遵循 Mac 端设定的本地/云端数据策略。")
+                    .font(.caption)
+                    .foregroundStyle(Palette.subtle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Spacer()
+            }
+            .padding(20)
+            .background(Palette.ink.ignoresSafeArea())
+            .navigationTitle("拍图提问")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("发送", action: onSend)
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(Palette.aqua)
+    }
+}

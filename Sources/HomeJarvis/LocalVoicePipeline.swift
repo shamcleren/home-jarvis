@@ -589,6 +589,7 @@ final class LocalVoicePipeline {
             activeClauseContinuation = nil
             activeTTSTask?.cancel()
             activeTTSTask = nil
+            controller?.wakeWordEngine.setPlaybackActive(false)
         }
 
         func sendPCMChunk(_ chunk: Data, ttsStart: ContinuousClock.Instant) throws {
@@ -601,8 +602,10 @@ final class LocalVoicePipeline {
                 firstAudioMs = Self.elapsedMs(since: turnStart)
             }
             if chunk.count <= LocalAudioCodec.defaultTTSFrameBytes && chunk.count.isMultiple(of: 2) {
+                controller?.wakeWordEngine.setPlaybackActive(true)
                 link.sendAudioDown(chunk)
             } else {
+                controller?.wakeWordEngine.setPlaybackActive(true)
                 let slices = LocalAudioCodec.chunkPCM24k(chunk, frameBytes: LocalAudioCodec.defaultTTSFrameBytes)
                 for slice in slices {
                     try checkActive(token: token)
@@ -738,6 +741,7 @@ final class LocalVoicePipeline {
                     }
                     try checkActive(token: token)
                     link.send(.assistantAudioDone(turnID: turnID))
+                    controller.wakeWordEngine.setPlaybackActive(false)
                 } else if !answerText.isEmpty {
                     let ttsProvider = try resolveAndValidateTTS(controller: controller)
                     try checkActive(token: token)
@@ -751,6 +755,7 @@ final class LocalVoicePipeline {
                     ttsTotalMs = Self.elapsedMs(since: ttsStart)
                     try checkActive(token: token)
                     link.send(.assistantAudioDone(turnID: turnID))
+                    controller.wakeWordEngine.setPlaybackActive(false)
                 }
             } else {
                 cleanupStreamingTTS()
@@ -772,6 +777,7 @@ final class LocalVoicePipeline {
                     ttsTotalMs = Self.elapsedMs(since: ttsStart)
                     try checkActive(token: token)
                     link.send(.assistantAudioDone(turnID: turnID))
+                    controller.wakeWordEngine.setPlaybackActive(false)
                 }
             }
 
@@ -1013,6 +1019,7 @@ final class LocalVoicePipeline {
             let fb = Feedback("已打断", answer: "已打断", warning: true)
             controller?.finishRealtimeTurn(id: prevTurnID, feedback: fb, fromPhone: true)
         }
+        controller?.wakeWordEngine.setPlaybackActive(false)
         if notifyController {
             controller?.interrupt()
         }
