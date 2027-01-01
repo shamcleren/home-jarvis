@@ -125,13 +125,14 @@ private actor Signal {
         let directBrain = try makeBrain { request in
             let body = try decodeRequestBody(request)
             let tools = try #require(body["tools"] as? [JSONObject])
-            #expect(tools.count == 4)
+            #expect(tools.count == 5)
             let names = tools.compactMap { ($0["function"] as? JSONObject)?["name"] as? String }
             #expect(names == [
                 CompatibleBrain.mediaToolName,
                 CompatibleBrain.memoryToolName,
                 CompatibleBrain.macControlToolName,
-                CompatibleBrain.librarySearchToolName
+                CompatibleBrain.librarySearchToolName,
+                CompatibleBrain.familyUtilityToolName
             ])
             return (try chatResponse(content: "直接调用正常。"), 200)
         }
@@ -152,13 +153,14 @@ private actor Signal {
             #expect(body["tool_choice"] as? String == "auto")
 
             let tools = try #require(body["tools"] as? [JSONObject])
-            #expect(tools.count == 4)
+            #expect(tools.count == 5)
             let toolNames = tools.compactMap { ($0["function"] as? JSONObject)?["name"] as? String }
             #expect(toolNames == [
                 CompatibleBrain.mediaToolName,
                 CompatibleBrain.memoryToolName,
                 CompatibleBrain.macControlToolName,
-                CompatibleBrain.librarySearchToolName
+                CompatibleBrain.librarySearchToolName,
+                CompatibleBrain.familyUtilityToolName
             ])
 
             let rawText = String(decoding: try #require(request.httpBody), as: UTF8.self)
@@ -237,7 +239,7 @@ private actor Signal {
             #expect(body["tool_choice"] as? String == "auto")
 
             let tools = try #require(body["tools"] as? [JSONObject])
-            #expect(tools.count == 6)
+            #expect(tools.count == 7)
             #expect(tools[0]["type"] as? String == "function")
             let function = try #require(tools[0]["function"] as? JSONObject)
             #expect(function["name"] as? String == CompatibleBrain.statusToolName)

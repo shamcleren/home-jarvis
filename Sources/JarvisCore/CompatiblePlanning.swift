@@ -42,6 +42,8 @@ extension CompatibleBrain: TextPlanner {
     public static let macControlToolName = "mac_control"
     /// The strictly read-only NAS and local family document/media search tool.
     public static let librarySearchToolName = "library_search"
+    /// Compact household utility tool for local timers, shopping lists/memos, briefings, and compound scenes.
+    public static let familyUtilityToolName = "family_utility"
 
     /// Household tools permitted in compatible mode (still subject to unified `ExecutionPolicy`
     /// whitelist verification, risk tiering, and high-risk confirmation).
@@ -70,6 +72,13 @@ extension CompatibleBrain: TextPlanner {
         .librarySearch
     ]
 
+    /// Local household utilities (timers, lists/memos, briefings) and configurable compound scenes.
+    public static let allowedFamilyUtilityTools: Set<Tool> = [
+        .familyTimerAdd, .familyTimerList, .familyTimerCancel,
+        .familyListAdd, .familyListRead, .familyListComplete, .familyListRemove, .familyListClearCompleted,
+        .familyBriefing, .familySceneRun
+    ]
+
     private static let homeControlActionNames = [
         "turn_on", "turn_off", "set_brightness", "dim", "brighten", "activate_scene"
     ]
@@ -89,6 +98,12 @@ extension CompatibleBrain: TextPlanner {
 
     private static let libraryCategoryNames = [
         "all", "media", "document"
+    ]
+
+    private static let familyUtilityActionNames = [
+        "timer_add", "timer_list", "timer_cancel",
+        "list_add", "list_read", "list_complete", "list_remove", "list_clear_completed",
+        "briefing", "run_scene"
     ]
 
     private static let maxResponseBytes = 262_144
@@ -162,12 +177,13 @@ extension CompatibleBrain: TextPlanner {
             || allowedMemoryTools.contains(step.action)
             || allowedMacTools.contains(step.action)
             || allowedLibraryTools.contains(step.action)
+            || allowedFamilyUtilityTools.contains(step.action)
         )
     }
 
     /// Enforces the compatible-mode hard safety boundary on a parsed plan:
     /// empty, all `.homeStatus` (unique, <= 6), all home writes (unique, <= 6, scenes standalone),
-    /// all low-risk media/volume actions, or a single local memory / safe Mac / library search action —
+    /// all low-risk media/volume actions, or a single local memory / safe Mac / library search / family utility action —
     /// never desktop GUI actions, never dangerous system ops, and never mixing categories.
     public static func validateCompatiblePlan(_ plan: Plan) throws -> Plan {
         guard !plan.steps.isEmpty else { return plan }
@@ -188,7 +204,8 @@ extension CompatibleBrain: TextPlanner {
                     || allowedMediaTools.contains(step.action)
                     || allowedMemoryTools.contains(step.action)
                     || allowedMacTools.contains(step.action)
-                    || allowedLibraryTools.contains(step.action) else {
+                    || allowedLibraryTools.contains(step.action)
+                    || allowedFamilyUtilityTools.contains(step.action) else {
                 throw Problem.message("这个操作我暂时还办不到。")
             }
         }
@@ -198,11 +215,12 @@ extension CompatibleBrain: TextPlanner {
         let hasMemory = plan.steps.contains { allowedMemoryTools.contains($0.action) }
         let hasMac = plan.steps.contains { allowedMacTools.contains($0.action) }
         let hasLibrary = plan.steps.contains { allowedLibraryTools.contains($0.action) }
-        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory, hasMac, hasLibrary].filter { $0 }.count
+        let hasFamily = plan.steps.contains { allowedFamilyUtilityTools.contains($0.action) }
+        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory, hasMac, hasLibrary, hasFamily].filter { $0 }.count
         guard categoryCount <= 1 else {
-            throw Problem.message("请把查询、控制设备、媒体、本机操作和搜文件分开说。")
+            throw Problem.message("请把查询、控制设备、媒体、本机操作、搜文件和家庭工具分开说。")
         }
-        if (hasMemory || hasMac || hasLibrary) && plan.steps.count > 1 {
+        if (hasMemory || hasMac || hasLibrary || hasFamily) && plan.steps.count > 1 {
             throw Problem.message("这项操作请一次说一条。")
         }
         if hasHomeStatus || hasHomeWrite {
@@ -294,7 +312,7 @@ extension CompatibleBrain: TextPlanner {
 
     private static let toolSystemBasePrefix = """
     调用工具必须使用标准 tool_calls，严禁在纯文本中输出工具名、参数或伪代码。
-    支持本机媒体与音量控制（\(mediaToolName)）、本机长期记忆读写（\(memoryToolName)：remember=记住偏好/习惯/家庭信息，recall=回忆或查询已记住的事，forget=忘掉指定记忆）、Mac mini 常用安全操作（\(macControlToolName)：system_status=查本机磁盘内存与服务状态，open_app=打开常用观影或系统应用），以及只读搜索已添加的 NAS 影音与家庭文档（\(librarySearchToolName)）。
+    支持本机媒体与音量控制（\(mediaToolName)）、本机长期记忆读写（\(memoryToolName)：remember=记住偏好/习惯/家庭信息，recall=回忆或查询已记住的事，forget=忘掉指定记忆）、Mac mini 常用安全操作（\(macControlToolName)：system_status=查本机磁盘内存与服务状态，open_app=打开常用观影或系统应用）、只读搜索已添加的 NAS 影音与家庭文档（\(librarySearchToolName)），以及家庭日常工具与复合情景（\(familyUtilityToolName)：计时器/提醒、采购清单/待办/备忘、家居简报、执行自定义情景如看电影/晚安）。
     严禁执行关机、重启、删文件、任意命令或桌面点击；遇到这类要求直接用简短中文提醒暂不自动执行。
     若用户否定家居操作但同时要求媒体控制（如不关灯但暂停电影或调音量），忽略被否定的家居部分，只用 tool_calls 调用 \(mediaToolName)。
     纯否定、取消（算了/别动）、假设（如果/假如）、转述引用（他说/她说）时，严禁调用任何写操作或 \(memoryToolName) 的 remember，直接用简短自然中文口语回复。
@@ -518,6 +536,40 @@ extension CompatibleBrain: TextPlanner {
                     "parameters": librarySearchParameters
                 ]
             ])
+            let familyUtilityParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": Self.familyUtilityActionNames,
+                        "description": "timer_add=设提醒/倒计时，timer_list=查提醒，timer_cancel=取消提醒，list_add=加清单，list_read=查清单，list_complete=勾选完成，list_remove=删条目，list_clear_completed=清已完成，briefing=家庭简报，run_scene=执行复合情景。"
+                    ],
+                    "label": [
+                        "type": "string",
+                        "description": "提醒标签（如关火/喝水）、清单条目（可用顿号/和分隔多项）或情景名（如看电影/晚安）。"
+                    ],
+                    "duration_seconds": [
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": FamilyTimerStore.maxDurationSeconds,
+                        "description": "仅 timer_add 必填，倒计时秒数（如 15 分钟为 900）。"
+                    ],
+                    "list_name": [
+                        "type": "string",
+                        "description": "可选列表名，默认采购清单，也可填待办、备忘或自定义。"
+                    ]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.familyUtilityToolName,
+                    "description": "本机家庭日常工具：管理提醒/计时器、采购清单与备忘录、播报家居简报，或触发自定义复合情景（看电影、晚安等）。",
+                    "parameters": familyUtilityParameters
+                ]
+            ])
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
         }
@@ -561,6 +613,13 @@ extension CompatibleBrain: TextPlanner {
     private struct LibrarySearchArguments: Decodable {
         let query: String
         let category: String?
+    }
+
+    private struct FamilyUtilityArguments: Decodable {
+        let action: String
+        let label: String?
+        let duration_seconds: Int?
+        let list_name: String?
     }
 
     private static func parseResponse(_ data: Data, fixtures: [String]?, allowTools: Bool) throws -> Plan {
@@ -706,6 +765,9 @@ extension CompatibleBrain: TextPlanner {
         case librarySearchToolName:
             let step = try parseLibrarySearchArguments(argumentsText)
             return ([step], defaultLibraryReply(for: step))
+        case familyUtilityToolName:
+            let step = try parseFamilyUtilityArguments(argumentsText)
+            return ([step], defaultFamilyUtilityReply(for: step))
         default:
             throw Problem.message("这个操作我暂时还办不到。")
         }
@@ -947,6 +1009,73 @@ extension CompatibleBrain: TextPlanner {
         return ToolCall(.librarySearch, text: query, scope: scope)
     }
 
+    private static func parseFamilyUtilityArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["action"] is String,
+              Set(rawObject.keys).isSubset(of: ["action", "label", "duration_seconds", "list_name"]),
+              let decoded = try? JSONDecoder().decode(FamilyUtilityArguments.self, from: argumentsData) else {
+            throw Problem.message("没太听明白要怎么处理提醒、清单或情景，麻烦再说一遍。")
+        }
+        let cleanLabel = (decoded.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanLabel.count <= 160, !containsIllegalControlCharacter(cleanLabel) else {
+            throw Problem.message("内容格式不太对，麻烦再说一遍。")
+        }
+        let rawList = decoded.list_name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scopeValue: String? = {
+            guard let rawList, !rawList.isEmpty else { return nil }
+            guard rawList.count <= 24, !containsIllegalControlCharacter(rawList) else { return nil }
+            return FamilyListStore.normalizeListName(rawList)
+        }()
+
+        let step: ToolCall
+        switch decoded.action {
+        case "timer_add":
+            guard let seconds = decoded.duration_seconds,
+                  (1...FamilyTimerStore.maxDurationSeconds).contains(seconds) else {
+                throw Problem.message("没听清要定时多久，请告诉我具体分钟或秒数。")
+            }
+            step = ToolCall(.familyTimerAdd, value: seconds, text: cleanLabel.isEmpty ? "倒计时" : cleanLabel)
+        case "timer_list":
+            step = ToolCall(.familyTimerList)
+        case "timer_cancel":
+            step = ToolCall(.familyTimerCancel, text: cleanLabel)
+        case "list_add":
+            guard !cleanLabel.isEmpty else {
+                throw Problem.message("没听清要加什么到清单，麻烦再说一遍。")
+            }
+            step = ToolCall(.familyListAdd, text: cleanLabel, scope: scopeValue)
+        case "list_read":
+            step = ToolCall(.familyListRead, scope: scopeValue)
+        case "list_complete":
+            guard !cleanLabel.isEmpty else {
+                throw Problem.message("没听清哪一项完成了，麻烦再说一遍。")
+            }
+            step = ToolCall(.familyListComplete, text: cleanLabel, scope: scopeValue)
+        case "list_remove":
+            guard !cleanLabel.isEmpty else {
+                throw Problem.message("没听清要删除哪一项，麻烦再说一遍。")
+            }
+            step = ToolCall(.familyListRemove, text: cleanLabel, scope: scopeValue)
+        case "list_clear_completed":
+            step = ToolCall(.familyListClearCompleted, scope: scopeValue)
+        case "briefing":
+            step = ToolCall(.familyBriefing)
+        case "run_scene":
+            guard !cleanLabel.isEmpty else {
+                throw Problem.message("没听清要执行哪个情景模式，麻烦再说一遍。")
+            }
+            step = ToolCall(.familySceneRun, text: cleanLabel)
+        default:
+            throw Problem.message("这个家庭工具操作我暂时还办不到。")
+        }
+
+        guard step.valid, allowedFamilyUtilityTools.contains(step.action) else {
+            throw Problem.message("没太听明白具体怎么操作，麻烦再说一遍。")
+        }
+        return step
+    }
+
     private static func normalizedFixtures(_ fixtures: [String]?) throws -> [String]? {
         guard let fixtures, !fixtures.isEmpty else { return nil }
         var seen = Set<String>()
@@ -1052,5 +1181,32 @@ extension CompatibleBrain: TextPlanner {
 
     private static func defaultLibraryReply(for step: ToolCall) -> String {
         "我帮你在已添加的目录里找找「\(step.text)」。"
+    }
+
+    private static func defaultFamilyUtilityReply(for step: ToolCall) -> String {
+        switch step.action {
+        case .familyTimerAdd:
+            return "好的，帮你设个「\(step.text)」提醒，\(FamilyTimerStore.formatDuration(step.value))后叫你。"
+        case .familyTimerList:
+            return "我帮你看看正在进行的提醒。"
+        case .familyTimerCancel:
+            return step.text.isEmpty ? "好的，我来取消提醒。" : "好的，我来取消「\(step.text)」提醒。"
+        case .familyListAdd:
+            return "好的，帮你记到\(step.scope ?? FamilyListStore.defaultListName)里。"
+        case .familyListRead:
+            return "我帮你看看\(step.scope ?? FamilyListStore.defaultListName)。"
+        case .familyListComplete:
+            return "好的，帮你把「\(step.text)」划掉。"
+        case .familyListRemove:
+            return "好的，帮你从清单里删掉「\(step.text)」。"
+        case .familyListClearCompleted:
+            return "好的，帮你清理已完成的清单条目。"
+        case .familyBriefing:
+            return "我帮你汇总一下家里的情况。"
+        case .familySceneRun:
+            return "好的，我来执行「\(step.text)」情景。"
+        default:
+            return "好的。"
+        }
     }
 }

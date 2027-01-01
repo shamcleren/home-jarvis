@@ -52,6 +52,7 @@ import JarvisLink
         if let icon = Bundle.main.image(forResource:"AppIcon") { NSApp.applicationIconImage = icon }
         model.refreshPermissions()
         model.restoreBrain()
+        Task { await model.restoreFamilyTimersOnStartup() }
         model.enableListener()
         model.scheduleCatalog()
         model.showConsole = { [weak self] in self?.present() }

@@ -54,6 +54,11 @@ final class Controller {
     @ObservationIgnored let memoryStore: MemoryStore
     @ObservationIgnored let macControl: MacControlService
     @ObservationIgnored let librarySearchEngine: LibrarySearchEngine
+    @ObservationIgnored let familyTimerStore: FamilyTimerStore
+    @ObservationIgnored let familyListStore: FamilyListStore
+    @ObservationIgnored let familySceneStore: FamilySceneStore
+    @ObservationIgnored private let familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider?
+    @ObservationIgnored var onTimerAlert: ((FamilyTimerItem, String, Bool) -> Void)?
     @ObservationIgnored private let dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)?
     @ObservationIgnored let knowledgeVault = LocalKnowledgeVault(config: KnowledgeVaultConfig.load())
     @ObservationIgnored let mcpRegistry = MCPRegistry(configs: MCPServerConfig.loadAll())
@@ -122,6 +127,10 @@ final class Controller {
         macControl: MacControlService = MacControlService(),
         librarySearchEngine: LibrarySearchEngine = LibrarySearchEngine(),
         librarySearchRoots: [String]? = nil,
+        familyTimerStore: FamilyTimerStore = FamilyTimerStore(),
+        familyListStore: FamilyListStore = FamilyListStore(),
+        familySceneStore: FamilySceneStore = FamilySceneStore(),
+        familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider? = nil,
         dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)? = nil
     ) {
         self.hub = hub
@@ -130,6 +139,10 @@ final class Controller {
         self.memoryStore = memoryStore
         self.macControl = macControl
         self.librarySearchEngine = librarySearchEngine
+        self.familyTimerStore = familyTimerStore
+        self.familyListStore = familyListStore
+        self.familySceneStore = familySceneStore
+        self.familyBriefingExternalProvider = familyBriefingExternalProvider
         self.dangerousMacHandler = dangerousMacHandler
         if let librarySearchRoots {
             self.librarySearchRoots = LibrarySearchSettings.normalizeRoots(librarySearchRoots)
@@ -137,6 +150,33 @@ final class Controller {
         if let persona {
             self.persona = persona.normalized()
         }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.familyTimerStore.setOnFire { [weak self] item, missed in
+                await self?.handleTimerFired(item: item, missed: missed)
+            }
+        }
+    }
+
+    func restoreFamilyTimersOnStartup(
+        expiredPolicy: FamilyTimerExpiredPolicy = .notifyMissed
+    ) async {
+        await familyTimerStore.setOnFire { [weak self] item, missed in
+            await self?.handleTimerFired(item: item, missed: missed)
+        }
+        _ = try? await familyTimerStore.restoreAndSchedule(expiredPolicy: expiredPolicy)
+    }
+
+    func handleTimerFired(item: FamilyTimerItem, missed: Bool) {
+        let spoken = FamilyTimerStore.formatSpokenAlert(for: item, missed: missed)
+        status = spoken
+        let alertTurnID = UUID()
+        history.beginTurn(id: alertTurnID, request: "提醒到期 · \(item.label)", stage: spoken, activity: .acting)
+        let fb = Feedback(spoken, answer: spoken)
+        history.finishTurn(id: alertTurnID, feedback: fb)
+        onFeedback?(fb)
+        realtimeHub.notifyTimerAlert(spoken: spoken, label: item.label)
+        onTimerAlert?(item, spoken, missed)
     }
 
     func clearHistory() {
@@ -590,16 +630,32 @@ final class Controller {
         }
     }
 
+    struct FamilySceneApproval {
+        let id = UUID()
+        let expires = ContinuousClock.now + .seconds(45)
+        let scene: FamilyScene
+        let steps: [FamilySceneAction]
+        let resolvedHome: [HomeResolvedStep]
+        let sentence: String
+        let prompt: String
+
+        var summary: String {
+            "情景「\(scene.name)」(\(steps.count) 步)"
+        }
+    }
+
     var hub:HomeHub?
     enum Approval {
         case desktop(Desktop.Proposal)
         case home(HomeApproval)
         case macDangerous(MacDangerousApproval)
+        case familyScene(FamilySceneApproval)
         var id:UUID {
             switch self {
             case .desktop(let item): item.id
             case .home(let item): item.id
             case .macDangerous(let item): item.id
+            case .familyScene(let item): item.id
             }
         }
         var summary:String {
@@ -607,6 +663,7 @@ final class Controller {
             case .desktop(let item): item.summary
             case .home(let item): item.summary
             case .macDangerous(let item): item.summary
+            case .familyScene(let item): item.summary
             }
         }
     }
@@ -1140,6 +1197,182 @@ final class Controller {
                 }
             }
         }
+        func executeConfirmedFamilyScene(_ approval: FamilySceneApproval) async throws -> Feedback {
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            guard ContinuousClock.now < approval.expires else {
+                throw Problem.message("确认已失效，请重新说一遍。")
+            }
+            let result = await runAuthorizedFamilyScene(
+                scene: approval.scene,
+                steps: approval.steps,
+                resolvedHome: approval.resolvedHome
+            )
+            for detail in result.completedDetails {
+                reportStep(detail, true)
+            }
+            if let failed = result.failedDetail {
+                reportStep(failed, true)
+            }
+            remember(approval.sentence + " → " + result.spokenReply, channel: channel)
+            return reply(result.spokenReply, warning: !result.succeeded)
+        }
+        func executeFamilyUtilityOrSceneSteps(_ steps: [ToolCall], entry: ExecutionEntry, sentence: String) async throws -> Feedback {
+            guard !shortcut else { throw Problem.message("请改用语音或手机遥控器来使用家庭工具。") }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            let decision = ExecutionPolicy.evaluate(
+                steps,
+                entry: entry,
+                bindings: bindings,
+                discoveredBindings: discoveredHomeBindings + (catalog?.devices.flatMap(\.controls) ?? []),
+                rooms: rooms,
+                desktopEnabled: desktopEnabled,
+                confirmationMode: confirmationMode,
+                restrictToBoundTargets: restrictToBoundTargets
+            )
+            switch decision {
+            case .deny(let message):
+                return reply(message, warning: true)
+            case .requireConfirmation(_, let prompt, _):
+                return reply(prompt)
+            case .allow:
+                guard let only = steps.first else { return reply("好的。") }
+                switch only.action {
+                case .familyTimerAdd:
+                    if ExecutionPolicy.isWriteSuppressedByUtterance(sentence) {
+                        return reply("好的，先不设提醒。")
+                    }
+                    let item = try await familyTimerStore.add(label: only.text, durationSeconds: only.value)
+                    let spoken = "好的，已经帮你设好「\(item.label)」提醒，\(FamilyTimerStore.formatDuration(item.durationSeconds))后叫你。"
+                    reportStep(spoken, true)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    return reply(spoken)
+                case .familyTimerList:
+                    let spoken = await familyTimerStore.formatActiveSummary()
+                    reportStep(spoken, true, activity: .looking)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    return reply(spoken)
+                case .familyTimerCancel:
+                    let cancelled = try await familyTimerStore.cancel(labelOrID: only.text.isEmpty ? nil : only.text)
+                    let spoken: String
+                    if cancelled.isEmpty {
+                        spoken = only.text.isEmpty ? "目前没有进行中的提醒需要取消。" : "没找到「\(only.text)」相关的提醒。"
+                    } else if cancelled.count == 1, let first = cancelled.first {
+                        spoken = "好的，已经取消「\(first.label)」提醒。"
+                    } else {
+                        spoken = "好的，已经取消了 \(cancelled.count) 个提醒。"
+                    }
+                    reportStep(spoken, true)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    return reply(spoken)
+                case .familyListAdd:
+                    if ExecutionPolicy.isWriteSuppressedByUtterance(sentence) {
+                        return reply("好的，先不往清单里加。")
+                    }
+                    let result = try await familyListStore.addItems(only.text, listName: only.scope)
+                    let spoken: String
+                    if result.added.isEmpty && !result.skippedDuplicates.isEmpty {
+                        spoken = "\(result.skippedDuplicates.joined(separator: "、"))已经在\(result.listName)里了。"
+                    } else if result.skippedDuplicates.isEmpty {
+                        let names = result.added.map(\.title).joined(separator: "、")
+                        spoken = "好的，已经把\(names)加到\(result.listName)里了。"
+                    } else {
+                        let names = result.added.map(\.title).joined(separator: "、")
+                        spoken = "好的，已经把\(names)加到\(result.listName)里了，\(result.skippedDuplicates.joined(separator: "、"))原本就在里面。"
+                    }
+                    reportStep(spoken, true)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    return reply(spoken)
+                case .familyListRead:
+                    let spoken = await familyListStore.formatSpokenList(listName: only.scope)
+                    reportStep(spoken, true, activity: .looking)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    return reply(spoken)
+                case .familyListComplete:
+                    let done = try await familyListStore.complete(itemNameOrID: only.text, listName: only.scope)
+                    let spoken: String
+                    if done.isEmpty {
+                        spoken = "清单里没找到「\(only.text)」。"
+                    } else {
+                        let names = done.map(\.title).joined(separator: "、")
+                        spoken = "好的，已经把\(names)划掉了。"
+                    }
+                    reportStep(spoken, true)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    return reply(spoken)
+                case .familyListRemove:
+                    let removed = try await familyListStore.remove(itemNameOrID: only.text, listName: only.scope)
+                    let spoken = removed.isEmpty
+                        ? "清单里没找到「\(only.text)」。"
+                        : "好的，已经从清单里删掉了\(removed.map(\.title).joined(separator: "、"))。"
+                    reportStep(spoken, true)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    return reply(spoken)
+                case .familyListClearCompleted:
+                    let count = try await familyListStore.clearCompleted(listName: only.scope)
+                    let spoken = count > 0 ? "好的，清理了 \(count) 条已完成项。" : "目前没有已完成的条目需要清理。"
+                    reportStep(spoken, true)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    return reply(spoken)
+                case .familyBriefing:
+                    let (_, spoken) = await buildFamilyBriefing()
+                    reportStep(spoken, true, activity: .looking)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    return reply(spoken)
+                case .familySceneRun:
+                    if ExecutionPolicy.isWriteSuppressedByUtterance(sentence) {
+                        return reply("好的，先不切换情景。")
+                    }
+                    guard let scene = await familySceneStore.find(matching: only.text) else {
+                        let spoken = "还没配置「\(only.text)」这个情景模式，你可以在 Mac 设置的「家庭工具与情景」里添加。"
+                        remember(sentence + " → " + spoken, channel: channel)
+                        return reply(spoken, warning: true)
+                    }
+                    let eval = FamilySceneRunner.evaluate(
+                        scene: scene,
+                        entry: entry,
+                        bindings: bindings,
+                        discoveredBindings: discoveredHomeBindings + (catalog?.devices.flatMap(\.controls) ?? []),
+                        rooms: rooms,
+                        desktopEnabled: desktopEnabled,
+                        confirmationMode: confirmationMode,
+                        restrictToBoundTargets: restrictToBoundTargets
+                    )
+                    switch eval {
+                    case .empty(let message), .deny(let message):
+                        remember(sentence + " → " + message, channel: channel)
+                        return reply(message, warning: true)
+                    case .requireConfirmation(let prompt, let sceneSteps, let resolvedHome):
+                        let approval = FamilySceneApproval(
+                            scene: scene,
+                            steps: sceneSteps,
+                            resolvedHome: resolvedHome,
+                            sentence: sentence,
+                            prompt: prompt
+                        )
+                        present(.familyScene(approval))
+                        return reply(prompt)
+                    case .allow(let sceneSteps, let resolvedHome):
+                        let result = await runAuthorizedFamilyScene(
+                            scene: scene,
+                            steps: sceneSteps,
+                            resolvedHome: resolvedHome
+                        )
+                        for detail in result.completedDetails {
+                            reportStep(detail, true)
+                        }
+                        if let failed = result.failedDetail {
+                            reportStep(failed, true)
+                        }
+                        remember(sentence + " → " + result.spokenReply, channel: channel)
+                        return reply(result.spokenReply, warning: !result.succeeded)
+                    }
+                default:
+                    return reply("这个操作我暂时还办不到。", warning: true)
+                }
+            }
+        }
         do {
             switch request {
             case .ping, .stop, .interrupt, .realtimeSession: return Feedback("已连接")
@@ -1156,6 +1389,10 @@ final class Controller {
                 if case .macDangerous(let dangerous) = pending, dangerous.id == id {
                     pending = nil
                     return try await executeConfirmedMacDangerous(dangerous)
+                }
+                if case .familyScene(let sceneApproval) = pending, sceneApproval.id == id {
+                    pending = nil
+                    return try await executeConfirmedFamilyScene(sceneApproval)
                 }
                 guard desktopEnabled, case .desktop(let action) = pending, id == action.id else { throw Problem.message("确认已失效") }
                 pending = nil
@@ -1251,6 +1488,8 @@ final class Controller {
                                 return try await executeHome(home)
                             case .macDangerous(let dangerous):
                                 return try await executeConfirmedMacDangerous(dangerous)
+                            case .familyScene(let sceneApproval):
+                                return try await executeConfirmedFamilyScene(sceneApproval)
                             case .desktop(let action):
                                 guard desktopEnabled else { throw Problem.message("确认已失效") }
                                 try await Desktop.execute(action)
@@ -1404,6 +1643,10 @@ final class Controller {
                         let checkedMac = try validatedProposal.checked(mediaOnly: false, desktop: false)
                         return try await executeMacOrLibrarySteps(checkedMac.steps, entry: .compatible, sentence: sentence)
                     }
+                    if validatedProposal.steps.allSatisfy({ $0.action.isFamilyUtility || $0.action.isFamilyScene }) {
+                        let checkedFamily = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        return try await executeFamilyUtilityOrSceneSteps(checkedFamily.steps, entry: .compatible, sentence: sentence)
+                    }
                     if validatedProposal.steps.allSatisfy({ $0.action.household }) {
                         let resolvedPlan: Plan
                         if targets.focused {
@@ -1487,6 +1730,9 @@ final class Controller {
                     }
                     if plan.steps.allSatisfy({ $0.action.isMacSafe || $0.action.isLibrary || $0.action.isMacDangerous }), !plan.steps.isEmpty {
                         return try await executeMacOrLibrarySteps(plan.steps, entry: .standard, sentence: sentence)
+                    }
+                    if plan.steps.allSatisfy({ $0.action.isFamilyUtility || $0.action.isFamilyScene }), !plan.steps.isEmpty {
+                        return try await executeFamilyUtilityOrSceneSteps(plan.steps, entry: .standard, sentence: sentence)
                     }
                     // Resolve all named apps before starting a multi-step request.
                     if plan.steps.count > 1 {
@@ -1651,6 +1897,19 @@ final class Controller {
     }
 
     func confirmPendingHomeFromRealtime() async throws -> (spoken: String, details: [String], warning: Bool)? {
+        if case .familyScene(let approval) = pending {
+            pending = nil
+            guard ContinuousClock.now < approval.expires else {
+                throw Problem.message("确认已失效，请重新说一遍。")
+            }
+            let result = await runAuthorizedFamilyScene(
+                scene: approval.scene,
+                steps: approval.steps,
+                resolvedHome: approval.resolvedHome
+            )
+            let details = result.completedDetails + (result.failedDetail.map { [$0] } ?? [])
+            return (result.spokenReply, details, !result.succeeded)
+        }
         guard case .home(let home) = pending else { return nil }
         pending = nil
         let activePool = effectiveHomeBindings
@@ -1993,6 +2252,156 @@ final class Controller {
     func performLibrarySearchTool(query: String, category: String?) -> LibrarySearchOutcome {
         let filter = LibraryFileCategory.parseFilter(category)
         return librarySearchEngine.search(query: query, roots: librarySearchRoots, category: filter)
+    }
+
+    func buildFamilyBriefing() async -> (snapshot: FamilyBriefingSnapshot, spoken: String) {
+        let currentHub = hub
+        let currentBindings = effectiveHomeBindings
+        return await FamilyBriefingService.buildBriefing(
+            dataPolicy: dataPolicy,
+            timerStore: familyTimerStore,
+            listStore: familyListStore,
+            homeSnapshotProvider: {
+                guard let currentHub else { return (false, 0, []) }
+                let snap = await currentHub.activeDeviceSnapshot(for: currentBindings)
+                return (true, snap.total, snap.active)
+            },
+            externalProvider: familyBriefingExternalProvider
+        )
+    }
+
+    func runAuthorizedFamilyScene(
+        scene: FamilyScene,
+        steps: [FamilySceneAction],
+        resolvedHome: [HomeResolvedStep]
+    ) async -> FamilySceneExecutionResult {
+        await FamilySceneRunner.execute(
+            scene: scene,
+            steps: steps,
+            resolvedHome: resolvedHome,
+            executeHomeStep: { resolved in
+                guard let hub else {
+                    throw Problem.message("尚未在 Mac「米家」面板连接 Home Assistant")
+                }
+                return try await hub.executeAndVerify(
+                    resolved.call,
+                    device: resolved.device,
+                    displayName: resolved.displayName
+                )
+            },
+            executeMediaStep: { call in
+                try await self.performMediaTool(call)
+            },
+            executeTimerStep: { label, seconds in
+                try await self.familyTimerStore.add(label: label, durationSeconds: seconds)
+            },
+            executeMacOpenAppStep: { app in
+                try await self.macControl.openWhitelistedApp(app)
+            },
+            executeMacDangerousStep: dangerousMacHandler
+        )
+    }
+
+    func performFamilyUtilityFromRealtime(
+        action: String,
+        label: String?,
+        durationSeconds: Int?,
+        listName: String?,
+        utterance: String
+    ) async -> (ok: Bool, spoken: String, requiresConfirmation: Bool, pendingID: UUID?, details: [String]) {
+        let cleanLabel = (label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            switch action.lowercased() {
+            case "timer_add":
+                if ExecutionPolicy.isWriteSuppressedByUtterance(utterance) {
+                    return (true, "好的，先不设提醒。", false, nil, [])
+                }
+                guard let seconds = durationSeconds, (1...FamilyTimerStore.maxDurationSeconds).contains(seconds) else {
+                    return (false, "请告诉我倒计时多少分钟或秒。", false, nil, [])
+                }
+                let item = try await familyTimerStore.add(label: cleanLabel.isEmpty ? "倒计时" : cleanLabel, durationSeconds: seconds)
+                let spoken = "好的，已设好「\(item.label)」提醒，\(FamilyTimerStore.formatDuration(item.durationSeconds))后叫你。"
+                return (true, spoken, false, nil, [spoken])
+            case "timer_list":
+                let spoken = await familyTimerStore.formatActiveSummary()
+                return (true, spoken, false, nil, [spoken])
+            case "timer_cancel":
+                let cancelled = try await familyTimerStore.cancel(labelOrID: cleanLabel.isEmpty ? nil : cleanLabel)
+                let spoken = cancelled.isEmpty
+                    ? (cleanLabel.isEmpty ? "目前没有进行中的提醒。" : "没找到「\(cleanLabel)」相关的提醒。")
+                    : "好的，已取消 \(cancelled.count) 个提醒。"
+                return (true, spoken, false, nil, [spoken])
+            case "list_add":
+                if ExecutionPolicy.isWriteSuppressedByUtterance(utterance) {
+                    return (true, "好的，先不往清单里加。", false, nil, [])
+                }
+                let result = try await familyListStore.addItems(cleanLabel, listName: listName)
+                let spoken: String
+                if result.added.isEmpty && !result.skippedDuplicates.isEmpty {
+                    spoken = "\(result.skippedDuplicates.joined(separator: "、"))已经在\(result.listName)里了。"
+                } else {
+                    spoken = "好的，已把\(result.added.map(\.title).joined(separator: "、"))加到\(result.listName)里。"
+                }
+                return (true, spoken, false, nil, [spoken])
+            case "list_read":
+                let spoken = await familyListStore.formatSpokenList(listName: listName)
+                return (true, spoken, false, nil, [spoken])
+            case "list_complete":
+                let done = try await familyListStore.complete(itemNameOrID: cleanLabel, listName: listName)
+                let spoken = done.isEmpty ? "清单里没找到「\(cleanLabel)」。" : "好的，已把\(done.map(\.title).joined(separator: "、"))划掉。"
+                return (true, spoken, false, nil, [spoken])
+            case "list_remove":
+                let removed = try await familyListStore.remove(itemNameOrID: cleanLabel, listName: listName)
+                let spoken = removed.isEmpty ? "清单里没找到「\(cleanLabel)」。" : "好的，已删除\(removed.map(\.title).joined(separator: "、"))。"
+                return (true, spoken, false, nil, [spoken])
+            case "list_clear_completed":
+                let count = try await familyListStore.clearCompleted(listName: listName)
+                let spoken = count > 0 ? "好的，已清理 \(count) 条已完成项。" : "目前没有已完成项需要清理。"
+                return (true, spoken, false, nil, [spoken])
+            case "briefing":
+                let (_, spoken) = await buildFamilyBriefing()
+                return (true, spoken, false, nil, [spoken])
+            case "run_scene":
+                if ExecutionPolicy.isWriteSuppressedByUtterance(utterance) {
+                    return (true, "好的，先不切换情景。", false, nil, [])
+                }
+                guard let scene = await familySceneStore.find(matching: cleanLabel) else {
+                    return (false, "还没配置「\(cleanLabel)」这个情景模式。", false, nil, [])
+                }
+                let eval = FamilySceneRunner.evaluate(
+                    scene: scene,
+                    entry: .realtime,
+                    bindings: bindings,
+                    discoveredBindings: discoveredHomeBindings + (catalog?.devices.flatMap(\.controls) ?? []),
+                    rooms: rooms,
+                    desktopEnabled: desktopEnabled,
+                    confirmationMode: confirmationMode,
+                    restrictToBoundTargets: restrictToBoundTargets
+                )
+                switch eval {
+                case .empty(let msg), .deny(let msg):
+                    return (false, msg, false, nil, [msg])
+                case .requireConfirmation(let prompt, let steps, let resolvedHome):
+                    let approval = FamilySceneApproval(
+                        scene: scene,
+                        steps: steps,
+                        resolvedHome: resolvedHome,
+                        sentence: utterance.isEmpty ? prompt : utterance,
+                        prompt: prompt
+                    )
+                    present(.familyScene(approval))
+                    return (true, prompt, true, approval.id, ["待确认 · \(approval.summary)"])
+                case .allow(let steps, let resolvedHome):
+                    let result = await runAuthorizedFamilyScene(scene: scene, steps: steps, resolvedHome: resolvedHome)
+                    let details = result.completedDetails + (result.failedDetail.map { [$0] } ?? [])
+                    return (result.succeeded, result.spokenReply, false, nil, details)
+                }
+            default:
+                return (false, "不支持的家庭工具动作：\(action)", false, nil, [])
+            }
+        } catch {
+            return (false, error.localizedDescription, false, nil, [error.localizedDescription])
+        }
     }
 
     func performMacTool(action: String, app: String?) async throws -> String {

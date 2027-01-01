@@ -263,6 +263,7 @@ final class RealtimeHub {
         }
         parts.append("长期记忆：用户要求「记住/以后注意/忘掉某事」或查询以往记住的偏好事实时，调用 memory_manage（默认存家庭共享，个人私事标 personal）。")
         parts.append("Mac mini 与 NAS：查本机磁盘内存与服务状态或打开常用应用调用 mac_control（system_status / open_app）；搜索已添加的 NAS 影音或家庭文档目录调用 library_search（仅只读）。")
+        parts.append("家庭工具与情景：设/查/取消计时器提醒、管理采购清单/待办/备忘录、播报家居简报，或执行自定义复合情景（如看电影、晚安）调用 family_utility。")
         if !cachedMemoryPrompt.isEmpty {
             parts.append("已记住的长期信息：\n" + cachedMemoryPrompt)
         }
@@ -395,6 +396,39 @@ final class RealtimeHub {
             ]
         ) {
             list.append(library)
+        }
+
+        if let familyUtility = try? RealtimeTool(
+            name: "family_utility",
+            description: "本机家庭日常工具：管理提醒/计时器、采购清单与备忘录、播报家居简报，或触发自定义复合情景（看电影、晚安等）。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": [
+                            "timer_add", "timer_list", "timer_cancel",
+                            "list_add", "list_read", "list_complete", "list_remove", "list_clear_completed",
+                            "briefing", "run_scene"
+                        ]
+                    ],
+                    "label": [
+                        "type": "string",
+                        "description": "提醒标签（如关火/喝水）、清单条目（可用顿号/和分隔多项）或情景名（如看电影/晚安）"
+                    ],
+                    "duration_seconds": [
+                        "type": "integer",
+                        "description": "仅 timer_add 必填，倒计时秒数（如 15 分钟为 900）"
+                    ],
+                    "list_name": [
+                        "type": "string",
+                        "description": "可选列表名，默认采购清单，也可填待办、备忘或自定义"
+                    ]
+                ] as [String: Any],
+                "required": ["action"]
+            ]
+        ) {
+            list.append(familyUtility)
         }
 
         if let slow = try? RealtimeTool(
@@ -1027,6 +1061,8 @@ final class RealtimeHub {
             return await executeMacTool(args: args, turnID: turnID)
         case "library_search":
             return executeLibrarySearchTool(args: args, turnID: turnID)
+        case "family_utility":
+            return await executeFamilyUtilityTool(args: args, turnID: turnID)
         case "desktop_task":
             return startSlowDesktopTool(args: args, turnID: turnID)
         case "memory_manage":
@@ -1501,6 +1537,51 @@ final class RealtimeHub {
         default:
             return Self.json(["ok": true, "summary": summary, "hits": []])
         }
+    }
+
+    private func executeFamilyUtilityTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let action = (args["action"] as? String ?? "").lowercased()
+        let label = args["label"] as? String
+        let durationSeconds = args["duration_seconds"] as? Int
+        let listName = args["list_name"] as? String
+        let utterance = turnUserTranscript[turnID] ?? ""
+
+        let isRead = ["timer_list", "list_read", "briefing"].contains(action)
+        emitToolStatus(turnID: turnID, label: "处理家庭日常工具…", activity: isRead ? .looking : .acting, completed: false)
+        let outcome = await controller.performFamilyUtilityFromRealtime(
+            action: action,
+            label: label,
+            durationSeconds: durationSeconds,
+            listName: listName,
+            utterance: utterance
+        )
+        for detail in outcome.details {
+            emitToolStatus(turnID: turnID, label: detail, activity: isRead ? .looking : .acting, completed: true)
+        }
+        if outcome.requiresConfirmation, let pendingID = outcome.pendingID {
+            broadcast(.pending(id: pendingID, summary: outcome.spoken))
+            return Self.json([
+                "ok": true,
+                "requires_confirmation": true,
+                "pending_id": pendingID.uuidString,
+                "prompt": outcome.spoken,
+                "message": "该情景包含需要确认的操作，尚未执行。请用自然简短中文询问用户：\(outcome.spoken)"
+            ])
+        }
+        return Self.json([
+            "ok": outcome.ok,
+            "spoken": outcome.spoken,
+            "details": outcome.details
+        ])
+    }
+
+    /// Pushes a local timer alert to all currently connected iPhone links without cloud traffic.
+    func notifyTimerAlert(spoken: String, label: String) {
+        guard !links.isEmpty else { return }
+        let alertTurnID = UUID()
+        let fb = Feedback(spoken, answer: spoken, actions: ["提醒到期 · \(label)"])
+        broadcast(.turnDone(turnID: alertTurnID, feedback: fb))
     }
 
     private func startSlowDesktopTool(args: [String: Any], turnID: UUID) -> String {

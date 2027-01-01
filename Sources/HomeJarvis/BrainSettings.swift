@@ -249,6 +249,19 @@ struct BrainPanel: View {
     @State private var vaultInboxSubdir = ""
     @State private var libraryRoots: [String] = []
     @State private var newLibraryRootPath = ""
+    // Family utilities & compound scenes governance
+    @State private var activeTimers = [FamilyTimerItem]()
+    @State private var familyLists = [String]()
+    @State private var selectedFamilyList = FamilyListStore.defaultListName
+    @State private var familyListItems = [FamilyListItem]()
+    @State private var newListItemText = ""
+    @State private var familyScenes = [FamilyScene]()
+    @State private var newSceneName = ""
+    @State private var newSceneTriggers = ""
+    @State private var newSceneActionKind = "home_off"
+    @State private var newSceneActionTarget = ""
+    @State private var newSceneActionValue = ""
+    @State private var draftSceneActions = [FamilySceneAction]()
     @State private var mcpServers = [MCPServerConfig]()
     @State private var newMCPName = ""
     @State private var newMCPMode = 0 // 0 = HTTP, 1 = stdio
@@ -365,6 +378,84 @@ struct BrainPanel: View {
 
     private func reloadMemories() async {
         memories = await controller.memoryStore.listAll()
+    }
+
+    private func reloadFamilyUtilities() async {
+        activeTimers = await controller.familyTimerStore.activeTimers()
+        familyLists = await controller.familyListStore.allListNames()
+        if !familyLists.contains(selectedFamilyList) {
+            selectedFamilyList = FamilyListStore.defaultListName
+        }
+        familyListItems = await controller.familyListStore.listItems(
+            listName: selectedFamilyList,
+            includeCompleted: true
+        )
+        familyScenes = await controller.familySceneStore.list()
+    }
+
+    private func addDraftSceneAction() {
+        let target = newSceneActionTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        let intVal = Int(newSceneActionValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let action: FamilySceneAction?
+        switch newSceneActionKind {
+        case "home_on":
+            action = target.isEmpty ? nil : .homeOn(target: target)
+        case "home_off":
+            action = target.isEmpty ? nil : .homeOff(target: target)
+        case "home_brightness":
+            let level = (1...100).contains(intVal) ? intVal : 30
+            action = target.isEmpty ? nil : .homeBrightness(target: target, brightness: level)
+        case "media_pause":
+            action = .media(action: "pause")
+        case "media_volume":
+            let level = (0...100).contains(intVal) ? intVal : 40
+            action = .media(action: "set_volume", value: level)
+        case "timer":
+            let seconds = max(1, intVal > 0 ? intVal : 600)
+            action = .timer(label: target.isEmpty ? "倒计时" : target, durationSeconds: seconds)
+        case "mac_open_app":
+            action = target.isEmpty ? nil : .macOpenApp(app: target)
+        default:
+            action = nil
+        }
+        guard let action else {
+            summary = "请填写该动作所需的目标设备、应用或参数"
+            return
+        }
+        draftSceneActions.append(action)
+        newSceneActionTarget = ""
+        newSceneActionValue = ""
+    }
+
+    private func saveNewFamilyScene() {
+        let name = newSceneName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            summary = "请填写情景名称"
+            return
+        }
+        let triggers = newSceneTriggers
+            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "、" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let actionsToSave = draftSceneActions
+        Task {
+            do {
+                let scene = FamilyScene(
+                    name: name,
+                    triggers: triggers.isEmpty ? [name] : triggers,
+                    actions: actionsToSave,
+                    isPresetSkeleton: false
+                )
+                _ = try await controller.familySceneStore.upsert(scene)
+                newSceneName = ""
+                newSceneTriggers = ""
+                draftSceneActions = []
+                await reloadFamilyUtilities()
+                summary = "已保存自定义情景「\(name)」"
+            } catch {
+                summary = error.localizedDescription
+            }
+        }
     }
 
     private func savePersonaOnly() {
@@ -1292,6 +1383,194 @@ struct BrainPanel: View {
         }
     }
 
+    private var familyUtilitySection: some View {
+        GroupBox("家庭工具与情景（100% 本机存储）") {
+            VStack(alignment: .leading, spacing: 10) {
+                // 1. Active Timers
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("进行中的计时器与提醒（\(activeTimers.count)）").font(.callout.bold())
+                        Spacer()
+                        if !activeTimers.isEmpty {
+                            Button("全部取消", role: .destructive) {
+                                Task {
+                                    _ = try? await controller.familyTimerStore.cancel(labelOrID: nil)
+                                    await reloadFamilyUtilities()
+                                    summary = "已取消全部提醒"
+                                }
+                            }.controlSize(.mini)
+                        }
+                    }
+                    if activeTimers.isEmpty {
+                        Text("当前没有进行中的计时器或提醒。语音说「15 分钟后提醒我关火」即可创建。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(activeTimers) { timer in
+                            HStack(spacing: 8) {
+                                Text("「\(timer.label)」").font(.caption.bold())
+                                Text("还剩 \(FamilyTimerStore.formatDuration(timer.remainingSeconds(at: Date())))")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("取消", role: .destructive) {
+                                    Task {
+                                        _ = try? await controller.familyTimerStore.cancel(labelOrID: timer.id)
+                                        await reloadFamilyUtilities()
+                                    }
+                                }.controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                // 2. Shopping List & Memos
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text("家庭清单与备忘录").font(.callout.bold())
+                        Picker("列表", selection: $selectedFamilyList) {
+                            ForEach(familyLists.isEmpty ? FamilyListStore.builtinListNames : familyLists, id: \.self) { name in
+                                Text(name).tag(name)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 110)
+                        .onChange(of: selectedFamilyList) {
+                            Task { await reloadFamilyUtilities() }
+                        }
+                        Spacer()
+                        if familyListItems.contains(where: \.completed) {
+                            Button("清理已完成") {
+                                Task {
+                                    _ = try? await controller.familyListStore.clearCompleted(listName: selectedFamilyList)
+                                    await reloadFamilyUtilities()
+                                }
+                            }.controlSize(.mini)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        TextField("添加条目（支持顿号/逗号/和分隔，如 牛奶、鸡蛋和纸巾）", text: $newListItemText)
+                            .textFieldStyle(.roundedBorder)
+                        Button("添加") {
+                            let text = newListItemText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !text.isEmpty else { return }
+                            Task {
+                                _ = try? await controller.familyListStore.addItems(text, listName: selectedFamilyList)
+                                newListItemText = ""
+                                await reloadFamilyUtilities()
+                            }
+                        }.controlSize(.small)
+                            .disabled(newListItemText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if familyListItems.isEmpty {
+                        Text("「\(selectedFamilyList)」目前是空的。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(familyListItems.prefix(25)) { item in
+                            HStack(spacing: 8) {
+                                Button {
+                                    Task {
+                                        _ = try? await controller.familyListStore.toggleCompleted(id: item.id)
+                                        await reloadFamilyUtilities()
+                                    }
+                                } label: {
+                                    Image(systemName: item.completed ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(item.completed ? Color.green : Color.secondary)
+                                }.buttonStyle(.borderless)
+                                Text(item.title)
+                                    .font(.caption)
+                                    .strikethrough(item.completed)
+                                    .foregroundStyle(item.completed ? Color.secondary : Color.primary)
+                                Spacer()
+                                Button(role: .destructive) {
+                                    Task {
+                                        _ = try? await controller.familyListStore.remove(itemNameOrID: item.id, listName: item.listName)
+                                        await reloadFamilyUtilities()
+                                    }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }.buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                // 3. Configurable Compound Scenes
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("复合情景预设（\(familyScenes.count)）").font(.callout.bold())
+                    Text("所有情景动作均经过统一执行策略与设备核验，高危步骤自动要求二次确认。")
+                        .font(.caption2).foregroundStyle(.secondary)
+
+                    ForEach(familyScenes) { scene in
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("「\(scene.name)」")
+                                    .font(.caption.bold())
+                                Text(scene.actions.isEmpty
+                                     ? "骨架模板（待配置动作）· 触发词：\(scene.triggers.joined(separator: " / "))"
+                                     : scene.actions.map(\.displaySummary).joined(separator: " → "))
+                                    .font(.caption2).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Button("删除", role: .destructive) {
+                                Task {
+                                    _ = try? await controller.familySceneStore.remove(idOrName: scene.id)
+                                    await reloadFamilyUtilities()
+                                }
+                            }.controlSize(.mini)
+                        }
+                    }
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("新增 / 覆盖情景").font(.caption.bold())
+                        HStack(spacing: 6) {
+                            TextField("情景名（如 看电影、晚安）", text: $newSceneName)
+                                .textFieldStyle(.roundedBorder)
+                            TextField("语音触发词（逗号分隔，可选）", text: $newSceneTriggers)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        HStack(spacing: 6) {
+                            Picker("动作", selection: $newSceneActionKind) {
+                                Text("关灯/开关").tag("home_off")
+                                Text("开灯/开关").tag("home_on")
+                                Text("调亮度").tag("home_brightness")
+                                Text("暂停播放").tag("media_pause")
+                                Text("设音量").tag("media_volume")
+                                Text("设提醒(秒)").tag("timer")
+                                Text("打开应用").tag("mac_open_app")
+                            }.labelsHidden().frame(width: 108)
+                            TextField("设备名 / 提醒标签 / 应用名", text: $newSceneActionTarget)
+                                .textFieldStyle(.roundedBorder)
+                            TextField("数值", text: $newSceneActionValue)
+                                .textFieldStyle(.roundedBorder).frame(width: 58)
+                            Button("加一步") { addDraftSceneAction() }.controlSize(.small)
+                        }
+                        if !draftSceneActions.isEmpty {
+                            Text("已编排步骤：\(draftSceneActions.map(\.displaySummary).joined(separator: " → "))")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            if !draftSceneActions.isEmpty {
+                                Button("清空步骤") { draftSceneActions = [] }.controlSize(.mini)
+                            }
+                            Spacer()
+                            Button("保存情景") { saveNewFamilyScene() }
+                                .controlSize(.small)
+                                .disabled(newSceneName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -1320,6 +1599,8 @@ struct BrainPanel: View {
                 personaSection
 
                 memoryGovernanceSection
+
+                familyUtilitySection
 
                 librarySearchSection
 
@@ -1451,6 +1732,7 @@ struct BrainPanel: View {
             mcpServers = MCPServerConfig.loadAll()
             Task {
                 await reloadMemories()
+                await reloadFamilyUtilities()
             }
         }
         .alert("确认清空全部记忆？", isPresented: $showClearMemoryConfirm) {

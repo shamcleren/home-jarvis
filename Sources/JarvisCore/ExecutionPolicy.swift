@@ -371,6 +371,15 @@ public enum ExecutionPolicy {
             return .allow(risk: .lowRisk, resolvedHome: [])
         }
 
+        // 3b. Local family utilities (timers, shopping lists/memos, household briefings) and compound scene dispatch.
+        if steps.allSatisfy({ $0.action.isFamilyUtility || $0.action.isFamilyScene }) {
+            guard steps.count == 1, let only = steps.first else {
+                return .deny(message: "提醒、清单、简报或情景请一次说一条。")
+            }
+            let isReadOnly = [.familyTimerList, .familyListRead, .familyBriefing].contains(only.action)
+            return .allow(risk: isReadOnly ? .readOnly : .lowRisk, resolvedHome: [])
+        }
+
         // 4. Read-only Mac system health query and NAS/local library search (no confirmation required).
         if steps.allSatisfy({ $0.action == .macSystemStatus || $0.action == .librarySearch }) {
             guard steps.count == 1 else {

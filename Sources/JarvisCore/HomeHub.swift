@@ -384,4 +384,26 @@ extension HomeHub {
             return result
         }
     }
+
+    /// Lightweight read-only snapshot of currently turned-on lights/switches for household briefings.
+    /// Uses a single `GET /api/states` call and never mutates any entity state.
+    public func activeDeviceSnapshot(for devices: [HomeBinding]) async -> (total: Int, active: [HomeDeviceSnapshotItem]) {
+        let queryable = devices.filter { !$0.isScene && $0.phoneName == nil }
+        guard !queryable.isEmpty else { return (0, []) }
+        guard let data = try? await request("states"),
+              let states = try? JSONDecoder().decode([State].self, from: data) else {
+            return (queryable.count, [])
+        }
+        let stateByID = Dictionary(uniqueKeysWithValues: states.map { ($0.entity_id, $0) })
+        var active = [HomeDeviceSnapshotItem]()
+        for device in queryable {
+            guard let item = stateByID[device.entity], item.state == "on" else { continue }
+            active.append(HomeDeviceSnapshotItem(
+                name: device.name,
+                isOn: true,
+                brightness: item.brightness
+            ))
+        }
+        return (queryable.count, active)
+    }
 }
