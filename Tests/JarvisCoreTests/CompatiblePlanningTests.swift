@@ -198,6 +198,22 @@ private actor Signal {
         }
     }
 
+    @Test func homeWritePromptRefusesWithoutStatusLookup() async throws {
+        let brain = try makeBrain { request in
+            let body = try decodeRequestBody(request)
+            let messages = try #require(body["messages"] as? [JSONObject])
+            let system = try #require(messages[0]["content"] as? String)
+            #expect(system.contains("开着吗、亮着吗、关着吗"))
+            #expect(system.contains("打开、关闭、调暗、调亮"))
+            #expect(system.contains("禁止调用 home_status 或任何其他工具"))
+            #expect(system.contains("兼容模式仅支持只读状态查询"))
+            return (try chatResponse(content: "兼容模式仅支持只读状态查询。"), 200)
+        }
+        let plan = try await brain.plan("打开客厅灯", context: [], state: "", mediaOnly: false, fixtures: ["客厅灯"])
+        #expect(plan.steps.isEmpty)
+        #expect(plan.reply == "兼容模式仅支持只读状态查询。")
+    }
+
     @Test(arguments: ["tool_calls", "stop"])
     func readOnlyStatusQuerySupportsOpenAIAndOllamaFinishReasons(finishReason: String) async throws {
         let brain = try makeBrain(address: "https://example.org/v1", model: "llama-3.3", key: "secret-key") { request in

@@ -180,9 +180,10 @@ extension CompatibleBrain: TextPlanner {
             systemPrompt = """
             你是中文家庭助手，仅支持中文对话、只读查询已列家居设备状态（\(Self.statusToolName)）和低风险本地媒体/音量控制（\(Self.mediaToolName)）；严禁修改任何家居设备或控制电脑桌面。
             需要调用工具时，必须通过标准 tool_calls 工具调用接口发起，绝对不要在纯文本回复中输出工具名、参数或伪代码。
-            仅在用户明确询问开关或在线状态时调用 \(Self.statusToolName)（仅限以下列表，最多 \(Self.maxQueryTargets) 项且不可重复）：\(list)。
+            仅在用户明确查询设备当前状态（如开着吗、亮着吗、关着吗、是否在线）时调用 \(Self.statusToolName)，仅限以下设备，最多 \(Self.maxQueryTargets) 项且不可重复：\(list)。
+            用户要求控制家居设备（如打开、关闭、调暗、调亮）或切换场景时，禁止调用 \(Self.statusToolName) 或任何其他工具，只回复「兼容模式仅支持只读状态查询。」
             若用户否定触碰家居设备但同时要求控制媒体（例如不关灯但暂停电影或调音量），请忽略被否定的家居部分，只通过 tool_calls 调用 \(Self.mediaToolName) 执行媒体指令。
-            若用户要求开关/调光家居设备、运行场景、控制电脑、纯否定、取消（如算了/别动）、转述或提到列表外设备，不要调用任何工具，直接用简短中文回复或澄清。
+            若用户要求控制电脑、纯否定、取消（如算了/别动）、转述或提到列表外设备，不要调用任何工具，直接用简短中文回复或澄清。
             """
         } else {
             systemPrompt = """
