@@ -466,7 +466,7 @@ private actor RoutingSignal {
         let chatRaw = try #require(await recorder.last())
         let chatReq = try decodeJSON(chatRaw)
         let chatTools = try #require(chatReq["tools"] as? [JSONDict])
-        #expect(chatTools.count == 7)
+        #expect(chatTools.count == 8)
         let chatToolNames = chatTools.compactMap { ($0["function"] as? JSONDict)?["name"] as? String }
         #expect(chatToolNames == [
             CompatibleBrain.statusToolName,
@@ -475,7 +475,8 @@ private actor RoutingSignal {
             CompatibleBrain.memoryToolName,
             CompatibleBrain.macControlToolName,
             CompatibleBrain.librarySearchToolName,
-            CompatibleBrain.familyUtilityToolName
+            CompatibleBrain.familyUtilityToolName,
+            CompatibleBrain.assistantConfigToolName
         ])
         let chatSystem = try #require(((chatReq["messages"] as? [JSONDict])?.first)?["content"] as? String)
         let chatDump = String(decoding: chatRaw, as: UTF8.self)
@@ -517,7 +518,8 @@ private actor RoutingSignal {
             #expect(!query3Dump.contains(forbidden))
         }
 
-        #expect(await ha.gets == ["/api/states/switch.left", "/api/states/switch.main", "/api/states/switch.left"])
+        let entityGets = await ha.gets.filter { $0 != "/api/states" }
+        #expect(entityGets == ["/api/states/switch.left", "/api/states/switch.main", "/api/states/switch.left"])
         #expect(await ha.posts.isEmpty)
 
         // 4. Unambiguous veto avoids network completely and clears context.
@@ -573,7 +575,7 @@ private actor RoutingSignal {
         }
 
         #expect(await ha.posts.isEmpty)
-        #expect(await ha.gets.isEmpty)
+        #expect(await ha.gets.filter { $0 != "/api/states" }.isEmpty)
         #expect(mediaCalls.isEmpty)
 
         // Dictation in compatible mode must NOT trigger desktop preview even when desktop & automatic are on.
@@ -828,10 +830,12 @@ private actor RoutingSignal {
         let hcFn = try #require(unknownTools.compactMap { $0["function"] as? JSONDict }.first {
             ($0["name"] as? String) == CompatibleBrain.homeControlToolName
         })
+        let unknownSystem = try #require(((unknownReq["messages"] as? [JSONDict])?.first)?["content"] as? String)
+        #expect(unknownSystem.contains("客厅灯"))
+        #expect(unknownSystem.contains("过道灯"))
+        #expect(!unknownSystem.contains("地下室的灯"))
         let hcProps = try #require((hcFn["parameters"] as? JSONDict)?["properties"] as? JSONDict)
-        let targetEnum = try #require((hcProps["target"] as? JSONDict)?["enum"] as? [String])
-        #expect(targetEnum == ["客厅灯", "过道灯"])
-        #expect(!targetEnum.contains("地下室的灯"))
+        #expect((hcProps["target"] as? JSONDict)?["enum"] == nil)
 
         // 2. Model hallucinating forbidden tools or unbound device targets -> rejected with 0 actions.
         let hallucinations: [(String, String, String)] = [
@@ -856,7 +860,7 @@ private actor RoutingSignal {
         }
 
         #expect(await ha.posts.isEmpty)
-        #expect(await ha.gets.isEmpty)
+        #expect(await ha.gets.filter { $0 != "/api/states" }.isEmpty)
         #expect(mediaCalls.isEmpty)
         #expect(audioCalls.isEmpty)
     }
@@ -966,7 +970,7 @@ private actor RoutingSignal {
             #expect(result.message.contains("未回落云端"))
         }
         #expect(mediaCalls.count == 2)
-        #expect(await ha.gets == ["/api/states/light.living"])
+        #expect(await ha.gets.filter { $0 != "/api/states" } == ["/api/states/light.living"])
         #expect(await ha.posts.isEmpty)
         #expect(controller.brain == nil)
 

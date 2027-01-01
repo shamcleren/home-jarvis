@@ -125,14 +125,15 @@ private actor Signal {
         let directBrain = try makeBrain { request in
             let body = try decodeRequestBody(request)
             let tools = try #require(body["tools"] as? [JSONObject])
-            #expect(tools.count == 5)
+            #expect(tools.count == 6)
             let names = tools.compactMap { ($0["function"] as? JSONObject)?["name"] as? String }
             #expect(names == [
                 CompatibleBrain.mediaToolName,
                 CompatibleBrain.memoryToolName,
                 CompatibleBrain.macControlToolName,
                 CompatibleBrain.librarySearchToolName,
-                CompatibleBrain.familyUtilityToolName
+                CompatibleBrain.familyUtilityToolName,
+                CompatibleBrain.assistantConfigToolName
             ])
             return (try chatResponse(content: "直接调用正常。"), 200)
         }
@@ -153,14 +154,15 @@ private actor Signal {
             #expect(body["tool_choice"] as? String == "auto")
 
             let tools = try #require(body["tools"] as? [JSONObject])
-            #expect(tools.count == 5)
+            #expect(tools.count == 6)
             let toolNames = tools.compactMap { ($0["function"] as? JSONObject)?["name"] as? String }
             #expect(toolNames == [
                 CompatibleBrain.mediaToolName,
                 CompatibleBrain.memoryToolName,
                 CompatibleBrain.macControlToolName,
                 CompatibleBrain.librarySearchToolName,
-                CompatibleBrain.familyUtilityToolName
+                CompatibleBrain.familyUtilityToolName,
+                CompatibleBrain.assistantConfigToolName
             ])
 
             let rawText = String(decoding: try #require(request.httpBody), as: UTF8.self)
@@ -239,7 +241,7 @@ private actor Signal {
             #expect(body["tool_choice"] as? String == "auto")
 
             let tools = try #require(body["tools"] as? [JSONObject])
-            #expect(tools.count == 7)
+            #expect(tools.count == 8)
             #expect(tools[0]["type"] as? String == "function")
             let function = try #require(tools[0]["function"] as? JSONObject)
             #expect(function["name"] as? String == CompatibleBrain.statusToolName)
@@ -249,21 +251,26 @@ private actor Signal {
             let props = try #require(params["properties"] as? JSONObject)
             let namesProp = try #require(props["names"] as? JSONObject)
             #expect(namesProp["type"] as? String == "array")
+            #expect(namesProp["maxItems"] as? Int == CompatibleBrain.maxQueryTargets)
             let items = try #require(namesProp["items"] as? JSONObject)
-            #expect(items["enum"] as? [String] == ["厨房灯", "客厅灯"])
+            #expect(items["type"] as? String == "string")
+            #expect(items["enum"] == nil)
 
             let homeControlFn = try #require(tools[1]["function"] as? JSONObject)
             #expect(homeControlFn["name"] as? String == CompatibleBrain.homeControlToolName)
             let homeControlParams = try #require(homeControlFn["parameters"] as? JSONObject)
             #expect(homeControlParams["additionalProperties"] as? Bool == false)
-            #expect(homeControlParams["required"] as? [String] == ["action", "target"])
+            #expect(homeControlParams["required"] as? [String] == ["action"])
             let homeControlProps = try #require(homeControlParams["properties"] as? JSONObject)
             let hcActionProp = try #require(homeControlProps["action"] as? JSONObject)
             #expect(hcActionProp["enum"] as? [String] == [
                 "turn_on", "turn_off", "set_brightness", "dim", "brighten", "activate_scene"
             ])
             let hcTargetProp = try #require(homeControlProps["target"] as? JSONObject)
-            #expect(hcTargetProp["enum"] as? [String] == ["厨房灯", "客厅灯"])
+            #expect(hcTargetProp["type"] as? String == "string")
+            #expect(hcTargetProp["enum"] == nil)
+            let hcTargetsProp = try #require(homeControlProps["targets"] as? JSONObject)
+            #expect(hcTargetsProp["type"] as? String == "array")
 
             let mediaFn = try #require(tools[2]["function"] as? JSONObject)
             #expect(mediaFn["name"] as? String == CompatibleBrain.mediaToolName)
@@ -385,14 +392,15 @@ private actor Signal {
     }
 
     @Test func rejectsOutOfScopeDuplicateEmptyOverLimitAndBadArgumentTypes() async throws {
-        let sevenFixtures = ["灯1", "灯2", "灯3", "灯4", "灯5", "灯6", "灯7"]
+        let thirtyThreeFixtures = (1...33).map { "灯\($0)" }
+        let overLimitJSON = #"{"names":["# + thirtyThreeFixtures.map { #""\#($0)""# }.joined(separator: ",") + "]}"
         let badArguments: [Any] = [
             #"{"names":[]}"#,
             #"{"names":["卧室灯"]}"#,
             #"{"names":["灯1 "]}"#,
             #"{"names":["「灯1」"]}"#,
             #"{"names":["灯1","灯1"]}"#,
-            #"{"names":["灯1","灯2","灯3","灯4","灯5","灯6","灯7"]}"#,
+            overLimitJSON,
             #"{"names":[123]}"#,
             #"{"names":[null]}"#,
             #"{"names":"灯1"}"#,
@@ -408,7 +416,7 @@ private actor Signal {
             ])
             let brain = try makeBrain { _ in (data, 200) }
             await #expect(throws: Problem.self) {
-                try await brain.plan("查灯", context: [], state: "", mediaOnly: false, fixtures: sevenFixtures)
+                try await brain.plan("查灯", context: [], state: "", mediaOnly: false, fixtures: thirtyThreeFixtures)
             }
         }
 

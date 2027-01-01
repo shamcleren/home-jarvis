@@ -63,6 +63,7 @@ final class Controller {
     @ObservationIgnored let visionRouter: VisionRouter
     @ObservationIgnored let wakeWordEngine: WakeWordEngine
     @ObservationIgnored private var visionAuditRecordedThisTurn = false
+    @ObservationIgnored private var configAuditRecordedThisTurn = false
     @ObservationIgnored private let familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider?
     @ObservationIgnored var onTimerAlert: ((FamilyTimerItem, String, Bool) -> Void)?
     @ObservationIgnored private let dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)?
@@ -104,6 +105,12 @@ final class Controller {
         wakeWordConfig = next
         next.save(to: defaults ?? userDefaults ?? .standard)
         wakeWordEngine.updateConfig(next)
+    }
+
+    func updateRoomAliases(_ next: [String: [String]], defaults: UserDefaults? = nil) {
+        roomAliases = next
+        RoomAliasStore.save(next, to: defaults ?? userDefaults ?? .standard)
+        realtimeHub.refreshSessionConfig()
     }
 
     var memberName: String {
@@ -565,6 +572,9 @@ final class Controller {
         confirmationMode = ExecutionPolicy.loadConfirmationMode(in: defaults)
         restrictToBoundTargets = ExecutionPolicy.loadRestrictToBoundTargets(in: defaults)
         persona = AssistantPersona.load(from: defaults)
+        wakeWordConfig = WakeWordConfig.load(from: defaults)
+        wakeWordEngine.updateConfig(wakeWordConfig)
+        roomAliases = RoomAliasStore.load(from: defaults)
         librarySearchRoots = LibrarySearchSettings.loadRoots(from: defaults)
 
         let resolvedPolicy = withoutActuallyEscaping(cloudKeyLoader) { escapingLoader in
@@ -695,6 +705,9 @@ final class Controller {
     @ObservationIgnored var catalogRevision = UUID()
     @ObservationIgnored var syncDue = Date.distantPast
     var rooms = HomeSettings.rooms() {
+        didSet { realtimeHub.refreshSessionConfig() }
+    }
+    var roomAliases: [String: [String]] = RoomAliasStore.load() {
         didSet { realtimeHub.refreshSessionConfig() }
     }
     var bindings = HomeSettings.bindings() {
@@ -983,7 +996,7 @@ final class Controller {
         } onCancel: {
             task.cancel()
         }
-        if recordAudit && !visionAuditRecordedThisTurn {
+        if recordAudit && !visionAuditRecordedThisTurn && !configAuditRecordedThisTurn {
             let skipAudit: Bool
             switch request {
             case .ping, .stop, .interrupt, .realtimeSession: skipAudit = true
@@ -1082,6 +1095,7 @@ final class Controller {
         lastTurnRoute = .fastPath
         lastTurnUsedHomeAssistant = false
         visionAuditRecordedThisTurn = false
+        configAuditRecordedThisTurn = false
         defer {
             if history.turns.last?.id == historyTurnID, history.turns.last?.stage != nil {
                 history.update(Feedback("已停止",warning:true))
@@ -1228,6 +1242,19 @@ final class Controller {
                 spokenReplies.append(outcome.spokenReply)
             }
             remember(home.sentence + " → " + home.summary,channel:channel)
+            if home.items.count >= 3,
+               let firstAction = home.items.first?.call.action,
+               home.items.allSatisfy({ $0.call.action == firstAction }) {
+                let preview = home.items.prefix(2).map(\.displayName).joined(separator: "、")
+                switch firstAction {
+                case .homeOff:
+                    return reply("\(preview)等 \(home.items.count) 台设备都已经关上了。")
+                case .homeOn:
+                    return reply("\(preview)等 \(home.items.count) 台设备都已经打开了。")
+                default:
+                    return reply("\(preview)等 \(home.items.count) 台设备都已经调整好了。")
+                }
+            }
             return reply(spokenReplies.isEmpty ? actions.joined(separator:"，") : spokenReplies.joined())
         }
         func dispatchHomeSteps(
@@ -1256,7 +1283,9 @@ final class Controller {
                 desktopEnabled: desktopEnabled,
                 confirmationMode: confirmationMode,
                 restrictToBoundTargets: restrictToBoundTargets,
-                memberRole: activeMemberRole
+                memberRole: activeMemberRole,
+                catalog: catalog,
+                roomAliases: roomAliases
             )
             switch decision {
             case .deny(let message):
@@ -1627,6 +1656,229 @@ final class Controller {
                 }
             }
         }
+        func executeAssistantConfigSteps(
+            _ steps: [ToolCall],
+            entry: ExecutionEntry,
+            sentence: String
+        ) async throws -> Feedback {
+            guard !shortcut else { throw Problem.message("请改用语音或手机遥控器修改设置。") }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            let decision = ExecutionPolicy.evaluate(
+                steps,
+                entry: entry,
+                bindings: bindings,
+                discoveredBindings: discoveredHomeBindings + (catalog?.devices.flatMap(\.controls) ?? []),
+                rooms: rooms,
+                desktopEnabled: desktopEnabled,
+                confirmationMode: confirmationMode,
+                restrictToBoundTargets: restrictToBoundTargets,
+                memberRole: activeMemberRole,
+                catalog: catalog,
+                roomAliases: roomAliases
+            )
+            let actorName = memberName.isEmpty ? "默认成员" : memberName
+            let route = lastTurnRoute
+            let auditOutbound = resolvedAuditOutbound(route: route, usedHomeAssistant: false)
+
+            switch decision {
+            case .deny(let message):
+                configAuditRecordedThisTurn = true
+                await auditLogStore.record(AuditLogEntry(
+                    memberName: actorName,
+                    source: request == nil ? .mac : .iphone,
+                    route: route,
+                    outbound: auditOutbound,
+                    summary: "权限拦截 · \(sentence) → \(message)",
+                    actionsExecuted: ["assistant_config 拦截"],
+                    verified: false
+                ))
+                return reply(message, warning: true)
+            case .requireConfirmation(_, let prompt, _):
+                return reply(prompt, warning: true)
+            case .allow:
+                guard let only = steps.first else { return reply("好的。") }
+                let payload = try AssistantConfigPayload.decode(from: only.text)
+                let defaults = userDefaults ?? .standard
+                let (spoken, auditAction): (String, String) = try await {
+                    switch payload.action {
+                    case .setPersona:
+                        var next = persona
+                        var changes = [String]()
+                        if let title = payload.userTitle, !title.isEmpty {
+                            next.userTitle = title
+                            changes.append("称呼改为「\(title)」")
+                        }
+                        if let name = payload.assistantName, !name.isEmpty {
+                            next.assistantName = name
+                            changes.append("助手名字改为「\(name)」")
+                        }
+                        if let style = AssistantConfigPayload.parsePersonaStyle(payload.style) {
+                            next.style = style
+                            changes.append("风格改为「\(style.label)」")
+                        }
+                        if let trait = payload.customTrait, !trait.isEmpty {
+                            next.customTrait = trait
+                            changes.append("补充性格「\(trait)」")
+                        }
+                        guard !changes.isEmpty else {
+                            throw Problem.message("没听清要怎么调整称呼、名字或风格，麻烦再说一遍。")
+                        }
+                        updatePersona(next, defaults: defaults)
+                        let detail = changes.joined(separator: "，")
+                        return ("好的，已经把\(detail)。", "set_persona: \(detail)")
+
+                    case .manageMember:
+                        let parsedRole = AssistantConfigPayload.parseFamilyRole(payload.role) ?? .member
+                        let targetName = payload.memberName ?? activeMember?.name ?? (memberName.isEmpty ? "家庭成员" : memberName)
+                        let deviceID: String? = payload.bindCurrentDevice == true
+                            ? (Host.current().localizedName ?? "当前设备")
+                            : nil
+                        let saved: FamilyMember
+                        if var existing = await familyMemberStore.find(name: targetName) {
+                            if payload.role != nil { existing.role = parsedRole }
+                            if let deviceID { existing.deviceIdentifier = deviceID }
+                            saved = try await familyMemberStore.upsert(existing)
+                        } else {
+                            saved = try await familyMemberStore.add(
+                                name: targetName,
+                                role: parsedRole,
+                                deviceIdentifier: deviceID
+                            )
+                        }
+                        if payload.bindCurrentDevice == true {
+                            setActiveMember(saved)
+                        }
+                        let bindNote = payload.bindCurrentDevice == true ? "，并已设为当前设备成员" : ""
+                        let detail = "成员「\(saved.name)」(\(saved.role.label))\(bindNote)"
+                        return ("好的，已经记下\(detail)。", "manage_member: \(detail)")
+
+                    case .bindRoomAlias:
+                        guard let rawRoom = payload.room else {
+                            throw Problem.message("请告诉我要归属到哪个房间。")
+                        }
+                        let roomKey = RoomAliasStore.canonicalRoomKey(rawRoom)
+                        guard !roomKey.isEmpty else {
+                            throw Problem.message("没听清房间名称，麻烦再说一遍。")
+                        }
+                        var requestedNames = [String]()
+                        if let single = payload.deviceName, !single.isEmpty { requestedNames.append(single) }
+                        if let multi = payload.deviceNames { requestedNames.append(contentsOf: multi) }
+                        guard !requestedNames.isEmpty else {
+                            throw Problem.message("请告诉我要把哪台设备算作「\(roomKey)」的灯。")
+                        }
+                        let pool = effectiveHomeBindings
+                        var verifiedNames = [String]()
+                        var verifiedBindings = [HomeBinding]()
+                        for name in requestedNames {
+                            guard let resolved = ExecutionPolicy.resolveBinding(name, in: pool, rooms: rooms),
+                                  !resolved.isScene else {
+                                throw Problem.message("家里还没找到「\(name)」这台已绑定设备，暂时无法归类。")
+                            }
+                            if !verifiedNames.contains(resolved.name) {
+                                verifiedNames.append(resolved.name)
+                                verifiedBindings.append(resolved)
+                            }
+                        }
+                        let updated: [String: [String]]
+                        let actionVerb: String
+                        if payload.aliasMode?.lowercased() == "remove" {
+                            updated = RoomAliasStore.remove(room: roomKey, deviceNames: verifiedNames, in: defaults)
+                            actionVerb = "移出"
+                        } else {
+                            updated = RoomAliasStore.add(room: roomKey, deviceNames: verifiedNames, in: defaults)
+                            actionVerb = "归到"
+                            if roomKey == "卧室", (rooms[.bedroom] ?? "").isEmpty, let first = verifiedBindings.first {
+                                rooms[.bedroom] = first.entity
+                                defaults.set(first.entity, forKey: RoomLighting.bedroom.preference)
+                            } else if roomKey == "衣帽间", (rooms[.dressing] ?? "").isEmpty, let first = verifiedBindings.first {
+                                rooms[.dressing] = first.entity
+                                defaults.set(first.entity, forKey: RoomLighting.dressing.preference)
+                            }
+                        }
+                        roomAliases = updated
+                        let joined = verifiedNames.joined(separator: "、")
+                        return ("好的，已经把「\(joined)」\(actionVerb)\(roomKey)灯里了。", "bind_room_alias: \(joined) -> \(roomKey)")
+
+                    case .setPolicy:
+                        var changes = [String]()
+                        if let rawMode = payload.confirmationMode {
+                            guard let mode = AssistantConfigPayload.parseConfirmationMode(rawMode) else {
+                                throw Problem.message("确认模式支持免确认、仅高风险或严格模式，请再说一遍。")
+                            }
+                            confirmationMode = mode
+                            ExecutionPolicy.saveConfirmationMode(mode, in: defaults)
+                            changes.append("确认模式改为「\(mode.label)」")
+                        }
+                        if payload.wakeWordEnabled != nil || !(payload.wakeWords?.isEmpty ?? true) {
+                            var nextWake = wakeWordConfig
+                            if let enabled = payload.wakeWordEnabled {
+                                nextWake.enabled = enabled
+                                changes.append(enabled ? "开启离线唤醒词" : "关闭离线唤醒词")
+                            }
+                            if let words = payload.wakeWords, !words.isEmpty {
+                                nextWake = WakeWordConfig(
+                                    enabled: nextWake.enabled,
+                                    wakeWords: words,
+                                    vadEnergyThreshold: nextWake.vadEnergyThreshold,
+                                    silenceTailMs: nextWake.silenceTailMs,
+                                    minSpeechMs: nextWake.minSpeechMs,
+                                    maxSpeechMs: nextWake.maxSpeechMs,
+                                    commandTimeoutSeconds: nextWake.commandTimeoutSeconds,
+                                    playbackCooldownMs: nextWake.playbackCooldownMs
+                                )
+                                changes.append("唤醒词设为「\(words.joined(separator: "、"))」")
+                            }
+                            updateWakeWordConfig(nextWake, defaults: defaults)
+                        }
+                        guard !changes.isEmpty else {
+                            throw Problem.message("没听清要调整哪项安全或唤醒策略，麻烦再说一遍。")
+                        }
+                        let detail = changes.joined(separator: "，")
+                        return ("好的，已将\(detail)。", "set_policy: \(detail)")
+
+                    case .saveRoutine:
+                        guard let rawName = payload.routineName, !rawName.isEmpty else {
+                            throw Problem.message("请告诉我要保存的情景名称。")
+                        }
+                        let sceneActions = resolveRoutineActions(
+                            structured: payload.routineActions,
+                            description: payload.description,
+                            bindings: effectiveHomeBindings
+                        )
+                        guard !sceneActions.isEmpty else {
+                            throw Problem.message("没能识别「\(rawName)」情景对应的设备或媒体动作，请说清楚具体要开关哪些灯。")
+                        }
+                        let existing = await familySceneStore.find(matching: rawName)
+                        let triggers = payload.triggers ?? existing?.triggers ?? [rawName]
+                        let scene = FamilyScene(
+                            id: existing?.id ?? UUID().uuidString,
+                            name: existing?.name ?? rawName,
+                            triggers: triggers,
+                            actions: sceneActions,
+                            isPresetSkeleton: false
+                        )
+                        let saved = try await familySceneStore.upsert(scene)
+                        let summary = "情景「\(saved.name)」(\(saved.actions.count)步)"
+                        return ("好的，已经把「\(saved.name)」情景更新为 \(saved.actions.count) 个动作。", "save_routine: \(summary)")
+                    }
+                }()
+
+                reportStep(auditAction, true)
+                configAuditRecordedThisTurn = true
+                await auditLogStore.record(AuditLogEntry(
+                    memberName: actorName,
+                    source: request == nil ? .mac : .iphone,
+                    route: route,
+                    outbound: auditOutbound,
+                    summary: "\(sentence) → \(spoken)",
+                    actionsExecuted: [auditAction],
+                    verified: true
+                ))
+                remember(sentence + " → " + spoken, channel: channel)
+                return reply(spoken)
+            }
+        }
         do {
             switch request {
             case .ping, .stop, .interrupt, .realtimeSession: return Feedback("已连接")
@@ -1815,8 +2067,14 @@ final class Controller {
                     let previous = recent(channel)
                     let activeBindings = effectiveHomeBindings
                     let readOnlyBindings = activeBindings.filter { !$0.isScene && $0.phoneName == nil }
-                    let targets = try HomeTargets(sentence, bindings: activeBindings, rooms: rooms,
-                        afterQuery: lastWasHomeQuery && !previous.isEmpty)
+                    let targets = try HomeTargets(
+                        sentence,
+                        bindings: activeBindings,
+                        rooms: rooms,
+                        afterQuery: lastWasHomeQuery && !previous.isEmpty,
+                        catalog: catalog,
+                        roomAliases: roomAliases
+                    )
                     if let fastMatch = CompatibleFastPath.match(sentence, targets: targets, bindings: activeBindings) {
                         lastTurnUsedFastPath = true
                         switch fastMatch {
@@ -1860,14 +2118,26 @@ final class Controller {
                     // Always pass a deterministic, byte-stable fixture inventory when home bindings exist
                     // so llama-server / Ollama prompt KV cache stays hot across every turn (chat, query, control, app launch).
                     let stableFixtures = Self.stableCompatibleFixtures(bindings: activeBindings, rooms: rooms)
+                    let currentMember = activeMember?.memoryMemberKey ?? (memberName.isEmpty ? nil : memberName)
+                    let activeHub = hub
+                    let shouldFetchSnapshot = !readOnlyBindings.isEmpty
+                        && !ExecutionPolicy.isWriteSuppressedByUtterance(sentence)
+                        && (Self.mentionsHousehold(sentence, bindings: activeBindings) || lastWasHomeQuery)
+                    async let memoryTask = memoryStore.promptContext(member: currentMember, maxItems: 6, maxChars: 360)
+                    async let snapshotTask: String? = {
+                        guard shouldFetchSnapshot, let activeHub else { return nil }
+                        return await activeHub.fetchLiveSnapshotLine(for: activeBindings, timeoutMs: 250)
+                    }()
+                    let memoryContext = await memoryTask
+                    let liveSnapshotLine = await snapshotTask
                     let state: String
-                    if let stableFixtures, !stableFixtures.isEmpty {
+                    if let liveSnapshotLine, !liveSnapshotLine.isEmpty {
+                        state = liveSnapshotLine
+                    } else if let stableFixtures, !stableFixtures.isEmpty {
                         state = "已绑定家庭设备：" + stableFixtures.map { "「\($0)」" }.joined(separator: "、")
                     } else {
                         state = "支持对话与低风险媒体控制"
                     }
-                    let currentMember = activeMember?.memoryMemberKey ?? (memberName.isEmpty ? nil : memberName)
-                    let memoryContext = await memoryStore.promptContext(member: currentMember, maxItems: 6, maxChars: 360)
                     let actionIntent = CompatibleResponseGuard.detectActionIntent(sentence, bindings: activeBindings)
                     // Keep SSE streaming transport active when caller supplied `onAssistantDelta`,
                     // but mute speculative TTS deltas whenever the turn clearly requires tool execution
@@ -1934,7 +2204,9 @@ final class Controller {
                                 sentence,
                                 targets: targets,
                                 bindings: activeBindings,
-                                rooms: rooms
+                                rooms: rooms,
+                                catalog: catalog,
+                                roomAliases: roomAliases
                             ) {
                                 switch deterministicControl {
                                 case .control(let steps):
@@ -1953,7 +2225,7 @@ final class Controller {
                                 }
                             }
                             if actionIntent == .homeStatusQuery && !readOnlyBindings.isEmpty {
-                                let queryTargets = Array(readOnlyBindings.prefix(6)).map { ToolCall(.homeStatus, text: $0.name) }
+                                let queryTargets = Array(readOnlyBindings.prefix(CompatibleBrain.maxQueryTargets)).map { ToolCall(.homeStatus, text: $0.name) }
                                 return try await dispatchHomeSteps(
                                     queryTargets,
                                     entry: .compatible,
@@ -1984,19 +2256,52 @@ final class Controller {
                         let checkedFamily = try validatedProposal.checked(mediaOnly: false, desktop: false)
                         return try await executeFamilyUtilityOrSceneSteps(checkedFamily.steps, entry: .compatible, sentence: sentence)
                     }
+                    if validatedProposal.steps.allSatisfy({ $0.action.isAssistantConfig }) {
+                        let checkedConfig = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        return try await executeAssistantConfigSteps(
+                            checkedConfig.steps,
+                            entry: .compatible,
+                            sentence: sentence
+                        )
+                    }
                     if validatedProposal.steps.allSatisfy({ $0.action.household }) {
                         let resolvedPlan: Plan
-                        if targets.focused {
+                        // When a generic room phrase ("卧室灯"/"房间灯") maps to multiple fixtures in the room,
+                        // prefer multi-light aggregation over single-device HomeTargets focusing so no light is missed.
+                        let hasMultiFixtureRoomTarget = validatedProposal.steps.contains { step in
+                            ExecutionPolicy.resolveTargets(
+                                step.text,
+                                in: activeBindings,
+                                rooms: rooms,
+                                catalog: catalog,
+                                roomAliases: roomAliases
+                            ).count > 1
+                        }
+                        if targets.focused && !hasMultiFixtureRoomTarget {
                             resolvedPlan = try CompatibleBrain.validateCompatiblePlan(
                                 targets.resolve(validatedProposal)
                             ).checked(mediaOnly: false, desktop: false)
                         } else {
                             let checkedHome = try validatedProposal.checked(mediaOnly: false, desktop: false)
-                            let normalizedSteps = checkedHome.steps.map { step -> ToolCall in
-                                if let bound = ExecutionPolicy.resolveBinding(step.text, in: activeBindings, rooms: rooms) {
-                                    return ToolCall(step.action, value: step.value, text: bound.name)
+                            var normalizedSteps = [ToolCall]()
+                            var seenTargets = Set<String>()
+                            for step in checkedHome.steps {
+                                let expanded = ExecutionPolicy.resolveTargets(
+                                    step.text,
+                                    in: activeBindings,
+                                    rooms: rooms,
+                                    catalog: catalog,
+                                    roomAliases: roomAliases
+                                )
+                                if expanded.isEmpty {
+                                    if seenTargets.insert(step.text).inserted {
+                                        normalizedSteps.append(step)
+                                    }
+                                } else {
+                                    for bound in expanded where seenTargets.insert(bound.name).inserted {
+                                        normalizedSteps.append(ToolCall(step.action, value: step.value, text: bound.name))
+                                    }
                                 }
-                                return step
                             }
                             resolvedPlan = Plan(reply: checkedHome.reply, steps: normalizedSteps)
                         }
@@ -2232,6 +2537,110 @@ final class Controller {
             persona: persona,
             memoryContext: memoryContext
         )
+    }
+
+    /// Resolves structured or natural-language routine descriptions into concrete `FamilySceneAction` steps
+    /// strictly bounded to currently bound non-scene household devices or safe media controls.
+    private func resolveRoutineActions(
+        structured: [AssistantConfigRoutineAction]?,
+        description: String?,
+        bindings: [HomeBinding]
+    ) -> [FamilySceneAction] {
+        var result = [FamilySceneAction]()
+        let nonSceneFixtures = bindings.filter { !$0.isScene && $0.phoneName == nil }
+
+        if let structured, !structured.isEmpty {
+            for item in structured {
+                let kind = item.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let rawTarget = (item.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                switch kind {
+                case "home_off", "turn_off":
+                    let resolved = ExecutionPolicy.resolveTargets(
+                        rawTarget.isEmpty ? "所有灯" : rawTarget,
+                        in: nonSceneFixtures,
+                        rooms: rooms,
+                        catalog: catalog,
+                        roomAliases: roomAliases
+                    )
+                    for device in resolved {
+                        result.append(.homeOff(target: device.name))
+                    }
+                case "home_on", "turn_on":
+                    let resolved = ExecutionPolicy.resolveTargets(
+                        rawTarget,
+                        in: nonSceneFixtures,
+                        rooms: rooms,
+                        catalog: catalog,
+                        roomAliases: roomAliases
+                    )
+                    for device in resolved {
+                        result.append(.homeOn(target: device.name))
+                    }
+                case "home_brightness", "set_brightness", "dim", "brighten":
+                    let level = max(1, min(100, item.value ?? (kind == "dim" ? 25 : 80)))
+                    let resolved = ExecutionPolicy.resolveTargets(
+                        rawTarget,
+                        in: nonSceneFixtures,
+                        rooms: rooms,
+                        catalog: catalog,
+                        roomAliases: roomAliases
+                    )
+                    for device in resolved {
+                        result.append(.homeBrightness(target: device.name, brightness: level))
+                    }
+                case "pause", "play", "mute", "unmute":
+                    result.append(.media(action: kind))
+                case "set_volume":
+                    let level = max(0, min(100, item.value ?? 50))
+                    result.append(.media(action: "set_volume", value: level))
+                default:
+                    break
+                }
+            }
+        }
+
+        if result.isEmpty, let description, !description.isEmpty {
+            let clauses = description
+                .components(separatedBy: CharacterSet(charactersIn: "，,；;、和并然后"))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            for clause in clauses {
+                if clause.contains("暂停") {
+                    result.append(.media(action: "pause"))
+                    continue
+                }
+                if clause.contains("静音") && !clause.contains("取消") {
+                    result.append(.media(action: "mute"))
+                    continue
+                }
+                let isOff = ["关", "关闭", "关掉", "熄灭"].contains(where: clause.contains)
+                let isOn = !isOff && ["开", "打开", "开启", "点亮"].contains(where: clause.contains)
+                if isOff || isOn {
+                    var targetPhrase = clause
+                    for token in ["把", "将", "关闭", "关掉", "关上", "关了", "关", "打开", "开启", "点亮", "开了", "开", "一下"] {
+                        targetPhrase = targetPhrase.replacingOccurrences(of: token, with: "")
+                    }
+                    let cleanTarget = targetPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolved = ExecutionPolicy.resolveTargets(
+                        cleanTarget.isEmpty ? "所有灯" : cleanTarget,
+                        in: nonSceneFixtures,
+                        rooms: rooms,
+                        catalog: catalog,
+                        roomAliases: roomAliases
+                    )
+                    for device in resolved {
+                        result.append(isOff ? .homeOff(target: device.name) : .homeOn(target: device.name))
+                    }
+                }
+            }
+        }
+
+        // Deduplicate identical consecutive actions while preserving order.
+        var deduped = [FamilySceneAction]()
+        for action in result where !deduped.contains(action) {
+            deduped.append(action)
+        }
+        return deduped
     }
 
     /// Produces a deterministic, sorted fixture name list for compatible-mode LLM calls so the system prompt

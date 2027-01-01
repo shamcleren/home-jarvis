@@ -98,7 +98,14 @@ public struct HomeTargets:Sendable {
     public let current:String
     public let focused:Bool
     public private(set) var statusFollowUp = false
-    public init(_ sentence:String,bindings:[HomeBinding],rooms:[RoomLighting:String],afterQuery:Bool = false) throws {
+    public init(
+        _ sentence:String,
+        bindings:[HomeBinding],
+        rooms:[RoomLighting:String],
+        afterQuery:Bool = false,
+        catalog: HomeCatalog? = nil,
+        roomAliases: [String: [String]] = [:]
+    ) throws {
         // Never rewrite quoted text, dictation payloads or communication requests.
         let literal = ["发送","消息","输入","说","打字","写","记录","提醒","搜索","搜一下","复制","翻译","「","“","\"","给他","发给","告诉","如果","假如","例如"]
         guard !literal.contains(where:sentence.contains) else {
@@ -142,7 +149,7 @@ public struct HomeTargets:Sendable {
         }
         // Narrow an explicit fixture name even outside the two room defaults.
         // Keep compound phrases such as “厨房和过道的灯” available to the full planner.
-        let coordinated = ["和","跟","以及","与","还有","、"].contains(where:line.contains)
+        let coordinated = ["和","跟","以及","与","还有","、","除了","除","所有","全部","全屋"].contains(where:line.contains)
         if !coordinated {
             for item in bindings where !item.isScene && item.name.hasSuffix("灯") && item.name.count > 1 {
                 let stem = NSRegularExpression.escapedPattern(for:String(item.name.dropLast()))
@@ -185,12 +192,25 @@ public struct HomeTargets:Sendable {
     }
     public func resolve(_ plan:Plan) throws -> Plan {
         guard focused else { return plan }
-        let steps = try plan.steps.map { step -> ToolCall in
-            guard step.action.household, !statusFollowUp || step.action == .homeStatus,
-                  let device = devices.first(where:{(displayNames[$0.name] ?? $0.name) == step.text}) else {
+        var steps = [ToolCall]()
+        var seen = Set<String>()
+        for step in plan.steps {
+            guard step.action.household, !statusFollowUp || step.action == .homeStatus else {
                 throw Problem.message("未能确认灯具，未执行。目标为" + devices.map(\.name).joined(separator:"、"))
             }
-            return ToolCall(step.action,value:step.value,text:device.name)
+            if let device = devices.first(where: { (displayNames[$0.name] ?? $0.name) == step.text || $0.name == step.text }) {
+                if seen.insert(device.entity).inserted {
+                    steps.append(ToolCall(step.action, value: step.value, text: device.name))
+                }
+                continue
+            }
+            let expanded = ExecutionPolicy.resolveTargets(step.text, in: devices)
+            guard !expanded.isEmpty else {
+                throw Problem.message("未能确认灯具，未执行。目标为" + devices.map(\.name).joined(separator:"、"))
+            }
+            for device in expanded where seen.insert(device.entity).inserted {
+                steps.append(ToolCall(step.action, value: step.value, text: device.name))
+            }
         }
         return Plan(reply:plan.reply,steps:steps)
     }

@@ -19,7 +19,7 @@ public enum CompatibleFastPath {
         case unbound(deviceName: String, action: Tool)
     }
 
-    private static let maxHomeTargets = 6
+    private static let maxHomeTargets = HomeHub.maxBatchQueryTargets
 
     private static let quoteOrHypotheticalMarkers = [
         "他说", "她说", "刚才说", "刚说", "说",
@@ -37,9 +37,21 @@ public enum CompatibleFastPath {
         "把", "将", "模式", "场景"
     ]
 
+    private static let mediaForbiddenControlMarkers = [
+        "打开", "开启", "点亮", "关闭", "关掉", "关上", "熄灭",
+        "调暗", "调亮", "亮度", "切换", "设置",
+        "帮我开", "帮我关", "给我开", "给我关", "替我开", "替我关",
+        "开一下", "关一下", "开灯", "关灯", "模式", "场景"
+    ]
+
     private static let negationOrCompoundMarkers = [
         "别", "不要", "不用", "不必", "不想", "不能",
         "算了", "但是", "但", "不过", "然后", "接着", "再", "顺便", "同时", "并且", "就"
+    ]
+
+    private static let mediaNegationOrCompoundMarkers = [
+        "别", "不要", "不用", "不必", "不想", "不能", "不暂停", "不播放", "不静音",
+        "算了", "但是", "但", "不过", "然后", "接着", "顺便", "同时", "并且", "还有", "以及"
     ]
 
     private static let homeVocabulary = [
@@ -86,44 +98,108 @@ public enum CompatibleFastPath {
         "暂停": ToolCall(.pause),
         "暂停一下": ToolCall(.pause),
         "停一下": ToolCall(.pause),
+        "先停一下": ToolCall(.pause),
         "先暂停": ToolCall(.pause),
+        "先暂停一下": ToolCall(.pause),
         "暂停电影": ToolCall(.pause),
         "暂停视频": ToolCall(.pause),
         "暂停播放": ToolCall(.pause),
         "暂停音乐": ToolCall(.pause),
+        "暂停一下电影": ToolCall(.pause),
+        "暂停一下视频": ToolCall(.pause),
+        "暂停一下音乐": ToolCall(.pause),
+        "把电影暂停": ToolCall(.pause),
+        "把电影暂停一下": ToolCall(.pause),
+        "把电影停一下": ToolCall(.pause),
+        "先把电影停一下": ToolCall(.pause),
+        "把视频暂停": ToolCall(.pause),
+        "把视频暂停一下": ToolCall(.pause),
+        "把视频停一下": ToolCall(.pause),
+        "先把视频停一下": ToolCall(.pause),
+        "先把视频暂停一下": ToolCall(.pause),
+        "把音乐暂停": ToolCall(.pause),
+        "把音乐停一下": ToolCall(.pause),
         "继续播放": ToolCall(.play),
+        "继续播放视频": ToolCall(.play),
+        "继续播放电影": ToolCall(.play),
+        "继续播放音乐": ToolCall(.play),
+        "继续播": ToolCall(.play),
+        "继续播视频": ToolCall(.play),
+        "继续播电影": ToolCall(.play),
         "恢复播放": ToolCall(.play),
+        "恢复播放视频": ToolCall(.play),
+        "恢复播放电影": ToolCall(.play),
+        "恢复播放音乐": ToolCall(.play),
+        "开始播放": ToolCall(.play),
         "播放": ToolCall(.play),
         "继续看": ToolCall(.play),
+        "继续看视频": ToolCall(.play),
+        "继续看电影": ToolCall(.play),
+        "把视频继续播放": ToolCall(.play),
+        "把电影继续播放": ToolCall(.play),
         "下一首": ToolCall(.nextTrack),
         "下一曲": ToolCall(.nextTrack),
         "下一集": ToolCall(.nextTrack),
+        "换下一首": ToolCall(.nextTrack),
+        "换下一集": ToolCall(.nextTrack),
         "上一首": ToolCall(.previousTrack),
         "上一曲": ToolCall(.previousTrack),
         "上一集": ToolCall(.previousTrack),
         "调大音量": ToolCall(.adjustSystemVolume, value: 10),
+        "调大一点音量": ToolCall(.adjustSystemVolume, value: 10),
         "音量调大": ToolCall(.adjustSystemVolume, value: 10),
+        "音量调大一点": ToolCall(.adjustSystemVolume, value: 10),
+        "音量调大点": ToolCall(.adjustSystemVolume, value: 10),
+        "把音量调大": ToolCall(.adjustSystemVolume, value: 10),
+        "把音量调大一点": ToolCall(.adjustSystemVolume, value: 10),
+        "把声音调大": ToolCall(.adjustSystemVolume, value: 10),
+        "把声音调大一点": ToolCall(.adjustSystemVolume, value: 10),
         "声音调大": ToolCall(.adjustSystemVolume, value: 10),
+        "声音调大一点": ToolCall(.adjustSystemVolume, value: 10),
         "调高音量": ToolCall(.adjustSystemVolume, value: 10),
         "音量调高": ToolCall(.adjustSystemVolume, value: 10),
+        "音量调高一点": ToolCall(.adjustSystemVolume, value: 10),
+        "声音调高": ToolCall(.adjustSystemVolume, value: 10),
+        "声音调高一点": ToolCall(.adjustSystemVolume, value: 10),
         "加大音量": ToolCall(.adjustSystemVolume, value: 10),
         "大声一点": ToolCall(.adjustSystemVolume, value: 10),
         "大声点": ToolCall(.adjustSystemVolume, value: 10),
         "声音大一点": ToolCall(.adjustSystemVolume, value: 10),
+        "声音稍微大一点": ToolCall(.adjustSystemVolume, value: 10),
         "音量大一点": ToolCall(.adjustSystemVolume, value: 10),
+        "音量稍微大一点": ToolCall(.adjustSystemVolume, value: 10),
+        "音量再大一点": ToolCall(.adjustSystemVolume, value: 10),
+        "声音再大一点": ToolCall(.adjustSystemVolume, value: 10),
         "调小音量": ToolCall(.adjustSystemVolume, value: -10),
+        "调小一点音量": ToolCall(.adjustSystemVolume, value: -10),
         "音量调小": ToolCall(.adjustSystemVolume, value: -10),
+        "音量调小一点": ToolCall(.adjustSystemVolume, value: -10),
+        "音量调小点": ToolCall(.adjustSystemVolume, value: -10),
+        "把音量调小": ToolCall(.adjustSystemVolume, value: -10),
+        "把音量调小一点": ToolCall(.adjustSystemVolume, value: -10),
+        "把声音调小": ToolCall(.adjustSystemVolume, value: -10),
+        "把声音调小一点": ToolCall(.adjustSystemVolume, value: -10),
         "声音调小": ToolCall(.adjustSystemVolume, value: -10),
+        "声音调小一点": ToolCall(.adjustSystemVolume, value: -10),
         "调低音量": ToolCall(.adjustSystemVolume, value: -10),
         "音量调低": ToolCall(.adjustSystemVolume, value: -10),
+        "音量调低一点": ToolCall(.adjustSystemVolume, value: -10),
+        "声音调低": ToolCall(.adjustSystemVolume, value: -10),
+        "声音调低一点": ToolCall(.adjustSystemVolume, value: -10),
         "减小音量": ToolCall(.adjustSystemVolume, value: -10),
         "小声一点": ToolCall(.adjustSystemVolume, value: -10),
         "小声点": ToolCall(.adjustSystemVolume, value: -10),
         "声音小一点": ToolCall(.adjustSystemVolume, value: -10),
+        "声音稍微小一点": ToolCall(.adjustSystemVolume, value: -10),
         "音量小一点": ToolCall(.adjustSystemVolume, value: -10),
+        "音量稍微小一点": ToolCall(.adjustSystemVolume, value: -10),
+        "音量再小一点": ToolCall(.adjustSystemVolume, value: -10),
+        "声音再小一点": ToolCall(.adjustSystemVolume, value: -10),
         "静音": ToolCall(.muteSystem),
         "设为静音": ToolCall(.muteSystem),
         "静音一下": ToolCall(.muteSystem),
+        "先静音": ToolCall(.muteSystem),
+        "把声音静音": ToolCall(.muteSystem),
         "取消静音": ToolCall(.unmuteSystem),
         "解除静音": ToolCall(.unmuteSystem)
     ]
@@ -139,14 +215,17 @@ public enum CompatibleFastPath {
             return nil
         }
 
-        // Global hard safety gate on both raw utterance and normalized target text.
-        guard passesSafetyGate(trimmed), passesSafetyGate(targets.current) else {
-            return nil
+        // 1. Unambiguous low-risk local media/volume control (strict media safety gate:
+        //    allows natural phrasing like "先把视频停一下" or "暂停电影，我现在看的腾讯视频"
+        //    while blocking negations, quotes, hypotheticals, compound actions, and home words/devices).
+        if passesMediaSafetyGate(trimmed), passesMediaSafetyGate(targets.current),
+           let mediaCall = matchMedia(trimmed, bindings: bindings) {
+            return .media(mediaCall)
         }
 
-        // 1. Unambiguous low-risk local media/volume control (never contains home words/devices).
-        if let mediaCall = matchMedia(trimmed, bindings: bindings) {
-            return .media(mediaCall)
+        // Global hard safety gate for read-only home status queries.
+        guard passesSafetyGate(trimmed), passesSafetyGate(targets.current) else {
+            return nil
         }
 
         // 2. Single-intent read-only home status query (whole-home colloquial or 100% exact bound device match).
@@ -232,7 +311,9 @@ public enum CompatibleFastPath {
         _ sentence: String,
         targets: HomeTargets,
         bindings: [HomeBinding],
-        rooms: [RoomLighting: String] = [:]
+        rooms: [RoomLighting: String] = [:],
+        catalog: HomeCatalog? = nil,
+        roomAliases: [String: [String]] = [:]
     ) -> DeterministicHomeControl? {
         let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 240,
@@ -255,7 +336,14 @@ public enum CompatibleFastPath {
 
         let candidates = rawClauses.count == 1 ? [rawClauses[0]] : [rawClauses.last!, trimmed]
         for clause in candidates {
-            if let parsed = parseSingleHomeControlClause(clause, targets: targets, bindings: bindings, rooms: rooms) {
+            if let parsed = parseSingleHomeControlClause(
+                clause,
+                targets: targets,
+                bindings: bindings,
+                rooms: rooms,
+                catalog: catalog,
+                roomAliases: roomAliases
+            ) {
                 return parsed
             }
         }
@@ -266,7 +354,9 @@ public enum CompatibleFastPath {
         _ clause: String,
         targets: HomeTargets,
         bindings: [HomeBinding],
-        rooms: [RoomLighting: String]
+        rooms: [RoomLighting: String],
+        catalog: HomeCatalog?,
+        roomAliases: [String: [String]]
     ) -> DeterministicHomeControl? {
         var compact = clause.filter { !$0.isWhitespace }
             .trimmingCharacters(in: CharacterSet(charactersIn: "。.!！，,；;"))
@@ -335,10 +425,28 @@ public enum CompatibleFastPath {
 
         // Must look like a household fixture or match a known binding (avoid matching apps like "腾讯视频").
         let normalizedTarget = normalizeFixturePhrase(targetName)
-        if let bound = ExecutionPolicy.resolveBinding(normalizedTarget, in: bindings, rooms: rooms)
-            ?? ExecutionPolicy.resolveBinding(targetName, in: bindings, rooms: rooms) {
-            guard !bound.isScene else { return nil }
-            return .control([ToolCall(resolvedAction, text: bound.name)])
+        let resolvedDevices = ExecutionPolicy.resolveTargets(
+            normalizedTarget,
+            in: bindings,
+            rooms: rooms,
+            catalog: catalog,
+            roomAliases: roomAliases
+        )
+        let nonSceneResolved = resolvedDevices.filter { !$0.isScene }
+        if !nonSceneResolved.isEmpty {
+            return .control(nonSceneResolved.map { ToolCall(resolvedAction, text: $0.name) })
+        }
+        if normalizedTarget != targetName {
+            let fallbackResolved = ExecutionPolicy.resolveTargets(
+                targetName,
+                in: bindings,
+                rooms: rooms,
+                catalog: catalog,
+                roomAliases: roomAliases
+            ).filter { !$0.isScene }
+            if !fallbackResolved.isEmpty {
+                return .control(fallbackResolved.map { ToolCall(resolvedAction, text: $0.name) })
+            }
         }
 
         // Also check displayName mapping from HomeTargets.
@@ -365,9 +473,17 @@ public enum CompatibleFastPath {
         return true
     }
 
+    private static func passesMediaSafetyGate(_ text: String) -> Bool {
+        if quoteOrHypotheticalMarkers.contains(where: text.contains) { return false }
+        if mediaForbiddenControlMarkers.contains(where: text.contains) { return false }
+        if mediaNegationOrCompoundMarkers.contains(where: text.contains) { return false }
+        // Reject any "取消" other than exact "取消静音"
+        if text.contains("取消") && !text.contains("取消静音") { return false }
+        return true
+    }
+
     private static func matchMedia(_ raw: String, bindings: [HomeBinding]) -> ToolCall? {
         guard !raw.contains("?"), !raw.contains("？"),
-              !raw.contains("，"), !raw.contains(","),
               !raw.contains("；"), !raw.contains(";") else {
             return nil
         }
@@ -375,20 +491,77 @@ public enum CompatibleFastPath {
               !bindings.contains(where: { !$0.name.isEmpty && raw.contains($0.name) }) else {
             return nil
         }
+        if let direct = matchSingleMediaClause(raw) {
+            return direct
+        }
+
+        // Allow a clean leading media command followed by a purely descriptive/contextual note
+        // (e.g. "暂停电影，我现在看的腾讯视频", "继续播放视频，我看的是爱奇艺"),
+        // while strictly rejecting any secondary action, command, or household intent in the trailing note.
+        let clauses = raw
+            .components(separatedBy: CharacterSet(charactersIn: "，,"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard clauses.count == 2,
+              let headCall = matchSingleMediaClause(clauses[0]),
+              isSafeMediaContextNote(clauses[1]) else {
+            return nil
+        }
+        return headCall
+    }
+
+    private static func matchSingleMediaClause(_ raw: String) -> ToolCall? {
         if let command = Command.parse(raw) {
             return command.call
         }
-        var compact = raw.filter { !$0.isWhitespace }
+        let compact = raw.filter { !$0.isWhitespace }
             .trimmingCharacters(in: CharacterSet(charactersIn: "。.!！"))
         guard !compact.isEmpty else { return nil }
         if let direct = mediaTable[compact] {
             return direct
         }
-        for prefix in politePrefixes where compact.hasPrefix(prefix) {
-            compact.removeFirst(prefix.count)
+        // Strip trailing modal particles ("吧", "啊", "呀", "呗", "谢谢").
+        let modalTails = ["一下吧", "一下啊", "吧", "啊", "呀", "啦", "呗", "好吗", "谢谢"]
+        var trimmedTail = compact
+        for suffix in modalTails where trimmedTail.hasSuffix(suffix) && trimmedTail.count > suffix.count {
+            trimmedTail.removeLast(suffix.count)
             break
         }
-        return mediaTable[compact]
+        if let hit = mediaTable[trimmedTail] {
+            return hit
+        }
+        // Strip polite prefixes once ("请", "帮我", "麻烦", etc.).
+        for prefix in politePrefixes where trimmedTail.hasPrefix(prefix) {
+            var body = String(trimmedTail.dropFirst(prefix.count))
+            if let hit = mediaTable[body] {
+                return hit
+            }
+            if let command = Command.parse(body) {
+                return command.call
+            }
+            for suffix in modalTails where body.hasSuffix(suffix) && body.count > suffix.count {
+                body.removeLast(suffix.count)
+                break
+            }
+            if let hit = mediaTable[body] {
+                return hit
+            }
+            break
+        }
+        return nil
+    }
+
+    private static func isSafeMediaContextNote(_ note: String) -> Bool {
+        let compact = note.filter { !$0.isWhitespace }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。.!！"))
+        guard !compact.isEmpty, compact.count <= 32 else { return false }
+        let forbiddenInNote = [
+            "开", "关", "调", "切", "换", "播", "停", "静", "快进", "后退", "倒退", "下一", "上一",
+            "查", "搜", "找", "记", "忘", "删", "改", "设", "提醒", "清单", "定时", "倒计时",
+            "灯", "开关", "场景", "模式", "音量", "声音", "再"
+        ]
+        if forbiddenInNote.contains(where: compact.contains) { return false }
+        return true
     }
 
     private static func matchHomeStatus(
@@ -542,11 +715,12 @@ public enum CompatibleResponseGuard {
 
     private static let homeControlVerbs = [
         "打开", "开启", "点亮", "关闭", "关掉", "关上", "熄灭",
+        "关一下", "开一下", "帮我关", "帮我开", "给我关", "给我开",
         "调暗", "调亮", "调到", "开灯", "关灯", "切换场景", "切换模式"
     ]
 
     private static let homeTargetKeywords = [
-        "灯", "开关", "客厅", "厨房", "卧室", "主卧", "过道", "衣帽间", "小房间", "阳台", "书房", "卫生间", "玄关", "全屋", "场景"
+        "灯", "开关", "房间", "客厅", "厨房", "卧室", "主卧", "过道", "衣帽间", "小房间", "阳台", "书房", "卫生间", "玄关", "全屋", "场景"
     ]
 
     private static let statusQueryKeywords = [

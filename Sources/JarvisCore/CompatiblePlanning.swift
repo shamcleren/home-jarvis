@@ -75,6 +75,8 @@ extension CompatibleBrain: TextPlanner {
     public static let librarySearchToolName = "library_search"
     /// Compact household utility tool for local timers, shopping lists/memos, briefings, and compound scenes.
     public static let familyUtilityToolName = "family_utility"
+    /// Conversational configuration tool for persona, family members, room aliases, policies, and routines.
+    public static let assistantConfigToolName = "assistant_config"
 
     /// Household tools permitted in compatible mode (still subject to unified `ExecutionPolicy`
     /// whitelist verification, risk tiering, and high-risk confirmation).
@@ -110,6 +112,11 @@ extension CompatibleBrain: TextPlanner {
         .familyBriefing, .familySceneRun
     ]
 
+    /// Conversational assistant configuration operations (subject to owner/member role guardrails & audit logging).
+    public static let allowedAssistantConfigTools: Set<Tool> = [
+        .assistantConfig
+    ]
+
     private static let homeControlActionNames = [
         "turn_on", "turn_off", "set_brightness", "dim", "brighten", "activate_scene"
     ]
@@ -137,9 +144,11 @@ extension CompatibleBrain: TextPlanner {
         "briefing", "run_scene"
     ]
 
+    private static let assistantConfigActionNames = AssistantConfigAction.allCases.map(\.rawValue)
+
     private static let maxResponseBytes = 262_144
     private static let maxReplyLength = 180
-    private static let maxQueryTargets = 6
+    public static let maxQueryTargets = HomeHub.maxBatchQueryTargets
     private static let probePrompt = "连接测试：请用简短中文回复“已就绪”，不要执行任何操作。"
 
     public func plan(_ text: String, context: [String], state: String, mediaOnly: Bool, fixtures: [String]? = nil) async throws -> Plan {
@@ -232,12 +241,13 @@ extension CompatibleBrain: TextPlanner {
             || allowedMacTools.contains(step.action)
             || allowedLibraryTools.contains(step.action)
             || allowedFamilyUtilityTools.contains(step.action)
+            || allowedAssistantConfigTools.contains(step.action)
         )
     }
 
     /// Enforces the compatible-mode hard safety boundary on a parsed plan:
-    /// empty, all `.homeStatus` (unique, <= 6), all home writes (unique, <= 6, scenes standalone),
-    /// all low-risk media/volume actions, or a single local memory / safe Mac / library search / family utility action —
+    /// empty, all `.homeStatus` (unique, <= 32), all home writes (unique, <= 32, scenes standalone),
+    /// all low-risk media/volume actions, or a single local memory / safe Mac / library search / family utility / assistant config action —
     /// never desktop GUI actions, never dangerous system ops, and never mixing categories.
     public static func validateCompatiblePlan(_ plan: Plan) throws -> Plan {
         guard !plan.steps.isEmpty else { return plan }
@@ -259,7 +269,8 @@ extension CompatibleBrain: TextPlanner {
                     || allowedMemoryTools.contains(step.action)
                     || allowedMacTools.contains(step.action)
                     || allowedLibraryTools.contains(step.action)
-                    || allowedFamilyUtilityTools.contains(step.action) else {
+                    || allowedFamilyUtilityTools.contains(step.action)
+                    || allowedAssistantConfigTools.contains(step.action) else {
                 throw Problem.message("这个操作我暂时还办不到。")
             }
         }
@@ -270,11 +281,12 @@ extension CompatibleBrain: TextPlanner {
         let hasMac = plan.steps.contains { allowedMacTools.contains($0.action) }
         let hasLibrary = plan.steps.contains { allowedLibraryTools.contains($0.action) }
         let hasFamily = plan.steps.contains { allowedFamilyUtilityTools.contains($0.action) }
-        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory, hasMac, hasLibrary, hasFamily].filter { $0 }.count
+        let hasConfig = plan.steps.contains { allowedAssistantConfigTools.contains($0.action) }
+        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory, hasMac, hasLibrary, hasFamily, hasConfig].filter { $0 }.count
         guard categoryCount <= 1 else {
-            throw Problem.message("请把查询、控制设备、媒体、本机操作、搜文件和家庭工具分开说。")
+            throw Problem.message("请把查询、控制设备、媒体、本机操作、搜文件、家庭工具和配置分开说。")
         }
-        if (hasMemory || hasMac || hasLibrary || hasFamily) && plan.steps.count > 1 {
+        if (hasMemory || hasMac || hasLibrary || hasFamily || hasConfig) && plan.steps.count > 1 {
             throw Problem.message("这项操作请一次说一条。")
         }
         if hasHomeStatus || hasHomeWrite {
@@ -329,6 +341,7 @@ extension CompatibleBrain: TextPlanner {
         let body = try buildRequestBody(
             text: trimmedText,
             context: context,
+            state: state,
             fixtures: allowedFixtures,
             persona: persona,
             memoryContext: memoryContext,
@@ -380,6 +393,7 @@ extension CompatibleBrain: TextPlanner {
         let body = try buildRequestBody(
             text: trimmedText,
             context: context,
+            state: state,
             fixtures: allowedFixtures,
             persona: persona,
             memoryContext: memoryContext,
@@ -523,23 +537,60 @@ extension CompatibleBrain: TextPlanner {
     """
 
     private static let toolSystemBasePrefix = """
-    调用工具必须使用标准 tool_calls，严禁在纯文本中输出工具名、参数或伪代码。
-    硬规则：严禁编造不存在的家人、房间、楼层或设备状态；未调用工具前禁止猜测实时家居状态，更禁止未调用工具就回复“已打开/已关闭/已执行/已打开应用”。
-    支持本机媒体与音量控制（\(mediaToolName)）、本机长期记忆读写（\(memoryToolName)：remember=记住偏好/习惯/家庭信息，recall=回忆或查询已记住的事，forget=忘掉指定记忆）、Mac mini 常用安全操作（\(macControlToolName)：system_status=查本机磁盘内存与服务状态，open_app=打开常用观影或系统应用）、只读搜索已添加的 NAS 影音与家庭文档（\(librarySearchToolName)），以及家庭日常工具与复合情景（\(familyUtilityToolName)：计时器/提醒、采购清单/待办/备忘、家居简报、执行自定义情景如看电影/晚安）。
-    严禁执行关机、重启、删文件、任意命令或桌面点击；遇到这类要求直接用简短中文提醒暂不自动执行。
-    若用户否定家居操作但同时要求媒体控制（如不关灯但暂停电影或调音量），忽略被否定的家居部分，只用 tool_calls 调用 \(mediaToolName)。
-    纯否定、取消（算了/别动）、假设（如果/假如）、转述引用（他说/她说）时，严禁调用任何写操作或 \(memoryToolName) 的 remember，直接用简短自然中文口语回复。
+    用tool_calls调工具(媒体调\(mediaToolName))，禁编造或未执行说已执行，禁高危/桌面操作，否定/假设/转述禁写或记忆。
     """
 
     private static let homeToolsSystemSuffix = """
-    已开放家居查询（\(statusToolName)）与家居控制（\(homeControlToolName)），最多\(maxQueryTargets)项不重复。
-    询问设备状态（如开着吗、亮着吗、关着吗、家里灯什么情况）必须调用 \(statusToolName)；明确要求开关灯、调亮度或切换场景时必须调用 \(homeControlToolName)，严禁只口头回复“已打开/已关闭”。
-    只操作清单中已绑定的设备；未在清单中的设备绝不调用工具，也绝不声称已打开或已关闭，直接告知家里还没绑定这台设备。
+    查状态(开着吗、亮着吗、关着吗)调\(statusToolName)，控灯/场景调\(homeControlToolName)(批量用targets)，仅限已绑定设备。
     """
+
+    /// Compactly groups bound fixtures by room prefix so the inventory appears ONCE in the system prompt
+    /// while remaining 100% deterministic for KV cache reuse.
+    public static func compactFixtureInventory(_ fixtures: [String]) -> String {
+        let groupOrder: [(label: String, prefixes: [String])] = [
+            ("客厅", ["客厅"]),
+            ("卧室", ["卧室", "主卧", "房间"]),
+            ("衣帽间", ["衣帽间", "小房间"]),
+            ("厨房", ["厨房"]),
+            ("过道", ["过道", "走廊", "玄关"]),
+            ("卫生间", ["卫生间", "浴室", "厕所"]),
+            ("书房", ["书房"]),
+            ("阳台", ["阳台"]),
+            ("餐厅", ["餐厅"])
+        ]
+        var buckets = [String: [String]]()
+        var others = [String]()
+        for name in fixtures {
+            let matched = groupOrder.first { group in
+                group.prefixes.contains { prefix in
+                    if group.label == "卧室" && (name.hasPrefix("小房间") || name.hasPrefix("衣帽间")) {
+                        return false
+                    }
+                    return name.hasPrefix(prefix)
+                }
+            }
+            if let matched {
+                buckets[matched.label, default: []].append(name)
+            } else {
+                others.append(name)
+            }
+        }
+        var parts = [String]()
+        for group in groupOrder {
+            if let items = buckets[group.label], !items.isEmpty {
+                parts.append("\(group.label):\(items.joined(separator: "、"))")
+            }
+        }
+        if !others.isEmpty {
+            parts.append("其他:\(others.joined(separator: "、"))")
+        }
+        return parts.joined(separator: " | ")
+    }
 
     private func buildRequestBody(
         text: String,
         context: [String],
+        state: String = "",
         fixtures: [String]?,
         persona: AssistantPersona,
         memoryContext: String,
@@ -552,12 +603,11 @@ extension CompatibleBrain: TextPlanner {
         } else {
             var sections = [persona.systemPrefix(), Self.toolSystemBasePrefix]
             if let fixtures {
-                let list = fixtures.map { "「\($0)」" }.joined(separator: "、")
-                sections.append(Self.homeToolsSystemSuffix + "\n已绑定设备：\(list)。")
+                sections.append(Self.homeToolsSystemSuffix + "\n已绑定设备：" + Self.compactFixtureInventory(fixtures))
             }
             let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanMemory.isEmpty {
-                sections.append("本机长期记忆（跨模型共享，回答偏好与习惯时优先参考）：\n\(cleanMemory)")
+                sections.append("本机记忆：\n\(cleanMemory)")
             }
             systemPrompt = sections.joined(separator: "\n")
         }
@@ -568,12 +618,25 @@ extension CompatibleBrain: TextPlanner {
             .suffix(4)
             .map { String($0.prefix(440)) }
 
+        let cleanLiveState = state.trimmingCharacters(in: .whitespacesAndNewlines)
+        let liveStateLine: String? = (cleanLiveState.hasPrefix("实时状态：") && !Self.containsIllegalControlCharacter(cleanLiveState))
+            ? String(cleanLiveState.prefix(240))
+            : nil
+
+        var userParts = [String]()
+        if !cleanedContext.isEmpty {
+            let history = cleanedContext.map { "- " + $0 }.joined(separator: "\n")
+            userParts.append("最近对话（供追问参考，勿重放）：\n\(history)")
+        }
+        if let liveStateLine {
+            userParts.append(liveStateLine)
+        }
         let userContent: String
-        if cleanedContext.isEmpty {
+        if userParts.isEmpty {
             userContent = text
         } else {
-            let history = cleanedContext.map { "- " + $0 }.joined(separator: "\n")
-            userContent = "最近对话（已结束，仅供追问参考，不可重放）：\n\(history)\n\n当前输入：\n\(text)"
+            userParts.append("当前输入：\n\(text)")
+            userContent = userParts.joined(separator: "\n\n")
         }
 
         var payload: [String: Any] = [
@@ -592,7 +655,7 @@ extension CompatibleBrain: TextPlanner {
 
         if allowTools {
             var tools: [[String: Any]] = []
-            if let fixtures {
+            if fixtures != nil {
                 let statusParameters: [String: Any] = [
                     "type": "object",
                     "additionalProperties": false,
@@ -600,12 +663,8 @@ extension CompatibleBrain: TextPlanner {
                     "properties": [
                         "names": [
                             "type": "array",
-                            "minItems": 1,
                             "maxItems": Self.maxQueryTargets,
-                            "items": [
-                                "type": "string",
-                                "enum": fixtures
-                            ]
+                            "items": ["type": "string"]
                         ]
                     ]
                 ]
@@ -613,7 +672,7 @@ extension CompatibleBrain: TextPlanner {
                     "type": "function",
                     "function": [
                         "name": Self.statusToolName,
-                        "description": "只读查询指定家庭设备当前状态，不修改设备。",
+                        "description": "查状态",
                         "parameters": statusParameters
                     ]
                 ])
@@ -621,31 +680,19 @@ extension CompatibleBrain: TextPlanner {
                 let homeControlParameters: [String: Any] = [
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["action", "target"],
+                    "required": ["action"],
                     "properties": [
-                        "action": [
-                            "type": "string",
-                            "enum": Self.homeControlActionNames,
-                            "description": "turn_on=打开，turn_off=关闭，set_brightness=设亮度(0-100)，dim=调暗，brighten=调亮，activate_scene=切换场景。"
-                        ],
-                        "target": [
-                            "type": "string",
-                            "enum": fixtures,
-                            "description": "必须从已绑定设备清单中选择准确名称。"
-                        ],
-                        "brightness": [
-                            "type": "integer",
-                            "minimum": 0,
-                            "maximum": 100,
-                            "description": "可选，0到100；set_brightness 必填，dim/brighten 可省略。"
-                        ]
+                        "action": ["type": "string", "enum": Self.homeControlActionNames],
+                        "target": ["type": "string"],
+                        "targets": ["type": "array", "items": ["type": "string"]],
+                        "brightness": ["type": "integer"]
                     ]
                 ]
                 tools.append([
                     "type": "function",
                     "function": [
                         "name": Self.homeControlToolName,
-                        "description": "控制已绑定家庭设备（开关灯、调亮度或切换场景），不可控制未绑定设备或电脑桌面。",
+                        "description": "控灯/场景",
                         "parameters": homeControlParameters
                     ]
                 ])
@@ -658,134 +705,105 @@ extension CompatibleBrain: TextPlanner {
                     "action": [
                         "type": "string",
                         "enum": Self.mediaActionNames,
-                        "description": "pause=暂停播放/暂停电影，play=继续播放/播放，next=下一首/下一集，previous=上一首/上一集，seek=快进/后退，set_volume=设音量(0-100)，adjust_volume=调音量，mute=静音，unmute=取消静音。"
+                        "description": "pause=暂停播放/暂停电影,play=继续播放/播放"
                     ],
-                    "value": [
-                        "type": "integer",
-                        "description": "seek必填(-3600..3600非0)；set_volume必填(0..100)；adjust_volume必填(-100..100非0)；其余省略或0。"
-                    ]
+                    "value": ["type": "integer"]
                 ]
             ]
             tools.append([
                 "type": "function",
                 "function": [
                     "name": Self.mediaToolName,
-                    "description": "控制本机媒体播放与系统音量，不控制家居或桌面应用。",
+                    "description": "媒体/音量",
                     "parameters": mediaParameters
                 ]
             ])
             let memoryParameters: [String: Any] = [
                 "type": "object",
-                "additionalProperties": false,
                 "required": ["action"],
                 "properties": [
-                    "action": [
-                        "type": "string",
-                        "enum": Self.memoryActionNames,
-                        "description": "remember=记住偏好/习惯/家庭信息，recall=回忆或检索记忆，forget=遗忘指定记忆。"
-                    ],
-                    "content": [
-                        "type": "string",
-                        "description": "remember 时必填，要记住的完整中文事实或偏好。"
-                    ],
-                    "query": [
-                        "type": "string",
-                        "description": "recall 或 forget 时的关键词；recall 留空可查看最近记忆。"
-                    ],
-                    "scope": [
-                        "type": "string",
-                        "description": "可选，作用域，默认「家庭」，也可填「个人」或成员名。"
-                    ]
+                    "action": ["type": "string", "enum": Self.memoryActionNames],
+                    "content": ["type": "string"],
+                    "query": ["type": "string"],
+                    "scope": ["type": "string"]
                 ]
             ]
             tools.append([
                 "type": "function",
                 "function": [
                     "name": Self.memoryToolName,
-                    "description": "读写本机长期记忆（跨模型共享）。仅在用户明确要求记住/回忆/忘掉时调用，否定/假设/引用句严禁调用 remember。",
+                    "description": "记忆",
                     "parameters": memoryParameters
                 ]
             ])
             let macControlParameters: [String: Any] = [
                 "type": "object",
-                "additionalProperties": false,
                 "required": ["action"],
                 "properties": [
-                    "action": [
-                        "type": "string",
-                        "enum": Self.macControlActionNames,
-                        "description": "system_status=只读查询 Mac mini 磁盘/内存/前台应用与服务健康；open_app=打开或切换常用白名单应用。"
-                    ],
-                    "app": [
-                        "type": "string",
-                        "description": "open_app 时必填，常用应用名如 Infuse、IINA、Safari、Chrome、音乐、电视、访达、系统设置。"
-                    ]
+                    "action": ["type": "string", "enum": Self.macControlActionNames],
+                    "app": ["type": "string"]
                 ]
             ]
             tools.append([
                 "type": "function",
                 "function": [
                     "name": Self.macControlToolName,
-                    "description": "查询 Mac mini 运行状态，或安全打开/切换常用观影与系统应用。不支持关机、重启、删文件或命令行。",
+                    "description": "Mac/应用",
                     "parameters": macControlParameters
                 ]
             ])
             let librarySearchParameters: [String: Any] = [
                 "type": "object",
-                "additionalProperties": false,
                 "required": ["query"],
                 "properties": [
-                    "query": [
-                        "type": "string",
-                        "description": "要查找的电影名、文件关键词或文档内容关键词。"
-                    ],
-                    "category": [
-                        "type": "string",
-                        "enum": Self.libraryCategoryNames,
-                        "description": "可选，all=全部，media=影音，document=文档。"
-                    ]
+                    "query": ["type": "string"],
+                    "category": ["type": "string", "enum": Self.libraryCategoryNames]
                 ]
             ]
             tools.append([
                 "type": "function",
                 "function": [
                     "name": Self.librarySearchToolName,
-                    "description": "只读搜索用户在设置里添加的 NAS 或本机影音与家庭文档目录，自动屏蔽密钥与越界链接。",
+                    "description": "搜影音文档",
                     "parameters": librarySearchParameters
                 ]
             ])
             let familyUtilityParameters: [String: Any] = [
                 "type": "object",
-                "additionalProperties": false,
                 "required": ["action"],
                 "properties": [
-                    "action": [
-                        "type": "string",
-                        "enum": Self.familyUtilityActionNames,
-                        "description": "timer_add=设提醒/倒计时，timer_list=查提醒，timer_cancel=取消提醒，list_add=加清单，list_read=查清单，list_complete=勾选完成，list_remove=删条目，list_clear_completed=清已完成，briefing=家庭简报，run_scene=执行复合情景。"
-                    ],
-                    "label": [
-                        "type": "string",
-                        "description": "提醒标签（如关火/喝水）、清单条目（可用顿号/和分隔多项）或情景名（如看电影/晚安）。"
-                    ],
-                    "duration_seconds": [
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": FamilyTimerStore.maxDurationSeconds,
-                        "description": "仅 timer_add 必填，倒计时秒数（如 15 分钟为 900）。"
-                    ],
-                    "list_name": [
-                        "type": "string",
-                        "description": "可选列表名，默认采购清单，也可填待办、备忘或自定义。"
-                    ]
+                    "action": ["type": "string", "enum": Self.familyUtilityActionNames],
+                    "label": ["type": "string"],
+                    "duration_seconds": ["type": "integer"],
+                    "list_name": ["type": "string"]
                 ]
             ]
             tools.append([
                 "type": "function",
                 "function": [
                     "name": Self.familyUtilityToolName,
-                    "description": "本机家庭日常工具：管理提醒/计时器、采购清单与备忘录、播报家居简报，或触发自定义复合情景（看电影、晚安等）。",
+                    "description": "定时/清单/情景",
                     "parameters": familyUtilityParameters
+                ]
+            ])
+            let assistantConfigParameters: [String: Any] = [
+                "type": "object",
+                "required": ["action"],
+                "properties": [
+                    "action": ["type": "string", "enum": Self.assistantConfigActionNames],
+                    "name": ["type": "string"],
+                    "value": ["type": "string"],
+                    "room": ["type": "string"],
+                    "enabled": ["type": "boolean"],
+                    "items": ["type": "array", "items": ["type": "string"]]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.assistantConfigToolName,
+                    "description": "改配置",
+                    "parameters": assistantConfigParameters
                 ]
             ])
             payload["tools"] = tools
@@ -807,7 +825,8 @@ extension CompatibleBrain: TextPlanner {
 
     private struct HomeControlArguments: Decodable {
         let action: String
-        let target: String
+        let target: String?
+        let targets: [String]?
         let brightness: Int?
     }
 
@@ -838,6 +857,36 @@ extension CompatibleBrain: TextPlanner {
         let label: String?
         let duration_seconds: Int?
         let list_name: String?
+    }
+
+    private struct AssistantConfigArguments: Decodable {
+        let action: String
+        // Compact schema aliases
+        let name: String?
+        let title: String?
+        let value: String?
+        let device: String?
+        let enabled: Bool?
+        let items: [String]?
+        // Explicit long-form keys (backwards compatible)
+        let user_title: String?
+        let assistant_name: String?
+        let style: String?
+        let custom_trait: String?
+        let member_name: String?
+        let role: String?
+        let bind_current_device: Bool?
+        let room: String?
+        let device_name: String?
+        let device_names: [String]?
+        let alias_mode: String?
+        let confirmation_mode: String?
+        let wake_word_enabled: Bool?
+        let wake_words: [String]?
+        let routine_name: String?
+        let triggers: [String]?
+        let routine_actions: [AssistantConfigRoutineAction]?
+        let description: String?
     }
 
     private static func parseResponse(_ data: Data, fixtures: [String]?, allowTools: Bool) throws -> Plan {
@@ -978,8 +1027,8 @@ extension CompatibleBrain: TextPlanner {
             let names = try parseStatusArguments(argumentsText, allowedFixtures: allowedFixtures)
             return (names.map { ToolCall(.homeStatus, text: $0) }, defaultStatusReply(for: names))
         case homeControlToolName:
-            let step = try parseHomeControlArguments(argumentsText, allowedFixtures: allowedFixtures ?? [])
-            return ([step], defaultHomeControlReply(for: [step]))
+            let steps = try parseHomeControlArguments(argumentsText, allowedFixtures: allowedFixtures ?? [])
+            return (steps, defaultHomeControlReply(for: steps))
         case mediaToolName:
             let step = try parseMediaArguments(argumentsText)
             return ([step], defaultMediaReply(for: step))
@@ -995,6 +1044,9 @@ extension CompatibleBrain: TextPlanner {
         case familyUtilityToolName:
             let step = try parseFamilyUtilityArguments(argumentsText)
             return ([step], defaultFamilyUtilityReply(for: step))
+        case assistantConfigToolName:
+            let step = try parseAssistantConfigArguments(argumentsText)
+            return ([step], defaultAssistantConfigReply(for: step))
         default:
             throw Problem.message("这个操作我暂时还办不到。")
         }
@@ -1007,80 +1059,139 @@ extension CompatibleBrain: TextPlanner {
               let decoded = try? JSONDecoder().decode(StatusArguments.self, from: argumentsData) else {
             throw Problem.message("没听清你要查哪台设备，麻烦再说一遍。")
         }
-        let names = decoded.names
-        guard (1...maxQueryTargets).contains(names.count) else {
+        let rawNames = decoded.names
+        guard (1...maxQueryTargets).contains(rawNames.count) else {
             throw Problem.message("一次最多查 \(maxQueryTargets) 台设备。")
         }
-        guard Set(names).count == names.count else {
+        guard Set(rawNames).count == rawNames.count else {
             throw Problem.message("同一台设备重复说了，我先没查，麻烦再说一遍。")
         }
-        let allowed = Set(allowedFixtures)
-        for name in names where !allowed.contains(name) {
-            let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw Problem.message("家里还没绑定\(label.isEmpty ? "这台设备" : label)，暂时查不到。")
+        let allowedSet = Set(allowedFixtures)
+        var resolvedNames = [String]()
+        var seen = Set<String>()
+        for raw in rawNames {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed == raw, !raw.contains("「"), !raw.contains("」") else {
+                throw Problem.message("家里还没绑定\(trimmed.isEmpty ? "这台设备" : trimmed)，暂时查不到。")
+            }
+            if allowedSet.contains(trimmed) {
+                if seen.insert(trimmed).inserted {
+                    resolvedNames.append(trimmed)
+                }
+                continue
+            }
+            let expanded = ExecutionPolicy.resolveTargetNames(trimmed, allowedNames: allowedFixtures)
+            guard !expanded.isEmpty else {
+                throw Problem.message("家里还没绑定\(trimmed)，暂时查不到。")
+            }
+            for item in expanded where seen.insert(item).inserted {
+                resolvedNames.append(item)
+            }
         }
-        return names
+        guard (1...maxQueryTargets).contains(resolvedNames.count) else {
+            throw Problem.message("一次最多查 \(maxQueryTargets) 台设备。")
+        }
+        return resolvedNames
     }
 
-    private static func parseHomeControlArguments(_ argumentsText: String, allowedFixtures: [String]) throws -> ToolCall {
+    private static func parseHomeControlArguments(_ argumentsText: String, allowedFixtures: [String]) throws -> [ToolCall] {
         let argumentsData = Data(argumentsText.utf8)
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
               rawObject["action"] is String,
-              rawObject["target"] is String,
-              Set(rawObject.keys).isSubset(of: ["action", "target", "brightness"]),
+              Set(rawObject.keys).isSubset(of: ["action", "target", "targets", "brightness"]),
               let decoded = try? JSONDecoder().decode(HomeControlArguments.self, from: argumentsData) else {
             throw Problem.message("没太听明白要怎么控制这台设备，麻烦再说一遍。")
         }
 
-        // Strict code-level whitelist check before constructing any write ToolCall.
-        let target = decoded.target
-        guard allowedFixtures.contains(target) else {
-            let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw Problem.message("家里还没绑定\(clean.isEmpty ? "这台设备" : clean)，暂时控制不了。")
+        var rawTargets = [String]()
+        if let single = decoded.target?.trimmingCharacters(in: .whitespacesAndNewlines), !single.isEmpty {
+            rawTargets.append(single)
+        }
+        if let batch = decoded.targets {
+            for item in batch {
+                let clean = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    rawTargets.append(clean)
+                }
+            }
+        }
+        guard !rawTargets.isEmpty else {
+            throw Problem.message("没太听明白要控制哪台设备，麻烦再说一遍。")
         }
 
-        let step: ToolCall
-        switch decoded.action {
-        case "turn_on":
-            guard (decoded.brightness ?? 0) == 0 else {
-                throw Problem.message("开灯指令没理顺，我先没动，请再说一遍。")
+        // Strict code-level whitelist & room-aggregation check before constructing any write ToolCall.
+        let allowedSet = Set(allowedFixtures)
+        var resolvedTargets = [String]()
+        var seen = Set<String>()
+        for raw in rawTargets {
+            if allowedSet.contains(raw) {
+                if seen.insert(raw).inserted {
+                    resolvedTargets.append(raw)
+                }
+                continue
             }
-            step = ToolCall(.homeOn, text: target)
-        case "turn_off":
-            guard (decoded.brightness ?? 0) == 0 else {
-                throw Problem.message("关灯指令没理顺，我先没动，请再说一遍。")
+            let expanded = ExecutionPolicy.resolveTargetNames(raw, allowedNames: allowedFixtures)
+            guard !expanded.isEmpty else {
+                throw Problem.message("家里还没绑定\(raw)，暂时控制不了。")
             }
-            step = ToolCall(.homeOff, text: target)
-        case "set_brightness":
-            guard let level = decoded.brightness, (0...100).contains(level) else {
-                throw Problem.message("亮度要在 0 到 100 之间。")
+            for item in expanded where seen.insert(item).inserted {
+                resolvedTargets.append(item)
             }
-            step = level == 0 ? ToolCall(.homeOff, text: target) : ToolCall(.homeBrightness, value: level, text: target)
-        case "dim":
-            let level = decoded.brightness ?? 30
-            guard (1...100).contains(level) else {
-                throw Problem.message("亮度要在 1 到 100 之间。")
-            }
-            step = ToolCall(.homeBrightness, value: level, text: target)
-        case "brighten":
-            let level = decoded.brightness ?? 80
-            guard (1...100).contains(level) else {
-                throw Problem.message("亮度要在 1 到 100 之间。")
-            }
-            step = ToolCall(.homeBrightness, value: level, text: target)
-        case "activate_scene":
-            guard (decoded.brightness ?? 0) == 0 else {
-                throw Problem.message("切换场景的指令没理顺，请再说一遍。")
-            }
-            step = ToolCall(.homeScene, text: target)
-        default:
-            throw Problem.message("这个家居动作我暂时还办不到。")
+        }
+        guard (1...maxQueryTargets).contains(resolvedTargets.count) else {
+            throw Problem.message("一次最多控制 \(maxQueryTargets) 台设备，请分次说。")
         }
 
-        guard step.valid, allowedHomeTools.contains(step.action) else {
-            throw Problem.message("刚才没太听明白具体怎么操作，麻烦再说一遍。")
+        if decoded.action == "activate_scene", resolvedTargets.count > 1 {
+            throw Problem.message("切换场景请单独说，不要和其他设备操作混在一起。")
         }
-        return step
+
+        var steps = [ToolCall]()
+        steps.reserveCapacity(resolvedTargets.count)
+        for target in resolvedTargets {
+            let step: ToolCall
+            switch decoded.action {
+            case "turn_on":
+                guard (decoded.brightness ?? 0) == 0 else {
+                    throw Problem.message("开灯指令没理顺，我先没动，请再说一遍。")
+                }
+                step = ToolCall(.homeOn, text: target)
+            case "turn_off":
+                guard (decoded.brightness ?? 0) == 0 else {
+                    throw Problem.message("关灯指令没理顺，我先没动，请再说一遍。")
+                }
+                step = ToolCall(.homeOff, text: target)
+            case "set_brightness":
+                guard let level = decoded.brightness, (0...100).contains(level) else {
+                    throw Problem.message("亮度要在 0 到 100 之间。")
+                }
+                step = level == 0 ? ToolCall(.homeOff, text: target) : ToolCall(.homeBrightness, value: level, text: target)
+            case "dim":
+                let level = decoded.brightness ?? 30
+                guard (1...100).contains(level) else {
+                    throw Problem.message("亮度要在 1 到 100 之间。")
+                }
+                step = ToolCall(.homeBrightness, value: level, text: target)
+            case "brighten":
+                let level = decoded.brightness ?? 80
+                guard (1...100).contains(level) else {
+                    throw Problem.message("亮度要在 1 到 100 之间。")
+                }
+                step = ToolCall(.homeBrightness, value: level, text: target)
+            case "activate_scene":
+                guard (decoded.brightness ?? 0) == 0 else {
+                    throw Problem.message("切换场景的指令没理顺，请再说一遍。")
+                }
+                step = ToolCall(.homeScene, text: target)
+            default:
+                throw Problem.message("这个家居动作我暂时还办不到。")
+            }
+            guard step.valid, allowedHomeTools.contains(step.action) else {
+                throw Problem.message("刚才没太听明白具体怎么操作，麻烦再说一遍。")
+            }
+            steps.append(step)
+        }
+        return steps
     }
 
     private static func parseMediaArguments(_ argumentsText: String) throws -> ToolCall {
@@ -1303,6 +1414,113 @@ extension CompatibleBrain: TextPlanner {
         return step
     }
 
+    private static func parseAssistantConfigArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        let allowedKeys: Set<String> = [
+            "action", "name", "title", "value", "device", "enabled", "items",
+            "user_title", "assistant_name", "style", "custom_trait",
+            "member_name", "role", "bind_current_device",
+            "room", "device_name", "device_names", "alias_mode",
+            "confirmation_mode", "wake_word_enabled", "wake_words",
+            "routine_name", "triggers", "routine_actions", "description"
+        ]
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["action"] is String,
+              Set(rawObject.keys).isSubset(of: allowedKeys),
+              let decoded = try? JSONDecoder().decode(AssistantConfigArguments.self, from: argumentsData),
+              let action = AssistantConfigAction(rawValue: decoded.action) else {
+            throw Problem.message("没太听明白要修改哪项设置，麻烦再说一遍。")
+        }
+
+        func cleanOpt(_ raw: String?, maxLen: Int = 80) throws -> String? {
+            guard let raw else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            guard trimmed.count <= maxLen, !containsIllegalControlCharacter(trimmed) else {
+                throw Problem.message("设置内容格式不太对，麻烦再说一遍。")
+            }
+            return trimmed
+        }
+
+        func cleanList(_ raw: [String]?, maxItems: Int = 12, maxLen: Int = 40) throws -> [String]? {
+            guard let raw else { return nil }
+            var out = [String]()
+            for item in raw.prefix(maxItems) {
+                if let c = try cleanOpt(item, maxLen: maxLen), !out.contains(c) {
+                    out.append(c)
+                }
+            }
+            return out.isEmpty ? nil : out
+        }
+
+        let resolvedUserTitle = decoded.user_title ?? (action == .setPersona ? decoded.title : nil)
+        let resolvedAssistantName = decoded.assistant_name ?? (action == .setPersona ? decoded.name : nil)
+        let resolvedStyle = decoded.style ?? (action == .setPersona ? decoded.value : nil)
+        let resolvedMemberName = decoded.member_name ?? (action == .manageMember ? decoded.name : nil)
+        let resolvedRole = decoded.role ?? (action == .manageMember ? decoded.value : nil)
+        let resolvedBindCurrent = decoded.bind_current_device ?? (action == .manageMember ? decoded.enabled : nil)
+        let resolvedDeviceName = decoded.device_name ?? (action == .bindRoomAlias ? (decoded.device ?? decoded.name) : nil)
+        let resolvedDeviceNames = decoded.device_names ?? (action == .bindRoomAlias ? decoded.items : nil)
+        let resolvedConfirmMode = decoded.confirmation_mode ?? (action == .setPolicy ? decoded.value : nil)
+        let resolvedWakeEnabled = decoded.wake_word_enabled ?? (action == .setPolicy ? decoded.enabled : nil)
+        let resolvedWakeWords = decoded.wake_words ?? (action == .setPolicy ? decoded.items : nil)
+        let resolvedRoutineName = decoded.routine_name ?? (action == .saveRoutine ? decoded.name : nil)
+        let resolvedDescription = decoded.description ?? (action == .saveRoutine ? decoded.value : nil)
+
+        let payload = AssistantConfigPayload(
+            action: action,
+            userTitle: try cleanOpt(resolvedUserTitle, maxLen: AssistantPersona.maxUserTitleLength),
+            assistantName: try cleanOpt(resolvedAssistantName, maxLen: AssistantPersona.maxNameLength),
+            style: try cleanOpt(resolvedStyle, maxLen: 24),
+            customTrait: try cleanOpt(decoded.custom_trait, maxLen: AssistantPersona.maxCustomTraitLength),
+            memberName: try cleanOpt(resolvedMemberName, maxLen: 24),
+            role: try cleanOpt(resolvedRole, maxLen: 24),
+            bindCurrentDevice: resolvedBindCurrent,
+            room: try cleanOpt(decoded.room, maxLen: 24),
+            deviceName: try cleanOpt(resolvedDeviceName, maxLen: 40),
+            deviceNames: try cleanList(resolvedDeviceNames, maxItems: 12, maxLen: 40),
+            aliasMode: try cleanOpt(decoded.alias_mode, maxLen: 16),
+            confirmationMode: try cleanOpt(resolvedConfirmMode, maxLen: 24),
+            wakeWordEnabled: resolvedWakeEnabled,
+            wakeWords: try cleanList(resolvedWakeWords, maxItems: 8, maxLen: 24),
+            routineName: try cleanOpt(resolvedRoutineName, maxLen: 32),
+            triggers: try cleanList(decoded.triggers, maxItems: 8, maxLen: 24),
+            routineActions: decoded.routine_actions,
+            description: try cleanOpt(resolvedDescription, maxLen: 120)
+        )
+
+        switch action {
+        case .setPersona:
+            guard payload.userTitle != nil || payload.assistantName != nil || payload.style != nil || payload.customTrait != nil else {
+                throw Problem.message("请告诉我要修改什么称呼、名字或说话风格。")
+            }
+        case .manageMember:
+            guard payload.memberName != nil || payload.bindCurrentDevice == true else {
+                throw Problem.message("请告诉我要设置哪位家庭成员。")
+            }
+        case .bindRoomAlias:
+            guard payload.room != nil, payload.deviceName != nil || !(payload.deviceNames?.isEmpty ?? true) else {
+                throw Problem.message("请告诉我要把哪台设备归到哪个房间。")
+            }
+        case .setPolicy:
+            guard payload.confirmationMode != nil || payload.wakeWordEnabled != nil || !(payload.wakeWords?.isEmpty ?? true) else {
+                throw Problem.message("请告诉我要修改确认模式还是唤醒词配置。")
+            }
+        case .saveRoutine:
+            guard payload.routineName != nil,
+                  !(payload.routineActions?.isEmpty ?? true) || payload.description != nil else {
+                throw Problem.message("请告诉我要保存的情景名称和具体动作。")
+            }
+        }
+
+        let encoded = try payload.encodedText()
+        let step = ToolCall(.assistantConfig, text: encoded, scope: action.rawValue)
+        guard step.valid, allowedAssistantConfigTools.contains(step.action) else {
+            throw Problem.message("设置参数没理顺，麻烦再说一遍。")
+        }
+        return step
+    }
+
     private static func normalizedFixtures(_ fixtures: [String]?) throws -> [String]? {
         guard let fixtures, !fixtures.isEmpty else { return nil }
         var seen = Set<String>()
@@ -1435,5 +1653,12 @@ extension CompatibleBrain: TextPlanner {
         default:
             return "好的。"
         }
+    }
+
+    private static func defaultAssistantConfigReply(for step: ToolCall) -> String {
+        guard let scope = step.scope, let action = AssistantConfigAction(rawValue: scope) else {
+            return "好的，我来调整一下设置。"
+        }
+        return "好的，我来\(action.label)。"
     }
 }

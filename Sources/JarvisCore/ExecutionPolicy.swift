@@ -226,6 +226,217 @@ public enum ExecutionPolicy {
         return nil
     }
 
+    private static let bedroomRoomKeywords = ["卧室", "主卧", "房间"]
+    private static let dressingRoomKeywords = ["小房间", "衣帽间"]
+    private static let wholeHomeTargetPhrases: Set<String> = [
+        "全屋", "全屋灯", "全屋的灯", "全屋所有灯", "全屋全部灯",
+        "所有灯", "全部灯", "全部的灯", "所有的灯",
+        "家里灯", "家里的灯", "家里所有灯", "家里全部灯", "家里所有的灯", "家里全部的灯",
+        "所有开关", "全部开关", "全屋开关", "全部设备", "所有设备"
+    ]
+
+    /// Resolves a single target, room generic phrase (e.g. "卧室"/"卧室灯"/"房间"/"房间灯"/"客厅灯"),
+    /// whole-home phrase ("全屋"/"所有灯"), or exclusion phrase ("除了客厅以外的所有灯") into one or more
+    /// concrete whitelisted `HomeBinding` targets, preserving original ordering and deduplicating by entity ID.
+    /// Never invents or guesses unbound devices.
+    public static func resolveTargets(
+        _ rawName: String,
+        in bindings: [HomeBinding],
+        rooms: [RoomLighting: String] = [:],
+        catalog: HomeCatalog? = nil,
+        roomAliases: [String: [String]] = [:]
+    ) -> [HomeBinding] {
+        let cleaned = rawName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "「", with: "")
+            .replacingOccurrences(of: "」", with: "")
+        guard !cleaned.isEmpty else { return [] }
+
+        let compact = cleaned.filter { !$0.isWhitespace }
+        let fixtures = bindings.filter { !$0.isScene && $0.phoneName == nil }
+
+        // 1. Exclusion expression: e.g. "除了客厅以外的所有灯", "除了客厅外的所有灯", "除客厅以外的灯"
+        if let excludedSubject = extractExclusionSubject(from: compact) {
+            let excludedTargets = resolveTargets(
+                excludedSubject,
+                in: fixtures,
+                rooms: rooms,
+                catalog: catalog,
+                roomAliases: roomAliases
+            )
+            // Require the excluded subject itself to be a valid known target/room so we never accidentally
+            // wipe out all lights on an unintelligible phrase.
+            guard !excludedTargets.isEmpty else { return [] }
+            let excludedEntities = Set(excludedTargets.map(\.entity))
+            return fixtures.filter { !excludedEntities.contains($0.entity) }
+        }
+
+        // 2. Whole-home expression: e.g. "全屋", "所有灯", "家里的灯"
+        if wholeHomeTargetPhrases.contains(compact) {
+            return fixtures
+        }
+
+        // 3. Exact single-device match takes highest priority (so "房间开关左键" never over-expands to the whole bedroom).
+        if let exact = bindings.first(where: { $0.name == cleaned }) {
+            return [exact]
+        }
+
+        // 4. Multi-light room aggregation (bedroom / dressing / custom room alias / HA area / name prefix).
+        let aggregated = aggregateRoomFixtures(
+            compact: compact,
+            fixtures: fixtures,
+            rooms: rooms,
+            catalog: catalog,
+            roomAliases: roomAliases
+        )
+        if !aggregated.isEmpty {
+            return aggregated
+        }
+
+        // 5. Single-device fallback (tolerates "的" particle like "客厅的灯" -> "客厅灯").
+        if let single = resolveBinding(cleaned, in: bindings, rooms: rooms) {
+            return [single]
+        }
+        return []
+    }
+
+    /// Resolves a model-supplied target string against a plain string whitelist (`allowedFixtures`)
+    /// used inside `CompatiblePlanning` before full `HomeBinding` dispatch.
+    public static func resolveTargetNames(_ rawName: String, allowedNames: [String]) -> [String] {
+        let cleaned = rawName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "「", with: "")
+            .replacingOccurrences(of: "」", with: "")
+        guard !cleaned.isEmpty else { return [] }
+
+        if allowedNames.contains(cleaned) {
+            return [cleaned]
+        }
+
+        let syntheticBindings = allowedNames.enumerated().map { idx, name -> HomeBinding in
+            let isLikelyScene = name.hasSuffix("模式") || name.hasSuffix("场景")
+            return HomeBinding(name: name, entity: (isLikelyScene ? "scene.item_" : "light.fixture_") + "\(idx)")
+        }
+        let resolved = resolveTargets(cleaned, in: syntheticBindings)
+        return resolved.map(\.name)
+    }
+
+    private static func extractExclusionSubject(from compact: String) -> String? {
+        let pattern = #"^(?:除了?|除掉)(.+?)(?:以外|之外|外)?(?:的)?(?:所有|全部|其他|其余|剩下|其余的|其他的)?(?:的)?(?:灯具|灯|开关|设备)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: compact, range: NSRange(compact.startIndex..<compact.endIndex, in: compact)),
+              let range = Range(match.range(at: 1), in: compact) else {
+            return nil
+        }
+        let subject = String(compact[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return subject.isEmpty ? nil : subject
+    }
+
+    private static func aggregateRoomFixtures(
+        compact: String,
+        fixtures: [HomeBinding],
+        rooms: [RoomLighting: String],
+        catalog: HomeCatalog?,
+        roomAliases: [String: [String]]
+    ) -> [HomeBinding] {
+        guard !fixtures.isEmpty else { return [] }
+
+        let bedroomAliases: Set<String> = [
+            "卧室", "卧室灯", "卧室的灯", "卧室里的灯", "卧室里面的灯", "卧室所有灯", "卧室全部灯", "卧室主灯",
+            "主卧", "主卧灯", "主卧的灯", "主卧里的灯", "主卧所有灯", "主卧全部灯", "主卧主灯",
+            "房间", "房间灯", "房间的灯", "房间里的灯", "房间里面的灯", "房间所有灯", "房间全部灯", "房间开关"
+        ]
+        let dressingAliases: Set<String> = [
+            "小房间", "小房间灯", "小房间的灯", "小房间里的灯", "小房间所有灯", "小房间全部灯",
+            "衣帽间", "衣帽间灯", "衣帽间的灯", "衣帽间里的灯", "衣帽间所有灯", "衣帽间全部灯", "衣帽间主灯"
+        ]
+
+        var matchedEntities = Set<String>()
+
+        func includeCustomAliases(for roomKey: String) {
+            let canonical = RoomAliasStore.canonicalRoomKey(roomKey)
+            guard !canonical.isEmpty, let aliasNames = roomAliases[canonical], !aliasNames.isEmpty else { return }
+            let nameSet = Set(aliasNames)
+            for item in fixtures where nameSet.contains(item.name) {
+                matchedEntities.insert(item.entity)
+            }
+        }
+
+        func includeSiblingSwitchCircuits(for anchor: HomeBinding) {
+            for suffix in ["左键", "右键", "中键", "左路", "右路", "中路", "1", "2", "3"] where anchor.name.hasSuffix(suffix) {
+                let base = String(anchor.name.dropLast(suffix.count))
+                guard base.count >= 2 else { continue }
+                for item in fixtures where item.name.hasPrefix(base) {
+                    matchedEntities.insert(item.entity)
+                }
+                break
+            }
+        }
+
+        func includeCatalogArea(matching keywords: [String], excluding: [String] = []) {
+            guard let catalog else { return }
+            let fixtureByEntity = Dictionary(uniqueKeysWithValues: fixtures.map { ($0.entity, $0) })
+            for device in catalog.devices {
+                let area = device.area.filter { !$0.isWhitespace }
+                guard !area.isEmpty else { continue }
+                if excluding.contains(where: { area.contains($0) }) { continue }
+                if keywords.contains(where: { area.contains($0) }) {
+                    for control in device.controls where fixtureByEntity[control.entity] != nil {
+                        matchedEntities.insert(control.entity)
+                    }
+                }
+            }
+        }
+
+        if bedroomAliases.contains(compact) {
+            if let id = rooms[.bedroom], !id.isEmpty,
+               let anchor = fixtures.first(where: { $0.entity == id }) {
+                matchedEntities.insert(anchor.entity)
+                includeSiblingSwitchCircuits(for: anchor)
+            }
+            includeCustomAliases(for: "卧室")
+            includeCatalogArea(matching: bedroomRoomKeywords, excluding: dressingRoomKeywords)
+            for item in fixtures {
+                let name = item.name.filter { !$0.isWhitespace }
+                if dressingRoomKeywords.contains(where: { name.contains($0) }) { continue }
+                if bedroomRoomKeywords.contains(where: { name.contains($0) }) {
+                    matchedEntities.insert(item.entity)
+                }
+            }
+            return fixtures.filter { matchedEntities.contains($0.entity) }
+        }
+
+        if dressingAliases.contains(compact) {
+            if let id = rooms[.dressing], !id.isEmpty,
+               let anchor = fixtures.first(where: { $0.entity == id }) {
+                matchedEntities.insert(anchor.entity)
+                includeSiblingSwitchCircuits(for: anchor)
+            }
+            includeCustomAliases(for: "衣帽间")
+            includeCatalogArea(matching: dressingRoomKeywords)
+            for item in fixtures {
+                let name = item.name.filter { !$0.isWhitespace }
+                if dressingRoomKeywords.contains(where: { name.contains($0) }) {
+                    matchedEntities.insert(item.entity)
+                }
+            }
+            return fixtures.filter { matchedEntities.contains($0.entity) }
+        }
+
+        // General room aggregation (e.g. "客厅", "客厅灯", "客厅所有灯", "厨房", "过道", "卫生间", "阳台", "书房", "玄关", "餐厅").
+        let roomKey = RoomAliasStore.canonicalRoomKey(compact)
+        guard roomKey.count >= 2 else { return [] }
+        includeCustomAliases(for: roomKey)
+        includeCatalogArea(matching: [roomKey])
+        for item in fixtures {
+            let name = item.name.filter { !$0.isWhitespace }
+            if name == roomKey || name.hasPrefix(roomKey) {
+                matchedEntities.insert(item.entity)
+            }
+        }
+        return fixtures.filter { matchedEntities.contains($0.entity) }
+    }
+
     /// Returns true if the bound device is a sensitive non-lighting control (e.g., lock, breaker, alarm).
     public static func isSensitiveDevice(_ device: HomeBinding, rooms: [RoomLighting: String] = [:]) -> Bool {
         if device.isScene { return false }
@@ -249,7 +460,9 @@ public enum ExecutionPolicy {
         desktopEnabled: Bool = false,
         confirmationMode: ExecutionConfirmationMode = .defaultMode,
         restrictToBoundTargets: Bool = false,
-        memberRole: FamilyRole = .owner
+        memberRole: FamilyRole = .owner,
+        catalog: HomeCatalog? = nil,
+        roomAliases: [String: [String]] = [:]
     ) -> ExecutionDecision {
         guard !steps.isEmpty else {
             return .allow(risk: .readOnly, resolvedHome: [])
@@ -311,7 +524,14 @@ public enum ExecutionPolicy {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .replacingOccurrences(of: "「", with: "")
                     .replacingOccurrences(of: "」", with: "")
-                guard let device = resolveBinding(rawTarget, in: allowedPool, rooms: rooms) else {
+                let matchedDevices = resolveTargets(
+                    rawTarget,
+                    in: allowedPool,
+                    rooms: rooms,
+                    catalog: catalog,
+                    roomAliases: roomAliases
+                )
+                guard !matchedDevices.isEmpty else {
                     let label = rawTarget.isEmpty ? "这台设备" : rawTarget
                     if restrictToBoundTargets {
                         return .deny(message: "还没绑定\(label)，暂时没法控制它。")
@@ -319,20 +539,24 @@ public enum ExecutionPolicy {
                         return .deny(message: "家里没找到\(label)，暂时没法控制它。")
                     }
                 }
-                let normalizedCall = ToolCall(step.action, value: step.value, text: device.name)
-                let description: String
-                do {
-                    description = try device.describe(normalizedCall)
-                } catch {
-                    return .deny(message: error.localizedDescription)
+                var seenInStep = Set<String>()
+                for device in matchedDevices {
+                    guard seenInStep.insert(device.entity).inserted else { continue }
+                    let normalizedCall = ToolCall(step.action, value: step.value, text: device.name)
+                    let description: String
+                    do {
+                        description = try device.describe(normalizedCall)
+                    } catch {
+                        return .deny(message: error.localizedDescription)
+                    }
+                    let display = displayNames[device.name] ?? device.name
+                    resolved.append(HomeResolvedStep(
+                        call: normalizedCall,
+                        device: device,
+                        displayName: display,
+                        description: description
+                    ))
                 }
-                let display = displayNames[device.name] ?? device.name
-                resolved.append(HomeResolvedStep(
-                    call: normalizedCall,
-                    device: device,
-                    displayName: display,
-                    description: description
-                ))
             }
 
             let writeSteps = resolved.filter { $0.call.action != .homeStatus }
@@ -400,6 +624,23 @@ public enum ExecutionPolicy {
             }
             let isReadOnly = [.familyTimerList, .familyListRead, .familyBriefing].contains(only.action)
             return .allow(risk: isReadOnly ? .readOnly : .lowRisk, resolvedHome: [])
+        }
+
+        // 3c. Conversational assistant configuration (`assistant_config`):
+        //     Strictly enforce role-based guardrails: `child` and `guest` are always denied;
+        //     `set_policy` and `manage_member` require `.owner`.
+        if steps.allSatisfy({ $0.action.isAssistantConfig }) {
+            guard steps.count == 1, let only = steps.first,
+                  let payload = try? AssistantConfigPayload.decode(from: only.text) else {
+                return .deny(message: "修改助手配置请一次说清楚一项。")
+            }
+            if memberRole.isRestricted {
+                return .deny(message: FamilyRole.restrictedActionPrompt)
+            }
+            if payload.action.requiresOwnerRole && memberRole != .owner {
+                return .deny(message: "安全策略、唤醒配置和成员权限只有家长主人可以修改哦。")
+            }
+            return .allow(risk: .lowRisk, resolvedHome: [])
         }
 
         // 4. Read-only Mac system health query and NAS/local library search (no confirmation required).

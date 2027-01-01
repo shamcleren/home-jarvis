@@ -19,6 +19,13 @@ private actor FastPathHAMeter {
             return (Data("[]".utf8), 200)
         }
         gets.append(path)
+        if path == "/api/states" {
+            let list: [[String: Any]] = states.map { entity, state in
+                ["entity_id": entity, "state": state, "attributes": [:] as [String: Any]]
+            }
+            let body = try JSONSerialization.data(withJSONObject: list)
+            return (body, 200)
+        }
         guard path.hasPrefix("/api/states/") else { return (Data(), 404) }
         let entity = String(path.dropFirst("/api/states/".count))
         let state = states[entity] ?? "unavailable"
@@ -165,7 +172,7 @@ private actor FastPathCallCounter {
         #expect(r1.answer == "客厅灯开着呢。厨房灯现在是关着的。")
         #expect(controller.lastTurnUsedFastPath)
         #expect(await llmCalls.count == 0)
-        #expect(Set(await ha.gets) == Set(["/api/states/light.living", "/api/states/switch.kitchen"]))
+        #expect(await ha.gets == ["/api/states"])
         #expect(await ha.posts.isEmpty)
 
         // 2. Pure media and audio controls bypass LLM completely.

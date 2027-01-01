@@ -53,6 +53,8 @@ public enum Tool: String, Codable, CaseIterable, Sendable {
         ].contains(self)
     }
     public var isFamilyScene: Bool { self == .familySceneRun }
+    case assistantConfig
+    public var isAssistantConfig: Bool { self == .assistantConfig }
     case macAction, openApp, inspect, click, type, enter, tencentSearch, tencentPlay, orcaMessage
 
     public var media: Bool {
@@ -83,7 +85,8 @@ public struct ToolCall: Codable, Equatable, Sendable {
     }
 
     var valid: Bool {
-        guard text.count <= 200, !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
+        let maxTextLength = action == .assistantConfig ? 600 : 200
+        guard text.count <= maxTextLength, !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
         if let scope, scope.count > 40 || scope.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) { return false }
         switch action {
         case .homeBrightness: return !text.isEmpty && (1...100).contains(value)
@@ -99,6 +102,11 @@ public struct ToolCall: Codable, Equatable, Sendable {
         case .familyTimerCancel: return value == 0
         case .familyListAdd, .familyListComplete, .familyListRemove, .familySceneRun:
             return value == 0 && !text.trimmingCharacters(in: .whitespaces).isEmpty
+        case .assistantConfig:
+            guard value == 0, !text.isEmpty,
+                  let scope, AssistantConfigAction(rawValue: scope) != nil,
+                  let payload = try? AssistantConfigPayload.decode(from: text) else { return false }
+            return payload.action.rawValue == scope
         case .macAction: return value == 0 && MacAction(rawValue:text) != nil
         case .seek: return text.isEmpty && (-3600...3600).contains(value) && value != 0
         case .systemVolume: return text.isEmpty && (0...100).contains(value)
@@ -121,7 +129,9 @@ public struct Plan: Codable, Sendable {
 
     // Validate the entire plan before the first side effect. A GUI proposal pauses execution.
     public func checked(mediaOnly: Bool, desktop: Bool) throws -> Self {
-        guard steps.count <= 6, (1...180).contains(reply.count),
+        let allHousehold = !steps.isEmpty && steps.allSatisfy({ $0.action.household })
+        let stepCap = allHousehold ? HomeHub.maxBatchQueryTargets : 6
+        guard steps.count <= stepCap, (1...180).contains(reply.count),
               !reply.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               steps.allSatisfy(\.valid) else { throw Problem.message("刚才没能理顺这个操作，麻烦再说一遍。") }
         if mediaOnly && steps.contains(where: { !$0.action.media }) {
@@ -135,6 +145,9 @@ public struct Plan: Codable, Sendable {
         }
         if steps.contains(where: { $0.action.isFamilyUtility || $0.action.isFamilyScene }), steps.count > 1 {
             throw Problem.message("提醒、清单、家庭简报或复合情景请单独说。")
+        }
+        if steps.contains(where: { $0.action.isAssistantConfig }), steps.count > 1 {
+            throw Problem.message("修改助手配置请一次说一条。")
         }
         if steps.contains(where: { $0.action.household }), steps.count > 1 {
             let queries = steps.allSatisfy { $0.action == .homeStatus }

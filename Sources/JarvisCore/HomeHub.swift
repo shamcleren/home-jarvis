@@ -18,7 +18,7 @@ public struct HomeBinding: Equatable, Sendable {
         var result = [Self]()
         for line in lines.split(whereSeparator:\.isNewline) {
             let pair = line.components(separatedBy:"=").map { $0.trimmingCharacters(in:.whitespaces) }
-            guard result.count < 24, pair.count == 2, (1...32).contains(pair[0].count),
+            guard result.count < 32, pair.count == 2, (1...32).contains(pair[0].count),
                   pair[0].allSatisfy({$0.isLetter || $0.isNumber || " -_".contains($0)}),
                   !result.contains(where:{$0.name == pair[0]}),
                   validID(pair[1]) ||
@@ -372,15 +372,84 @@ extension HomeHub {
 }
 
 extension HomeHub {
-    /// Independent reads overlap but the response follows the user's original ordering.
-    public func readStatuses(_ devices:[HomeBinding]) async throws -> [String] {
-        guard devices.count <= 6 else { throw Problem.message("一次最多查询六个目标") }
-        return try await withThrowingTaskGroup(of:(Int,String).self) { group in
-            for (index,item) in devices.enumerated() {
-                group.addTask { (index,try await self.check(item)) }
+    /// Maximum number of devices queried in a single batch read.
+    public static let maxBatchQueryTargets = 32
+
+    private func formatState(_ device: HomeBinding, status: State, stateByID: [String: State]?) async throws -> String {
+        if status.state == "unavailable" {
+            throw Problem.message("「" + device.name + "」在 Home Assistant 中不可用，请检查供电和米家在线状态。")
+        }
+        if !device.isScene && status.state == "unknown" {
+            throw Problem.message("「" + device.name + "」还没有上报开关状态，请稍后再试。")
+        }
+        if device.isScene { return "已找到场景「" + device.name + "」" }
+        if device.isSwitch, let members = status.attributes?.entity_id {
+            guard (1...32).contains(members.count), Set(members).count == members.count,
+                  members.allSatisfy({ $0.hasPrefix("switch.") && $0 != device.entity && HomeBinding.validID($0) })
+            else { throw Problem.message("无法核对开关组成员") }
+            var on = 0
+            for member in members {
+                let item: State
+                if let cached = stateByID?[member] {
+                    if cached.state == "unavailable" {
+                        throw Problem.message("「" + device.name + "」在 Home Assistant 中不可用，请检查供电和米家在线状态。")
+                    }
+                    item = cached
+                } else {
+                    item = try await state(HomeBinding(name: device.name, entity: member))
+                }
+                guard item.attributes?.entity_id == nil, ["on", "off"].contains(item.state)
+                else { throw Problem.message("开关组内有无法核对的线路") }
+                if item.state == "on" { on += 1 }
             }
-            var result = Array(repeating:"",count:devices.count)
-            for try await (index,value) in group { result[index] = value }
+            return "\(device.name)共 \(members.count) 路，\(on) 路开，\(members.count - on) 路关"
+        }
+        guard ["on", "off"].contains(status.state) else { throw Problem.message("开关状态未知") }
+        return device.name + (status.state == "on" ? "已开" + (status.brightness.map { "，亮度 \($0)%" } ?? "") : "已关")
+    }
+
+    /// Reads statuses for up to 32 devices while preserving original ordering.
+    /// For 2+ devices, uses a single `GET /api/states` call (~40 ms) instead of N sequential/parallel per-entity requests.
+    public func readStatuses(_ devices: [HomeBinding]) async throws -> [String] {
+        guard !devices.isEmpty else { return [] }
+        guard devices.count <= Self.maxBatchQueryTargets else {
+            throw Problem.message("一次最多查询 \(Self.maxBatchQueryTargets) 个目标")
+        }
+        if devices.count == 1, let only = devices.first {
+            return [try await check(only)]
+        }
+
+        for device in devices {
+            guard device.phoneName == nil else {
+                throw Problem.message("手机场景请在 iPhone 快捷指令中检查")
+            }
+        }
+
+        // Single bulk GET /api/states (~40ms) for 2..32 targets.
+        if let data = try? await request("states"),
+           let states = try? JSONDecoder().decode([State].self, from: data) {
+            let stateByID = Dictionary(uniqueKeysWithValues: states.map { ($0.entity_id, $0) })
+            var results = [String]()
+            results.reserveCapacity(devices.count)
+            for device in devices {
+                guard let status = stateByID[device.entity] else {
+                    throw Problem.message("无法核对「" + device.name + "」的状态")
+                }
+                results.append(try await formatState(device, status: status, stateByID: stateByID))
+            }
+            return results
+        }
+
+        // Graceful fallback for narrow per-entity mock transports on small batches (<= 6).
+        guard devices.count <= 6 else {
+            throw Problem.message("Home Assistant 批量状态读取失败，请核对服务器地址和权限")
+        }
+        return try await withThrowingTaskGroup(of: (Int, String).self) { group in
+            for (index, item) in devices.enumerated() {
+                group.addTask { (index, try await self.check(item)) }
+            }
+            var result = Array(repeating: "", count: devices.count)
+            for try await (index, value) in group { result[index] = value }
             return result
         }
     }
@@ -405,5 +474,63 @@ extension HomeHub {
             ))
         }
         return (queryable.count, active)
+    }
+
+    /// Formats a compact, single-line real-time household lighting snapshot for LLM user-turn context injection.
+    public static func formatLiveSnapshotLine(total: Int, active: [HomeDeviceSnapshotItem]) -> String? {
+        guard total > 0 else { return nil }
+        if active.isEmpty {
+            return "实时状态：当前无亮着的灯，其余 \(total) 台已绑定设备均关"
+        }
+        let labels = active.map { item -> String in
+            if let brightness = item.brightness {
+                return "\(item.name)(\(brightness)%)"
+            }
+            return item.name
+        }
+        let joined = labels.joined(separator: "、")
+        if active.count >= total {
+            return "实时状态：当前全部 \(total) 台设备均亮着【\(joined)】"
+        }
+        return "实时状态：当前亮着【\(joined)】，其余已绑定灯均关"
+    }
+
+    /// Fetches a real-time one-line household snapshot with a strict timeout budget (default 250 ms).
+    /// Failures or timeouts silently return `nil` so conversation latency is never degraded.
+    public func fetchLiveSnapshotLine(for devices: [HomeBinding], timeoutMs: Int = 250) async -> String? {
+        let queryable = devices.filter { !$0.isScene && $0.phoneName == nil }
+        guard !queryable.isEmpty else { return nil }
+        let budget = max(10, timeoutMs)
+        return await withTaskGroup(of: String?.self) { group in
+            group.addTask {
+                guard let data = try? await self.request("states"),
+                      let states = try? JSONDecoder().decode([State].self, from: data) else {
+                    return nil
+                }
+                let stateByID = Dictionary(uniqueKeysWithValues: states.map { ($0.entity_id, $0) })
+                var observed = 0
+                var active = [HomeDeviceSnapshotItem]()
+                for device in queryable {
+                    guard let item = stateByID[device.entity], ["on", "off"].contains(item.state) else { continue }
+                    observed += 1
+                    if item.state == "on" {
+                        active.append(HomeDeviceSnapshotItem(
+                            name: device.name,
+                            isOn: true,
+                            brightness: item.brightness
+                        ))
+                    }
+                }
+                guard observed > 0 else { return nil }
+                return Self.formatLiveSnapshotLine(total: observed, active: active)
+            }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(budget))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
     }
 }
