@@ -261,6 +261,28 @@ final class LocalVoicePipeline {
     private var appleASRContinuation: AsyncThrowingStream<Data, Error>.Continuation?
     private var appleASRTask: Task<Utterance, Error>?
 
+    // isReady also accepts configuration errors so the phone can receive an explanation.
+    // Describe the selected providers separately without probing either service.
+    enum Source {
+        case apple, loopback, lan, external, unconfigured
+
+        static func service(_ endpoint: SpeechServiceEndpoint?) -> Self {
+            if endpoint?.isLoopback == true { return .loopback }
+            if endpoint?.isLAN == true { return .lan }
+            return .external
+        }
+    }
+
+    var asrSource: Source {
+        if asrMode == .appleOnDevice { return .apple }
+        return externalASR == nil ? .unconfigured : .service(asrEndpoint)
+    }
+
+    var ttsSource: Source {
+        if ttsMode == .appleSystem { return .apple }
+        return externalTTS == nil ? .unconfigured : .service(ttsEndpoint)
+    }
+
     var isReady: Bool {
         let asrReady = asrMode == .appleOnDevice || externalASR != nil || asrConfigError != nil
         let ttsReady = ttsMode == .appleSystem || externalTTS != nil || ttsConfigError != nil

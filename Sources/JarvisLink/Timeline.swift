@@ -147,64 +147,108 @@ public struct Timeline: Sendable {
 
 public struct ConversationList: View {
     private let history: Timeline
+    @State private var followLatest = true
     public init(_ history: Timeline) { self.history = history }
 
     public var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing:16) {
-                    ForEach(history.turns) { item in
-                        VStack(alignment:.leading,spacing:10) {
-                            HStack {
-                                Text("我").bold()
-                                Spacer()
-                                Text(item.time,style:.time).monospacedDigit()
-                            }.font(.caption).foregroundStyle(.secondary)
-                            Text(item.request).font(.body.weight(.medium)).textSelection(.enabled)
-                            if !item.actions.isEmpty || item.stage != nil {
-                                VStack(alignment:.leading,spacing:7) {
-                                    ForEach(item.actions.indices,id:\.self) { index in
-                                        Label(item.actions[index],systemImage:"checkmark.circle")
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    if let stage = item.stage {
-                                        HStack(spacing:7) {
-                                            JarvisSignal(item.activity).frame(width:72,height:28)
-                                            Text(stage).fontWeight(.medium)
-                                        }
-                                    }
-                                }.font(.callout)
-                                .padding(.horizontal,12).padding(.vertical,9)
-                                .frame(maxWidth:.infinity,alignment:.leading)
-                                .background(.quaternary.opacity(0.65),in:RoundedRectangle(cornerRadius:10))
-                            }
-                            if let answer = item.answer {
-                                HStack(spacing:6) {
-                                    Label("Jarvis",systemImage:"waveform").bold().foregroundStyle(.mint)
-                                    Spacer()
-                                    Text(item.pending ? "待确认" : item.warning ? "已停止" : "已回复")
-                                        .foregroundStyle(item.warning || item.pending ? Color.orange : Color.secondary)
-                                }.font(.caption)
-                                Text(answer).textSelection(.enabled)
-                                if item.provider != nil || item.usage != nil || item.confidence != nil {
-                                    DisclosureGroup("详情") {
-                                        VStack(alignment:.leading,spacing:4) {
-                                            if let provider = item.provider { Text(provider) }
-                                            if let confidence = item.confidence { Text(confidence) }
-                                            if let usage = item.usage { Text("云端用量 · " + usage) }
-                                        }.frame(maxWidth:.infinity,alignment:.leading)
-                                    }.font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }.frame(maxWidth:.infinity,alignment:.leading)
-                        .padding(14).background(.background.opacity(0.62),in:RoundedRectangle(cornerRadius:16))
-                        .overlay(RoundedRectangle(cornerRadius:16).stroke(.quaternary))
-                    }
-                    Color.clear.frame(height:1).id("end")
-                }.padding(.horizontal,14).padding(.top,8)
+                LazyVStack(spacing: 12) {
+                    ForEach(history.turns) { ConversationTurn(item: $0) }
+                    Color.clear.frame(height: 1).id("end")
+                }.padding(.horizontal, 16).padding(.top, 12)
             }.scrollDismissesKeyboard(.interactively)
-            .onChange(of:history.revision,initial:true) { proxy.scrollTo("end",anchor:.bottom) }
+            #if os(macOS)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            // Ignore initial idle layout and content changes during a streamed answer.
+            .onScrollPhaseChange { previous, phase, context in
+                if phase == .interacting { followLatest = false }
+                if phase == .idle && (previous == .interacting || previous == .decelerating) {
+                    let geometry = context.geometry
+                    followLatest = geometry.visibleRect.maxY >= geometry.contentSize.height - 24
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !followLatest && !history.turns.isEmpty {
+                    Button {
+                        followLatest = true
+                        proxy.scrollTo("end", anchor: .bottom)
+                    } label: {
+                        Label("回到最新", systemImage: "arrow.down")
+                    }.buttonStyle(.bordered).controlSize(.small).padding(12)
+                }
+            }
+            #endif
+            .onChange(of: history.revision, initial: true) {
+                if history.turns.isEmpty { followLatest = true }
+                else if followLatest { proxy.scrollTo("end", anchor: .bottom) }
+            }
         }
+    }
+}
+
+private struct ConversationTurn: View {
+    let item: Timeline.Turn
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Label("我", systemImage: "person.fill").font(.caption.bold()).foregroundStyle(.secondary).fixedSize()
+                Text(item.request).font(.body.weight(.medium)).textSelection(.enabled)
+                Spacer(minLength: 0)
+                Text(item.time, style: .time).monospacedDigit().font(.caption)
+                    .foregroundStyle(.secondary).fixedSize()
+            }
+            if !item.actions.isEmpty || item.stage != nil {
+                events
+            }
+            if let answer = item.answer {
+                Divider()
+                HStack(spacing: 8) {
+                    Label { Text("Jarvis").fontWeight(.semibold) } icon: {
+                        Image(systemName: "waveform").foregroundStyle(.tint)
+                    }
+                    if item.pending || item.warning {
+                        Label(item.pending ? "待确认" : "请注意", systemImage: item.pending ? "clock" : "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
+                }.font(.callout)
+                Text(answer).lineSpacing(3).textSelection(.enabled)
+                if item.provider != nil || item.usage != nil || item.confidence != nil {
+                    DisclosureGroup("本轮详情") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let provider = item.provider { Text(provider) }
+                            if let confidence = item.confidence { Text(confidence) }
+                            if let usage = item.usage { Text("用量 · " + usage) }
+                        }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                    }.font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(14)
+        .background(.background.opacity(0.75), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
+    }
+
+    private var events: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(item.actions.indices, id: \.self) { index in
+                Label(item.actions[index], systemImage: "checkmark.circle").foregroundStyle(.secondary)
+            }
+            if let stage = item.stage, stage != item.actions.last {
+                HStack(spacing: 7) {
+                    JarvisSignal(item.activity).frame(width: 44, height: 18)
+                    Text(stage).fontWeight(.medium)
+                }
+            }
+            if let name = item.observing {
+                Label(name, systemImage: "eye").foregroundStyle(.secondary)
+            }
+        }
+        .font(.callout).textSelection(.enabled)
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 

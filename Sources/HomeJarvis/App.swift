@@ -97,11 +97,30 @@ import JarvisLink
     }
 }
 
+@MainActor enum MenuBarIcon {
+    // Keep the 19 pt silhouette independent of the menu font and SF Symbol margins.
+    static let image: NSImage = {
+        let image = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { bounds in
+            NSColor.black.set()
+            let ring = NSBezierPath(ovalIn: bounds.insetBy(dx: 1.25, dy: 1.25))
+            ring.lineWidth = 1.5
+            ring.stroke()
+            for (index, height) in [CGFloat(4), 8, 12, 6, 4].enumerated() {
+                let bar = NSRect(x: CGFloat(3 + 3 * index), y: bounds.midY - height / 2, width: 2, height: height)
+                NSBezierPath(roundedRect: bar, xRadius: 1, yRadius: 1).fill()
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
+}
+
 @main struct HomeJarvis: App {
     @NSApplicationDelegateAdaptor(HomeDelegate.self) private var delegate
     @State private var inMenu = !CloudSetup.isDiagnostic
     var body: some Scene {
-        MenuBarExtra("家庭助手", systemImage:"waveform.circle", isInserted:$inMenu) {
+        MenuBarExtra(isInserted: $inMenu) {
             Text(delegate.model.connectionStatus)
             Button("呼出快捷指令条    ⌥空格") { delegate.companion?.toggle() }
             Toggle("右上角微缩停靠", isOn: Binding(
@@ -120,16 +139,48 @@ import JarvisLink
             Button("配对 iPhone") { delegate.present(pair:true) }.disabled(delegate.model.pairing == nil)
             Divider()
             Button("退出家庭助手") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        } label: {
+            Image(nsImage: MenuBarIcon.image)
+                .renderingMode(.template)
+                .accessibilityLabel("家庭助手")
         }
     }
 }
 
 enum ConsoleCopy {
+    static func boundary(_ policy: DataPolicy, allowLAN: Bool) -> String {
+        switch policy {
+        case .local: allowLAN ? "本地 · 允许局域网" : "仅本地"
+        case .hybrid: "混合"
+        case .realtime: "允许云端实时语音"
+        }
+    }
+
+    static func voice(realtime: Bool, connected: Bool, asr: LocalVoicePipeline.Source,
+                      tts: LocalVoicePipeline.Source) -> String {
+        if realtime { return connected ? "实时语音 · 已连接" : "实时语音 · 未连接" }
+        func source(_ service: LocalVoicePipeline.Source) -> String {
+            switch service {
+            case .apple: "系统"
+            case .loopback: "本机"
+            case .lan: "局域网"
+            case .external: "外部"
+            case .unconfigured: "待配置"
+            }
+        }
+        return "识别：\(source(asr)) · 播报：\(source(tts))"
+    }
+
+    static func listener(listening: Bool, remote: Bool, status: String) -> String {
+        guard listening else { return "中枢 · " + status }
+        return remote ? "中枢监听中 · 远程备选" : "中枢监听中 · 局域网"
+    }
+
     static func emptyHint(compatible: Bool) -> String {
         if compatible {
-            return "当前为兼容模型文字模式（仅支持对话与已配置灯具只读查询），请在 Mac 或已配对 iPhone 上输入文字。"
+            return "可用文字对话，或查询已配置的灯具状态。"
         }
-        return "输入文字，点麦克风说话，或在 iPhone 上按住说话。"
+        return "输入文字、点麦克风，或在已配对的 iPhone 上按住说话。"
     }
 
     static func starterPrompts(compatible: Bool, hasCloud: Bool) -> [String] {
@@ -137,10 +188,10 @@ enum ConsoleCopy {
         return hasCloud ? ["打开腾讯视频", "下一首", "查看系统音量"] : ["暂停", "继续播放", "下一首"]
     }
 
-    static func inputPlaceholder(busy: Bool, compatible: Bool) -> String {
+    static func inputPlaceholder(busy: Bool, compatible: Bool, hasCloud: Bool = false) -> String {
         if busy { return "输入更正，回车中断当前任务…" }
         if compatible { return "输入文字对话或只读查询，例如「客厅灯开着吗」" }
-        return "说说想做什么，例如「打开腾讯视频搜索三体」"
+        return hasCloud ? "说说想做什么，例如「打开腾讯视频搜索三体」" : "输入指令，例如「暂停」"
     }
 }
 
@@ -152,7 +203,12 @@ private struct Console: View {
     @FocusState private var editing: Bool
 
     private var provider: String {
-        model.providerLabel
+        if let endpoint = model.compatibleBrain?.endpoint {
+            let location = endpoint.isLoopback ? "本机" : endpoint.isLAN ? "局域网" : "外部"
+            return location + " · " + model.activeModelLabel
+        }
+        if model.brain == nil && !model.realtimeEnabled { return "本地规则" }
+        return model.providerLabel
     }
 
     private var isCompatibleMode: Bool {
@@ -165,41 +221,14 @@ private struct Console: View {
 
     var body: some View {
         VStack(spacing:0) {
-            HStack(spacing:10) {
-                Button { model.settingsVisible = true } label: {
-                    Label(provider,systemImage:"slider.horizontal.3")
-                }.disabled(model.busy).help("大脑设置")
-                Spacer()
-                Button { connection.toggle() } label: {
-                    Label(model.pairing == nil ? "离线" : "iPhone",systemImage:"iphone.radiowaves.left.and.right")
-                        .foregroundStyle(model.pairing == nil ? Color.orange : Color.mint)
-                }.popover(isPresented:$connection) { connectionPanel }
-                permission("屏幕",model.screenAuthorized,screen:true)
-                permission("辅助",model.accessibilityAuthorized,screen:false)
-                Toggle("自动执行",isOn:$model.automatic).toggleStyle(.switch).controlSize(.small).disabled(model.busy)
-            }.buttonStyle(.plain).font(.callout).padding(.leading,82).padding(.trailing,16).frame(height:48)
-            Divider()
-            HStack(spacing:16) {
-                if let name = model.watch.name {
-                    Label("正在看 · " + name,systemImage:"eye").foregroundStyle(.mint)
-                } else { Text(model.connectionStatus).foregroundStyle(.secondary) }
-                Spacer()
-                Button { model.homeSettingsVisible = true } label: { Label("米家",systemImage:"house") }
-                    .disabled(model.pending != nil)
-                Toggle("观影全屏",isOn:$model.movieFullScreen)
-                    .help("自动执行时，确认独立视频窗口画面变化后进入全屏。也可说「这次用小窗播放」。")
-                Toggle("桌面控制",isOn:$model.desktopEnabled)
-                if model.brain != nil {
-                    Toggle("云端视觉",isOn:Binding(get:{model.cloudVision},set:{model.setCloudVision($0)}))
-                }
-                Button { model.refreshPermissions() } label: { Image(systemName:"arrow.clockwise") }.help("刷新状态")
-                Button { model.clearHistory() } label: { Image(systemName:"trash") }
-                    .help("清除本机会话和上下文").disabled(model.history.turns.isEmpty || model.pending != nil)
-            }.font(.caption).buttonStyle(.plain).controlSize(.small).disabled(model.busy).padding(.horizontal,18).padding(.vertical,10)
+            titleBar
+            statusStrip
+            controls
             if !model.permissionHint.isEmpty || !model.screenAuthorized || !model.accessibilityAuthorized {
-                Text(model.permissionHint.isEmpty ? "点击红灯前往系统设置。授权后如未生效，请退出并重开家庭助手。" : model.permissionHint)
-                    .font(.caption).foregroundStyle(.orange).padding(.horizontal,16).padding(.bottom,8)
+                Text(model.permissionHint.isEmpty ? "点击上方警告图标前往系统设置。授权后如未生效，请退出并重开家庭助手。" : model.permissionHint)
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal,16).padding(.bottom,8)
             }
+            Divider()
             timeline
             if !model.talk.hint.isEmpty {
                 Label(model.talk.hint, systemImage:model.talk.listening ? "waveform" : "mic.slash")
@@ -263,14 +292,17 @@ private struct Console: View {
                 }.buttonStyle(.plain)
                     .help("点一下开始说话，再点发送。12 秒后自动取消。")
                     .disabled(model.talk.enabled || model.microphone.preparing || (model.busy && !model.microphone.recording))
-                TextField(ConsoleCopy.inputPlaceholder(busy: model.busy, compatible: isCompatibleMode), text: $text, axis: .vertical)
+                Divider().frame(height: 18)
+                TextField(ConsoleCopy.inputPlaceholder(busy: model.busy, compatible: isCompatibleMode, hasCloud: model.brain != nil), text: $text, axis: .vertical)
                     .textFieldStyle(.plain).lineLimit(1...3).font(.body).onSubmit(send).focused($editing)
                 Button(action:send) {
-                    Image(systemName:"arrow.up.circle.fill").font(.title).foregroundStyle(.mint)
+                    Image(systemName:"arrow.up.circle.fill").font(.title).foregroundStyle(.tint)
                 }.buttonStyle(.plain).disabled(text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || text.count > 240)
+                    .accessibilityLabel("发送")
                     .keyboardShortcut(.return,modifiers:[])
-            }.padding(12).background(.quaternary,in:RoundedRectangle(cornerRadius:16))
-                .padding(16).disabled(model.pending != nil)
+            }.padding(12).background(.background,in:RoundedRectangle(cornerRadius:14))
+                .overlay(RoundedRectangle(cornerRadius:14).strokeBorder(editing ? Color.accentColor : Color.primary.opacity(0.12)))
+                .padding(.horizontal,16).padding(.vertical,12).disabled(model.pending != nil)
         }.frame(minWidth:650,minHeight:430).background(.regularMaterial).ignoresSafeArea(.container,edges:.top)
         .sheet(isPresented:$model.welcomeVisible) { WelcomePanel(model:model) }
         .sheet(isPresented:$model.homeSettingsVisible) { HomePanel(controller:model) }
@@ -291,40 +323,130 @@ private struct Console: View {
         }
     }
 
+    private var titleBar: some View {
+        HStack(spacing: 12) {
+            Text("家庭助手").font(.headline)
+            Label(ConsoleCopy.boundary(model.dataPolicy, allowLAN: model.allowLAN),
+                  systemImage: model.dataPolicy == .local ? "lock.shield" : "cloud")
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                .help(model.dataPolicy.boundaryDescription)
+            Spacer()
+            permission("屏幕", model.screenAuthorized, screen: true)
+            permission("辅助", model.accessibilityAuthorized, screen: false)
+            Button { model.refreshPermissions() } label: { Image(systemName: "arrow.clockwise") }
+                .help("刷新权限状态").accessibilityLabel("刷新权限状态").disabled(model.busy)
+            Divider().frame(height: 16)
+            Toggle("自动执行", isOn: $model.automatic).toggleStyle(.switch).controlSize(.small).disabled(model.busy)
+        }.buttonStyle(.plain).font(.callout).padding(.leading, 82).padding(.trailing, 16).frame(height: 46)
+    }
+
+    // Only the status strip samples the non-observable sessions. Never connect or probe from a view.
+    private var statusStrip: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let hub = model.realtimeHub
+            let pipeline = hub.localVoicePipeline
+            let voice = ConsoleCopy.voice(realtime: model.realtimeEnabled, connected: hub.isRealtimeConnected,
+                                          asr: pipeline.asrSource, tts: pipeline.ttsSource)
+            let listener = ConsoleCopy.listener(listening: model.pairing != nil, remote: model.pairing?.remoteHost != nil,
+                                                status: model.connectionStatus)
+            let catalog = model.hub == nil ? "未配置" : model.catalogSyncing ? "正在同步…" : model.catalogNotice
+            HStack(spacing: 0) {
+                Button { model.settingsVisible = true } label: {
+                    status("slider.horizontal.3", provider, voice)
+                }.help("大脑设置 · \(provider)\niPhone 语音 · \(voice)").disabled(model.busy)
+                Divider().frame(height: 28)
+                Button { connection.toggle() } label: {
+                    status("iphone", hub.hasPhoneConnection ? "iPhone · 已连接" : "iPhone · 未连接", listener)
+                }.help("家庭遥控 · \(model.connectionStatus)")
+                Divider().frame(height: 28)
+                Button { model.homeSettingsVisible = true } label: {
+                    status("house", "米家 · Home Assistant", catalog)
+                }.help("家居设置 · \(catalog)").disabled(model.busy || model.pending != nil)
+            }
+            .buttonStyle(.plain)
+            .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
+        }.padding(.horizontal, 16)
+            .popover(isPresented: $connection) { connectionPanel }
+    }
+
+    private func status(_ symbol: String, _ title: String, _ detail: String) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: symbol).foregroundStyle(.tint).frame(width: 18)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.callout.weight(.semibold)).truncationMode(.middle)
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+        }.lineLimit(1).padding(.horizontal, 11).padding(.vertical, 10).contentShape(Rectangle())
+    }
+
+    private var controls: some View {
+        HStack(spacing: 14) {
+            if let name = model.watch.name {
+                Label("正在看 · " + name, systemImage: "eye").lineLimit(1).help(name)
+            } else {
+                Text("最近对话 · \(model.history.turns.count) 轮").foregroundStyle(.secondary)
+            }
+            Spacer()
+            Toggle("观影全屏", isOn: $model.movieFullScreen)
+                .help("自动执行时，确认独立视频窗口画面变化后进入全屏。也可说「这次用小窗播放」。")
+            Toggle("桌面控制", isOn: $model.desktopEnabled)
+            if model.brain != nil {
+                Toggle("云端视觉", isOn: Binding(get: { model.cloudVision }, set: { model.setCloudVision($0) }))
+            }
+            Divider().frame(height: 14)
+            Button { model.clearHistory() } label: { Label("清空", systemImage: "trash") }
+                .help("清除本机会话和上下文").disabled(model.history.turns.isEmpty || model.pending != nil)
+        }.font(.callout).buttonStyle(.plain).controlSize(.small).disabled(model.busy)
+            .padding(.horizontal, 18).padding(.vertical, 10)
+    }
+
     private func permission(_ title:String,_ granted:Bool,screen:Bool) -> some View {
         Button { model.permissionSettings(screen:screen) } label: {
             HStack(spacing:4) {
-                Circle().fill(granted ? Color.green : Color.red).frame(width:7,height:7)
+                Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(granted ? Color.green : Color.orange)
                 Text(title)
             }
-        }.help((screen ? "授权窗口读取" : "授权辅助功能") + (granted ? " · 已授权" : " · 未授权"))
+        }.accessibilityValue(granted ? "已授权" : "未授权")
+            .help((screen ? "授权窗口读取" : "授权辅助功能") + (granted ? " · 已授权" : " · 未授权"))
     }
 
     private var timeline: some View {
         ConversationList(model.history).overlay {
-                if model.history.turns.isEmpty && !model.busy {
-                    VStack(spacing:12) {
-                        Image(systemName:"waveform.circle.fill").font(.system(size:46)).foregroundStyle(.mint)
-                        Text("家庭助手").font(.title2.bold())
-                        Text(ConsoleCopy.emptyHint(compatible: isCompatibleMode)).foregroundStyle(.secondary)
-                        Button("首次设置") { model.welcomeVisible = true }
-                        HStack {
-                            ForEach(starterPrompts,id:\.self) { line in
-                                Button(line) { text = line; editing = true }
-                            }
-                        }.buttonStyle(.bordered)
+            if model.history.turns.isEmpty && !model.busy {
+                VStack(spacing: 10) {
+                    ViewThatFits(in: .vertical) {
+                        VStack(spacing: 10) {
+                            Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(.tint)
+                            Text("想让我做什么？").font(.title2.weight(.semibold))
+                        }
+                        EmptyView()
                     }
+                    Text(ConsoleCopy.emptyHint(compatible: isCompatibleMode)).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    HStack {
+                        ForEach(starterPrompts, id: \.self) { line in
+                            Button(line) { text = line; editing = true }
+                        }
+                    }.buttonStyle(.bordered)
+                    Button("首次设置") { model.welcomeVisible = true }.buttonStyle(.link)
                 }
+                .padding(.horizontal, 16)
+            }
         }
     }
 
     private var connectionPanel: some View {
         VStack(alignment:.leading,spacing:12) {
             Text("家庭遥控").font(.headline)
-            Text(model.connectionStatus)
+            Text("中枢 · " + model.connectionStatus)
             if let last = model.lastPhoneContact {
-                Text("上次连接 " + last.formatted(date:.omitted,time:.standard)).foregroundStyle(.secondary)
-            } else { Text("等待手机连接").foregroundStyle(.secondary) }
+                Text("最近通信 " + last.formatted(date:.abbreviated,time:.standard)).foregroundStyle(.secondary)
+            } else if model.pairing != nil { Text("等待手机连接").foregroundStyle(.secondary) }
             if model.pairing != nil {
                 HStack {
                     Button("显示配对码") { connection = false; model.showCode = true }
@@ -355,6 +477,8 @@ private struct Console: View {
                 }
                 if !model.remoteHost.isEmpty && !Pairing.isValidRemoteHost(model.remoteHost) {
                     Text("请输入有效的 Tailscale IPv4 或域名").font(.caption2).foregroundStyle(.orange)
+                } else if !model.remoteHost.isEmpty && !model.dataPolicy.allowsRemoteFallback {
+                    Text("当前本地策略已停用远程备选地址。").font(.caption2).foregroundStyle(.secondary)
                 } else if model.pairing?.remoteHost != nil {
                     Text("修改后请重新扫码，手机在局域网不可达时将自动切到远程。").font(.caption2).foregroundStyle(.secondary)
                 }
