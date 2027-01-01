@@ -201,6 +201,7 @@ private struct Console: View {
     @State private var text = ""
     @State private var confirmReset = false
     @State private var connection = false
+    @State private var servicesPopover = false
     @FocusState private var editing: Bool
 
     private var provider: String {
@@ -342,6 +343,29 @@ private struct Console: View {
                 .padding(.horizontal, 9).padding(.vertical, 4)
                 .background(Color.accentColor.opacity(0.12), in: Capsule())
                 .help(model.dataPolicy.boundaryDescription)
+            Button {
+                servicesPopover.toggle()
+            } label: {
+                let snap = model.servicesSnapshot
+                let color: Color = snap == nil ? .secondary : (snap!.hasIssue ? .orange : .green)
+                HStack(spacing: 4) {
+                    Circle().fill(color).frame(width: 7, height: 7)
+                    Text(snap?.summaryLabel ?? "本地服务")
+                        .font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(color.opacity(0.12), in: Capsule())
+            }
+            .help("查看 LLM / ASR / TTS 本地三服务健康状态与一键重检")
+            .popover(isPresented: $servicesPopover) { serviceHealthPanel }
+            if let active = model.activeMember {
+                Text("\(active.name) · \(active.role.shortLabel)")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(active.role.isRestricted ? Color.orange : Color.secondary)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+                    .help(active.role.permissionSummary)
+            }
             Spacer()
             permission("屏幕", model.screenAuthorized, screen: true)
             permission("辅助", model.accessibilityAuthorized, screen: false)
@@ -503,6 +527,76 @@ private struct Console: View {
                 Button("临时开启快捷指令") { model.startShortcut(host) }
             }
         }.padding(18).disabled(model.busy)
+    }
+
+    private var serviceHealthPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("本地三服务健康巡检").font(.headline)
+                Spacer()
+                Button {
+                    Task { await model.inspectLocalServices() }
+                } label: {
+                    if model.inspectingServices {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("一键重检", systemImage: "arrow.clockwise")
+                    }
+                }
+                .controlSize(.small)
+                .disabled(model.inspectingServices)
+            }
+            if let snap = model.servicesSnapshot {
+                Text("最近检查：\(snap.checkedAt.formatted(date: .omitted, time: .standard))")
+                    .font(.caption2).foregroundStyle(.secondary)
+                ForEach(snap.records) { rec in
+                    HStack(alignment: .top, spacing: 8) {
+                        Circle()
+                            .fill(serviceStateColor(rec.state))
+                            .frame(width: 8, height: 8)
+                            .padding(.top, 4)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(rec.service.displayName).font(.callout.weight(.medium))
+                                Text(rec.state.label)
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(serviceStateColor(rec.state))
+                            }
+                            Text(rec.detail).font(.caption).foregroundStyle(.secondary)
+                            if let hint = rec.recoveryHint {
+                                Text(hint).font(.caption2).foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+                if let guidance = snap.degradedGuidance {
+                    Divider()
+                    Text(guidance)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text("尚未执行本地服务探活。点击右上角「一键重检」查看本机 LLM / ASR / TTS 状态。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            Text("7×24 开机自启：可在中枢运行 Scripts/install-local-services.sh --dry-run 预览 launchd 配置。")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(width: 340)
+    }
+
+    private func serviceStateColor(_ state: ServiceHealthState) -> Color {
+        switch state {
+        case .healthy: .green
+        case .degraded: .orange
+        case .down: .red
+        case .disabled: .secondary
+        }
     }
 
     private func send() {

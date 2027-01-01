@@ -57,6 +57,9 @@ final class Controller {
     @ObservationIgnored let familyTimerStore: FamilyTimerStore
     @ObservationIgnored let familyListStore: FamilyListStore
     @ObservationIgnored let familySceneStore: FamilySceneStore
+    @ObservationIgnored let familyMemberStore: FamilyMemberStore
+    @ObservationIgnored let auditLogStore: AuditLogStore
+    @ObservationIgnored let serviceSupervisor: ServiceSupervisor
     @ObservationIgnored private let familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider?
     @ObservationIgnored var onTimerAlert: ((FamilyTimerItem, String, Bool) -> Void)?
     @ObservationIgnored private let dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)?
@@ -64,6 +67,10 @@ final class Controller {
     @ObservationIgnored let mcpRegistry = MCPRegistry(configs: MCPServerConfig.loadAll())
     var librarySearchRoots: [String] = LibrarySearchSettings.loadRoots()
     var persona: AssistantPersona = AssistantPersona.load()
+    var activeMemberRole: FamilyRole = .owner
+    var activeMember: FamilyMember?
+    var servicesSnapshot: LocalServicesSnapshot?
+    var inspectingServices = false
     var realtimeEnabled = false
     var realtimeModel: RealtimeModel = .mini
     var realtimeVoice: RealtimeVoice = .marin
@@ -84,12 +91,87 @@ final class Controller {
     }
 
     var memberName: String {
-        get { UserDefaults.standard.string(forKey: "jarvis.memberName") ?? "" }
+        get {
+            if let active = activeMember, !active.name.isEmpty { return active.name }
+            return UserDefaults.standard.string(forKey: "jarvis.memberName") ?? ""
+        }
         set {
             let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             UserDefaults.standard.set(clean, forKey: "jarvis.memberName")
+            if activeMember?.name != clean {
+                activeMember = nil
+            }
             Task { @MainActor in await realtimeHub.reloadExtensionContext() }
         }
+    }
+
+    func setActiveMember(_ member: FamilyMember?) {
+        activeMember = member
+        activeMemberRole = member?.role ?? .owner
+        let cleanName = member?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        UserDefaults.standard.set(cleanName, forKey: "jarvis.memberName")
+        Task { @MainActor in await realtimeHub.reloadExtensionContext() }
+    }
+
+    func recordAuditEntry(_ entry: AuditLogEntry) {
+        let store = auditLogStore
+        Task {
+            await store.record(entry)
+        }
+    }
+
+    func buildLocalServiceTargets() -> LocalServiceTargets {
+        let llmTarget: LocalServiceTarget
+        if let compatibleBrain {
+            let url = ServiceSupervisor.probeURL(fromBaseURL: compatibleBrain.endpoint.baseURL, kind: .llm)
+            llmTarget = LocalServiceTarget(
+                kind: .llm,
+                enabled: true,
+                probeURL: url,
+                displayEndpoint: compatibleBrain.endpoint.baseURL.absoluteString
+            )
+        } else {
+            llmTarget = LocalServiceTarget(kind: .llm, enabled: false)
+        }
+
+        let pipeline = realtimeHub.localVoicePipeline
+        let asrTarget: LocalServiceTarget
+        if pipeline.asrMode == .externalOpenAICompatible, let ep = pipeline.configuredASREndpoint {
+            let url = ServiceSupervisor.probeURL(fromBaseURL: ep.baseURL, kind: .asr)
+            asrTarget = LocalServiceTarget(
+                kind: .asr,
+                enabled: true,
+                probeURL: url,
+                displayEndpoint: ep.baseURL.absoluteString
+            )
+        } else {
+            asrTarget = LocalServiceTarget(kind: .asr, enabled: false)
+        }
+
+        let ttsTarget: LocalServiceTarget
+        if pipeline.ttsMode == .externalOpenAICompatible, let ep = pipeline.configuredTTSEndpoint {
+            let url = ServiceSupervisor.probeURL(fromBaseURL: ep.baseURL, kind: .tts)
+            ttsTarget = LocalServiceTarget(
+                kind: .tts,
+                enabled: true,
+                probeURL: url,
+                displayEndpoint: ep.baseURL.absoluteString
+            )
+        } else {
+            ttsTarget = LocalServiceTarget(kind: .tts, enabled: false)
+        }
+
+        return LocalServiceTargets(llm: llmTarget, asr: asrTarget, tts: ttsTarget)
+    }
+
+    @discardableResult
+    func inspectLocalServices(targets: LocalServiceTargets? = nil) async -> LocalServicesSnapshot {
+        inspectingServices = true
+        defer { inspectingServices = false }
+        let resolved = targets ?? buildLocalServiceTargets()
+        let snapshot = await serviceSupervisor.inspect(targets: resolved)
+        servicesSnapshot = snapshot
+        return snapshot
     }
 
     func updateKnowledgeVault(_ config: KnowledgeVaultConfig) {
@@ -130,6 +212,9 @@ final class Controller {
         familyTimerStore: FamilyTimerStore = FamilyTimerStore(),
         familyListStore: FamilyListStore = FamilyListStore(),
         familySceneStore: FamilySceneStore = FamilySceneStore(),
+        familyMemberStore: FamilyMemberStore = FamilyMemberStore(),
+        auditLogStore: AuditLogStore = AuditLogStore(),
+        serviceSupervisor: ServiceSupervisor = ServiceSupervisor(),
         familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider? = nil,
         dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)? = nil
     ) {
@@ -142,6 +227,9 @@ final class Controller {
         self.familyTimerStore = familyTimerStore
         self.familyListStore = familyListStore
         self.familySceneStore = familySceneStore
+        self.familyMemberStore = familyMemberStore
+        self.auditLogStore = auditLogStore
+        self.serviceSupervisor = serviceSupervisor
         self.familyBriefingExternalProvider = familyBriefingExternalProvider
         self.dangerousMacHandler = dangerousMacHandler
         if let librarySearchRoots {
@@ -217,6 +305,8 @@ final class Controller {
     private(set) var dataPolicy: DataPolicy = .realtime
     private(set) var allowLAN = false
     @ObservationIgnored private(set) var lastTurnUsedFastPath = false
+    @ObservationIgnored private(set) var lastTurnRoute: AuditRoute = .fastPath
+    @ObservationIgnored private(set) var lastTurnUsedHomeAssistant = false
 
     var activeModelLabel: String {
         compatibleBrain?.model ?? brain?.model.label ?? "本地模式"
@@ -822,7 +912,16 @@ final class Controller {
         onFeedback?(Feedback(status,warning:true))
     }
 
-    func handle(_ request: Request? = nil, text: String = "", shortcut: Bool = false, turnID: UUID? = nil, progress: Remote.Progress? = nil, input:Remote.Voice? = nil) async -> Feedback {
+    func handle(
+        _ request: Request? = nil,
+        text: String = "",
+        shortcut: Bool = false,
+        turnID: UUID? = nil,
+        progress: Remote.Progress? = nil,
+        input: Remote.Voice? = nil,
+        recordAudit: Bool = true,
+        auditSource: AuditSource = .mac
+    ) async -> Feedback {
         if case .interrupt(let id) = request {
             guard activeTurn == id else { return Feedback("原任务已结束",warning:true) }
             interrupt(keepListening:true)
@@ -836,17 +935,66 @@ final class Controller {
         if case .dictation(let id) = request {
             activeTurn = id
         }
+        let auditStart = ContinuousClock.now
         let task = Task { @MainActor in
             guard !Task.isCancelled else { return Feedback("已停止",warning:true) }
             return await self.process(request,text:text,shortcut:shortcut,turnID:turnID,progress:progress,input:input)
         }
         job = task
         defer { job = nil; activeTurn = nil }
-        return await withTaskCancellationHandler {
+        let feedback = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
             task.cancel()
         }
+        if recordAudit {
+            let skipAudit: Bool
+            switch request {
+            case .ping, .stop, .interrupt, .realtimeSession: skipAudit = true
+            default: skipAudit = false
+            }
+            if !skipAudit {
+                let comps = auditStart.duration(to: .now).components
+                let elapsedMs = Int(max(0, comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000))
+                let rawSummary: String
+                switch request {
+                case .text(let s), .conversation(let s): rawSummary = s
+                case .confirm: rawSummary = "确认操作"
+                case .cancel: rawSummary = "取消操作"
+                case .audio, .live, .dictation: rawSummary = feedback.transcript ?? "语音指令"
+                case nil: rawSummary = text
+                default: rawSummary = text
+                }
+                let route = lastTurnRoute
+                let outbound = resolvedAuditOutbound(route: route, usedHomeAssistant: lastTurnUsedHomeAssistant)
+                let answerSnippet = feedback.answer ?? feedback.message
+                let combinedSummary = rawSummary.isEmpty ? answerSnippet : "\(rawSummary) → \(answerSnippet)"
+                let isCanceled = feedback.message.contains("已停止") || feedback.message.contains("已取消")
+                let entry = AuditLogEntry(
+                    memberName: memberName.isEmpty ? "默认成员" : memberName,
+                    source: auditSource,
+                    route: route,
+                    outbound: outbound,
+                    summary: combinedSummary,
+                    actionsExecuted: feedback.actions ?? [],
+                    verified: feedback.warning != true,
+                    latencyMs: elapsedMs,
+                    canceled: isCanceled
+                )
+                recordAuditEntry(entry)
+            }
+        }
+        return feedback
+    }
+
+    func resolvedAuditOutbound(route: AuditRoute, usedHomeAssistant: Bool) -> AuditOutbound {
+        if dataPolicy == .local {
+            return usedHomeAssistant ? .lanHomeAssistant : .none
+        }
+        if route == .cloud || route == .realtime {
+            return .cloud
+        }
+        return usedHomeAssistant ? .lanHomeAssistant : .none
     }
 
     private func process(_ request: Request?,text: String,shortcut: Bool,turnID: UUID?,progress: Remote.Progress?,input:Remote.Voice?) async -> Feedback {
@@ -875,6 +1023,8 @@ final class Controller {
         let historyTurnID = history.turns.last?.id
         busy = true
         lastTurnUsedFastPath = false
+        lastTurnRoute = .fastPath
+        lastTurnUsedHomeAssistant = false
         defer {
             if history.turns.last?.id == historyTurnID, history.turns.last?.stage != nil {
                 history.update(Feedback("已停止",warning:true))
@@ -953,6 +1103,7 @@ final class Controller {
         }
         func readHomeStatuses(_ items: [HomeOperation], targets: HomeTargets?, sentence: String) async throws -> Feedback {
             guard let hub else { throw Problem.message("请在「米家」中连接 Home Assistant") }
+            lastTurnUsedHomeAssistant = true
             let names = items.map { targets?.displayName($0.device) ?? $0.device.name }
             let subject = names.count > 2 ? "这几台设备" : names.joined(separator:"和")
             reportStep("我查一下" + subject + "的状态…",activity:.looking)
@@ -975,6 +1126,7 @@ final class Controller {
                   home.items.allSatisfy({ activePool.contains($0.device) }) else {
                 throw Problem.message("确认已失效，请重新说一遍。")
             }
+            lastTurnUsedHomeAssistant = true
             reportStep("我先看看设备在不在线…",activity:.looking)
             try await hub.validateBatch(home.items.map(\.device))
             var spokenReplies = [String]()
@@ -1022,7 +1174,8 @@ final class Controller {
                 displayNames: displayMap,
                 desktopEnabled: desktopEnabled,
                 confirmationMode: confirmationMode,
-                restrictToBoundTargets: restrictToBoundTargets
+                restrictToBoundTargets: restrictToBoundTargets,
+                memberRole: activeMemberRole
             )
             switch decision {
             case .deny(let message):
@@ -1068,16 +1221,33 @@ final class Controller {
             guard !shortcut else { throw Problem.message("请改用语音或手机遥控器来管理记忆。") }
             try Task.checkCancellation()
             guard session == generation else { return Feedback("已停止", warning: true) }
+            let memoryDecision = ExecutionPolicy.evaluate(
+                steps,
+                entry: .standard,
+                bindings: bindings,
+                desktopEnabled: desktopEnabled,
+                confirmationMode: confirmationMode,
+                restrictToBoundTargets: restrictToBoundTargets,
+                memberRole: activeMemberRole
+            )
+            if case .deny(let message) = memoryDecision {
+                return reply(message, warning: true)
+            }
             guard steps.count == 1, let step = steps.first, step.action.isMemory else {
                 return reply("记住或忘掉事情请一次说一条。", warning: true)
             }
-            let currentMember = memberName.isEmpty ? nil : memberName
+            let currentMember = activeMember?.memoryMemberKey ?? (memberName.isEmpty ? nil : memberName)
             switch step.action {
             case .memoryRemember:
                 if ExecutionPolicy.isMemoryWriteSuppressedByUtterance(sentence) {
                     return reply("好的，这条我先不记下来。")
                 }
-                let scope = MemoryScope.parse(step.scope, member: currentMember)
+                let scope: MemoryScope
+                if let activeMember, activeMember.role.isRestricted {
+                    scope = activeMember.effectiveMemoryScope()
+                } else {
+                    scope = MemoryScope.parse(step.scope, member: currentMember)
+                }
                 let saved = try await memoryStore.rememberFact(step.text, scope: scope)
                 await realtimeHub.reloadExtensionContext(pushSessionUpdate: false)
                 reportStep("已记住：\(saved.displayFact)", true)
@@ -1143,7 +1313,8 @@ final class Controller {
                 rooms: rooms,
                 desktopEnabled: desktopEnabled,
                 confirmationMode: confirmationMode,
-                restrictToBoundTargets: restrictToBoundTargets
+                restrictToBoundTargets: restrictToBoundTargets,
+                memberRole: activeMemberRole
             )
             switch decision {
             case .deny(let message):
@@ -1229,7 +1400,8 @@ final class Controller {
                 rooms: rooms,
                 desktopEnabled: desktopEnabled,
                 confirmationMode: confirmationMode,
-                restrictToBoundTargets: restrictToBoundTargets
+                restrictToBoundTargets: restrictToBoundTargets,
+                memberRole: activeMemberRole
             )
             switch decision {
             case .deny(let message):
@@ -1337,7 +1509,8 @@ final class Controller {
                         rooms: rooms,
                         desktopEnabled: desktopEnabled,
                         confirmationMode: confirmationMode,
-                        restrictToBoundTargets: restrictToBoundTargets
+                        restrictToBoundTargets: restrictToBoundTargets,
+                        memberRole: activeMemberRole
                     )
                     switch eval {
                     case .empty(let message), .deny(let message):
@@ -1583,8 +1756,9 @@ final class Controller {
                     } else {
                         state = "支持对话与低风险媒体控制"
                     }
-                    let currentMember = memberName.isEmpty ? nil : memberName
+                    let currentMember = activeMember?.memoryMemberKey ?? (memberName.isEmpty ? nil : memberName)
                     let memoryContext = await memoryStore.promptContext(member: currentMember, maxItems: 6, maxChars: 360)
+                    lastTurnRoute = .localLLM
                     let proposal: Plan
                     do {
                         proposal = try await planText(
@@ -1717,8 +1891,9 @@ final class Controller {
                         state = targets.focused ? targets.context : state + targets.context
                     }
                     if let opened = live.opened { state += " · 已提前打开" + (opened.localizedName ?? "播放器") + "，仍需返回完整动作" }
-                    let currentMember = memberName.isEmpty ? nil : memberName
+                    let currentMember = activeMember?.memoryMemberKey ?? (memberName.isEmpty ? nil : memberName)
                     let memoryContext = shortcut ? "" : await memoryStore.promptContext(member: currentMember, maxItems: 10, maxChars: 600)
+                    lastTurnRoute = .cloud
                     let proposal = try await planText(using: brain, text: targets?.current ?? sentence,
                                                       context: previous, state: state,
                                                       mediaOnly: shortcut, fixtures: targets?.allowedNames,
@@ -2412,7 +2587,8 @@ final class Controller {
                 bindings: bindings,
                 desktopEnabled: desktopEnabled,
                 confirmationMode: confirmationMode,
-                restrictToBoundTargets: restrictToBoundTargets
+                restrictToBoundTargets: restrictToBoundTargets,
+                memberRole: activeMemberRole
             )
             if case .deny(let message) = decision {
                 throw Problem.message(message)
@@ -2429,7 +2605,8 @@ final class Controller {
                     bindings: bindings,
                     desktopEnabled: desktopEnabled,
                     confirmationMode: confirmationMode,
-                    restrictToBoundTargets: restrictToBoundTargets
+                    restrictToBoundTargets: restrictToBoundTargets,
+                    memberRole: activeMemberRole
                 )
                 if case .deny(let message) = decision {
                     throw Problem.message(message)

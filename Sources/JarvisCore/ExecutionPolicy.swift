@@ -238,7 +238,7 @@ public enum ExecutionPolicy {
         return true
     }
 
-    /// Evaluates a sequence of tool calls against the unified device scope, confirmation mode, and risk-tier policy.
+    /// Evaluates a sequence of tool calls against the unified device scope, confirmation mode, member role, and risk-tier policy.
     public static func evaluate(
         _ steps: [ToolCall],
         entry: ExecutionEntry,
@@ -248,7 +248,8 @@ public enum ExecutionPolicy {
         displayNames: [String: String] = [:],
         desktopEnabled: Bool = false,
         confirmationMode: ExecutionConfirmationMode = .defaultMode,
-        restrictToBoundTargets: Bool = false
+        restrictToBoundTargets: Bool = false,
+        memberRole: FamilyRole = .owner
     ) -> ExecutionDecision {
         guard !steps.isEmpty else {
             return .allow(risk: .readOnly, resolvedHome: [])
@@ -258,8 +259,11 @@ public enum ExecutionPolicy {
         }
 
         // 1. High-risk irreversible Mac operations (shutdown/restart/sleep/force-quit/delete-file/desktop-write):
-        //    NEVER allowed in compatible mode; ALWAYS require confirmation elsewhere, even in `autonomous` mode.
+        //    NEVER allowed for restricted roles or in compatible mode; ALWAYS require confirmation elsewhere.
         if steps.contains(where: { $0.action.isMacDangerous }) {
+            if memberRole.isRestricted {
+                return .deny(message: FamilyRole.restrictedActionPrompt)
+            }
             if entry == .compatible {
                 return .deny(message: "这类高危系统操作当前不会自动执行。")
             }
@@ -274,8 +278,11 @@ public enum ExecutionPolicy {
             )
         }
 
-        // 2. Desktop GUI actions: blocked in compatible mode; gated by desktopEnabled elsewhere.
+        // 2. Desktop GUI actions: blocked for restricted roles and in compatible mode; gated by desktopEnabled elsewhere.
         if steps.contains(where: { $0.action.desktop }) {
+            if memberRole.isRestricted {
+                return .deny(message: FamilyRole.restrictedActionPrompt)
+            }
             if entry == .compatible {
                 return .deny(message: "当前暂不支持控制电脑桌面。")
             }
@@ -333,6 +340,10 @@ public enum ExecutionPolicy {
                 return .allow(risk: .readOnly, resolvedHome: resolved)
             }
 
+            if memberRole.isRestricted {
+                return .deny(message: FamilyRole.restrictedActionPrompt)
+            }
+
             // Phone shortcut scenes are forwarded to iPhone for explicit user confirmation there.
             if writeSteps.allSatisfy({ $0.device.phoneName != nil }) {
                 return .allow(risk: .standardWrite, resolvedHome: resolved)
@@ -365,8 +376,11 @@ public enum ExecutionPolicy {
 
         // 3. Low-risk local memory operations (no confirmation required; pure local personal memory).
         if steps.allSatisfy({ $0.action.isMemory }) {
-            guard steps.count == 1 else {
+            guard steps.count == 1, let only = steps.first else {
                 return .deny(message: "记住或忘掉事情请一次说一条。")
+            }
+            if memberRole.isRestricted && only.action == .memoryForget {
+                return .deny(message: FamilyRole.restrictedActionPrompt)
             }
             return .allow(risk: .lowRisk, resolvedHome: [])
         }
@@ -376,12 +390,23 @@ public enum ExecutionPolicy {
             guard steps.count == 1, let only = steps.first else {
                 return .deny(message: "提醒、清单、简报或情景请一次说一条。")
             }
+            if memberRole.isRestricted {
+                let allowedForRestricted: Set<Tool> = [
+                    .familyTimerList, .familyTimerAdd, .familyListRead, .familyBriefing
+                ]
+                guard allowedForRestricted.contains(only.action) else {
+                    return .deny(message: FamilyRole.restrictedActionPrompt)
+                }
+            }
             let isReadOnly = [.familyTimerList, .familyListRead, .familyBriefing].contains(only.action)
             return .allow(risk: isReadOnly ? .readOnly : .lowRisk, resolvedHome: [])
         }
 
         // 4. Read-only Mac system health query and NAS/local library search (no confirmation required).
         if steps.allSatisfy({ $0.action == .macSystemStatus || $0.action == .librarySearch }) {
+            if memberRole.isRestricted {
+                return .deny(message: FamilyRole.restrictedActionPrompt)
+            }
             guard steps.count == 1 else {
                 return .deny(message: "请把查本机状态和搜文件分开说。")
             }
@@ -394,6 +419,9 @@ public enum ExecutionPolicy {
 
         // 5. Low-risk whitelisted everyday Mac app opening/switching (no confirmation required; strict injection/whitelist check).
         if steps.allSatisfy({ $0.action == .macOpenApp }) {
+            if memberRole.isRestricted {
+                return .deny(message: FamilyRole.restrictedActionPrompt)
+            }
             guard steps.count == 1, let only = steps.first else {
                 return .deny(message: "一次打开一个应用就好。")
             }

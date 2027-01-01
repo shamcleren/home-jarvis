@@ -412,8 +412,12 @@ public enum FamilySceneRunner {
         displayNames: [String: String] = [:],
         desktopEnabled: Bool = false,
         confirmationMode: ExecutionConfirmationMode = .defaultMode,
-        restrictToBoundTargets: Bool = false
+        restrictToBoundTargets: Bool = false,
+        memberRole: FamilyRole = .owner
     ) -> FamilySceneEvaluation {
+        if memberRole.isRestricted {
+            return .deny(message: FamilyRole.restrictedActionPrompt)
+        }
         guard !scene.actions.isEmpty else {
             return .empty(message: "「\(scene.name)」情景还没有配置具体动作，可以在 Mac 设置里的「家庭工具与情景」添加。")
         }
@@ -446,7 +450,8 @@ public enum FamilySceneRunner {
                 displayNames: displayNames,
                 desktopEnabled: desktopEnabled,
                 confirmationMode: confirmationMode,
-                restrictToBoundTargets: restrictToBoundTargets
+                restrictToBoundTargets: restrictToBoundTargets,
+                memberRole: memberRole
             )
             switch homeDecision {
             case .deny(let message):
@@ -470,7 +475,8 @@ public enum FamilySceneRunner {
                 displayNames: displayNames,
                 desktopEnabled: desktopEnabled,
                 confirmationMode: confirmationMode,
-                restrictToBoundTargets: restrictToBoundTargets
+                restrictToBoundTargets: restrictToBoundTargets,
+                memberRole: memberRole
             )
             switch decision {
             case .deny(let message):

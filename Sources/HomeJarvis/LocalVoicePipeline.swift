@@ -331,6 +331,9 @@ final class LocalVoicePipeline {
         return externalTTS == nil ? .unconfigured : .service(ttsEndpoint)
     }
 
+    var configuredASREndpoint: SpeechServiceEndpoint? { asrEndpoint }
+    var configuredTTSEndpoint: SpeechServiceEndpoint? { ttsEndpoint }
+
     var isReady: Bool {
         let asrReady = asrMode == .appleOnDevice || externalASR != nil || asrConfigError != nil
         let ttsReady = ttsMode == .appleSystem || externalTTS != nil || ttsConfigError != nil
@@ -434,6 +437,19 @@ final class LocalVoicePipeline {
         cancelActiveWork(notifyController: false, finishActiveTurnAsInterrupted: false)
         let feedback = Feedback("已取消收音", warning: true)
         controller?.finishRealtimeTurn(id: turnID, feedback: feedback, fromPhone: true)
+        if let controller {
+            controller.recordAuditEntry(AuditLogEntry(
+                memberName: controller.memberName.isEmpty ? "默认成员" : controller.memberName,
+                source: .iphone,
+                route: .fastPath,
+                outbound: .none,
+                summary: "iPhone 语音已取消收音",
+                actionsExecuted: [],
+                verified: true,
+                latencyMs: 0,
+                canceled: true
+            ))
+        }
         link.send(.turnDone(turnID: turnID, feedback: feedback))
     }
 
@@ -519,6 +535,9 @@ final class LocalVoicePipeline {
         var ttsTotalMs = 0
         var canceled = false
         var recognizedTranscript: String?
+        var auditAnswer = ""
+        var auditActions = [String]()
+        var auditVerified = true
 
         func emitMetrics() {
             let e2eMs = Self.elapsedMs(since: turnStart)
@@ -535,6 +554,26 @@ final class LocalVoicePipeline {
             Self.latencyLogger.info(
                 "voice_turn path=\(metrics.path, privacy: .public) asr_ms=\(metrics.asrMs) plan_ms=\(metrics.planMs) tts_ttfb_ms=\(metrics.ttsTTFBMs) tts_total_ms=\(metrics.ttsTotalMs) e2e_ms=\(metrics.e2eMs) canceled=\(metrics.canceled)"
             )
+            if let controller {
+                let route: AuditRoute = path == "fast" ? .fastPath : controller.lastTurnRoute
+                let outbound = controller.resolvedAuditOutbound(
+                    route: route,
+                    usedHomeAssistant: controller.lastTurnUsedHomeAssistant
+                )
+                let req = recognizedTranscript ?? "iPhone 语音"
+                let summaryText = auditAnswer.isEmpty ? req : "\(req) → \(auditAnswer)"
+                controller.recordAuditEntry(AuditLogEntry(
+                    memberName: controller.memberName.isEmpty ? "默认成员" : controller.memberName,
+                    source: .iphone,
+                    route: route,
+                    outbound: outbound,
+                    summary: summaryText,
+                    actionsExecuted: auditActions,
+                    verified: auditVerified && !canceled,
+                    latencyMs: e2eMs,
+                    canceled: canceled
+                ))
+            }
         }
 
         do {
@@ -577,9 +616,12 @@ final class LocalVoicePipeline {
                     completed: false,
                     observing: update.observing
                 ))
-            })
+            }, recordAudit: false, auditSource: .iphone)
             planMs = Self.elapsedMs(since: planStart)
             path = controller.lastTurnUsedFastPath ? "fast" : "llm"
+            auditActions = reply.actions ?? []
+            auditVerified = reply.warning != true
+            auditAnswer = (reply.answer ?? reply.message).trimmingCharacters(in: .whitespacesAndNewlines)
             try checkActive(token: token)
 
             if let pendingID = reply.pending {
@@ -653,6 +695,8 @@ final class LocalVoicePipeline {
                 emitMetrics()
                 return
             }
+            auditVerified = false
+            auditAnswer = error.localizedDescription
             emitMetrics()
             finishTurnWithError(
                 turnID: turnID,

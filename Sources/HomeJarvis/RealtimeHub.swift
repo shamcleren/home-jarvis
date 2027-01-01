@@ -1333,7 +1333,8 @@ final class RealtimeHub {
             rooms: rooms,
             desktopEnabled: controller.desktopEnabled,
             confirmationMode: controller.confirmationMode,
-            restrictToBoundTargets: controller.restrictToBoundTargets
+            restrictToBoundTargets: controller.restrictToBoundTargets,
+            memberRole: controller.activeMemberRole
         )
 
         let resolvedSteps: [HomeResolvedStep]

@@ -269,6 +269,17 @@ struct BrainPanel: View {
     @State private var newMCPAllowTools = ""
     @State private var newMCPReadOnly = true
 
+    // v0.4.5: Multi-member family sharing & transparent audit ledger
+    @State private var familyMembers = [FamilyMember]()
+    @State private var newFamilyMemberName = ""
+    @State private var newFamilyMemberRole: FamilyRole = .member
+    @State private var newFamilyMemberDevice = ""
+    @State private var newFamilyMemberScope = ""
+    @State private var auditFilter: AuditFilter = .all
+    @State private var auditEntries = [AuditLogEntry]()
+    @State private var auditStats = AuditSummaryStats(total: 0, cloudOutboundCount: 0, localOnlyCount: 0, deviceChangeCount: 0)
+    @State private var showClearAuditConfirm = false
+
     init(
         controller: Controller,
         defaults: UserDefaults = .standard,
@@ -391,6 +402,43 @@ struct BrainPanel: View {
             includeCompleted: true
         )
         familyScenes = await controller.familySceneStore.list()
+    }
+
+    private func reloadFamilyMembers() async {
+        familyMembers = await controller.familyMemberStore.list()
+    }
+
+    private func reloadAuditLogs() async {
+        auditStats = await controller.auditLogStore.stats(recentCount: 100)
+        auditEntries = await controller.auditLogStore.list(filter: auditFilter, limit: 60)
+    }
+
+    private func addFamilyMember() {
+        let name = newFamilyMemberName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            summary = "请填写成员名称"
+            return
+        }
+        let role = newFamilyMemberRole
+        let device = newFamilyMemberDevice.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scope = newFamilyMemberScope.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            do {
+                _ = try await controller.familyMemberStore.add(
+                    name: name,
+                    role: role,
+                    deviceIdentifier: device.isEmpty ? nil : device,
+                    memoryScope: scope.isEmpty ? nil : scope
+                )
+                newFamilyMemberName = ""
+                newFamilyMemberDevice = ""
+                newFamilyMemberScope = ""
+                await reloadFamilyMembers()
+                summary = "已添加家庭成员「\(name)」"
+            } catch {
+                summary = error.localizedDescription
+            }
+        }
     }
 
     private func addDraftSceneAction() {
@@ -1571,6 +1619,235 @@ struct BrainPanel: View {
         }
     }
 
+    private var localServicesOpsSection: some View {
+        GroupBox("7×24 本地三服务运维（LLM / ASR / TTS）") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(controller.servicesSnapshot?.summaryLabel ?? "尚未检查本地三服务状态")
+                        .font(.callout.bold())
+                    Spacer()
+                    Button("一键重检") {
+                        Task { await controller.inspectLocalServices() }
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.inspectingServices)
+                }
+                if let snap = controller.servicesSnapshot {
+                    Text("最近巡检：\(snap.checkedAt.formatted(date: .omitted, time: .standard))")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    ForEach(snap.records) { rec in
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(rec.service.shortName)
+                                .font(.caption2.bold())
+                                .frame(width: 34, alignment: .leading)
+                            Text(rec.state.label)
+                                .font(.caption2.bold())
+                                .foregroundStyle(rec.state == .healthy ? Color.green : (rec.state == .disabled ? Color.secondary : Color.orange))
+                                .frame(width: 42, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rec.detail).font(.caption).foregroundStyle(.secondary)
+                                if let hint = rec.recoveryHint {
+                                    Text(hint).font(.caption2).foregroundStyle(.orange)
+                                }
+                            }
+                        }
+                    }
+                    if let guidance = snap.degradedGuidance {
+                        Text(guidance).font(.caption).foregroundStyle(.orange)
+                    }
+                } else {
+                    Text("支持将本机 llama-server、whisper-server 与 Kokoro-FastAPI 通过 launchd 注册为开机自启与崩溃自拉起服务（强制绑定 127.0.0.1）。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
+    private var familyMembersSection: some View {
+        GroupBox("家庭成员与权限（多台 iPhone 共享中枢）") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("为家里不同成员设置角色与记忆作用域。儿童 / 访客默认仅允许只读状态查询、问答、基础媒体、普通计时器与查看清单；敏感写操作、Mac 控制与清空记忆会被温和拦截。")
+                    .font(.caption).foregroundStyle(.secondary)
+
+                if familyMembers.isEmpty {
+                    Text("尚未添加成员，默认以家长 / 主人身份运行。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(familyMembers) { member in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    Text(member.name).font(.callout.bold())
+                                    if controller.activeMember?.id == member.id {
+                                        Text("当前使用中")
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 6).padding(.vertical, 1)
+                                            .background(Color.green.opacity(0.15), in: Capsule())
+                                            .foregroundStyle(.green)
+                                    }
+                                    Picker("角色", selection: Binding(
+                                        get: { member.role },
+                                        set: { nextRole in
+                                            Task {
+                                                if let updated = try? await controller.familyMemberStore.updateRole(id: member.id, role: nextRole) {
+                                                    if controller.activeMember?.id == updated.id {
+                                                        controller.setActiveMember(updated)
+                                                    }
+                                                    await reloadFamilyMembers()
+                                                }
+                                            }
+                                        }
+                                    )) {
+                                        ForEach(FamilyRole.allCases, id: \.self) { role in
+                                            Text(role.label).tag(role)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 112)
+                                    Spacer()
+                                    if controller.activeMember?.id != member.id {
+                                        Button("设为当前") {
+                                            controller.setActiveMember(member)
+                                            memberName = member.name
+                                            summary = "已切换当前成员为「\(member.name)」（\(member.role.shortLabel)）"
+                                        }.controlSize(.mini)
+                                    }
+                                    Button("删除", role: .destructive) {
+                                        Task {
+                                            _ = try? await controller.familyMemberStore.remove(id: member.id)
+                                            if controller.activeMember?.id == member.id {
+                                                controller.setActiveMember(nil)
+                                            }
+                                            await reloadFamilyMembers()
+                                        }
+                                    }.controlSize(.mini)
+                                }
+                                HStack(spacing: 8) {
+                                    Text("记忆作用域：\(member.effectiveMemoryScope().label)")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                    if let dev = member.deviceIdentifier {
+                                        Text("设备：\(dev)")
+                                            .font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let pairing = controller.pairing {
+                                    let payload = FamilyPairingPayload.make(pairing: pairing, member: member)
+                                    Text("扫码配对载荷：\(payload.summaryLine)")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            if member.id != familyMembers.last?.id {
+                                Divider()
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("新增家庭成员").font(.caption.bold())
+                    HStack(spacing: 6) {
+                        TextField("成员名称（如 爸爸、小朋友）", text: $newFamilyMemberName)
+                            .textFieldStyle(.roundedBorder)
+                        Picker("角色", selection: $newFamilyMemberRole) {
+                            ForEach(FamilyRole.allCases, id: \.self) { role in
+                                Text(role.label).tag(role)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 112)
+                    }
+                    HStack(spacing: 6) {
+                        TextField("关联 iPhone 标识（可选）", text: $newFamilyMemberDevice)
+                            .textFieldStyle(.roundedBorder)
+                        TextField("记忆作用域（默认成员名，或 家庭）", text: $newFamilyMemberScope)
+                            .textFieldStyle(.roundedBorder)
+                        Button("添加") { addFamilyMember() }
+                            .controlSize(.small)
+                            .disabled(newFamilyMemberName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    Text("安全承诺：成员扫码配对载荷仅含局域网/Tailnet 中枢地址与成员身份，严禁携带任何云端 API Key。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
+    private var auditLogSection: some View {
+        GroupBox("数据与动作审计台账（本地有界 · 自动脱敏）") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label(auditStats.headline, systemImage: auditStats.cloudOutboundCount == 0 ? "checkmark.shield.fill" : "exclamationmark.shield")
+                        .font(.callout.bold())
+                        .foregroundStyle(auditStats.cloudOutboundCount == 0 ? Color.green : Color.orange)
+                    Spacer()
+                    Button("刷新") {
+                        Task { await reloadAuditLogs() }
+                    }.controlSize(.mini)
+                    if auditStats.total > 0 {
+                        Button("清空日志", role: .destructive) {
+                            showClearAuditConfirm = true
+                        }.controlSize(.mini)
+                    }
+                }
+
+                Picker("筛选", selection: $auditFilter) {
+                    ForEach(AuditFilter.allCases, id: \.self) { f in
+                        Text(f.label).tag(f)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: auditFilter) {
+                    Task { await reloadAuditLogs() }
+                }
+
+                if auditEntries.isEmpty {
+                    Text("当前筛选条件下暂无交互审计记录。")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(auditEntries.prefix(25)) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(item.timestamp.formatted(date: .omitted, time: .standard))
+                                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                    Text("\(item.memberName) · \(item.source.label)")
+                                        .font(.caption2.bold())
+                                    Text(item.route.label)
+                                        .font(.caption2)
+                                        .padding(.horizontal, 5).padding(.vertical, 1)
+                                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                                    Text(item.outbound.label)
+                                        .font(.caption2)
+                                        .foregroundStyle(item.outbound == .cloud ? Color.orange : Color.green)
+                                    Spacer()
+                                    Text("\(item.latencyMs) ms")
+                                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                }
+                                Text(item.summary)
+                                    .font(.caption)
+                                    .lineLimit(2)
+                                if !item.actionsExecuted.isEmpty {
+                                    Text("执行：\(item.actionsExecuted.joined(separator: " / ")) · \(item.verified ? "已核验" : "告警")")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            if item.id != auditEntries.prefix(25).last?.id {
+                                Divider()
+                            }
+                        }
+                    }
+                }
+
+                Text("最多保留最近 \(AuditLogStore.defaultMaxEntries) 条交互记录，自动抹除 sk-/Bearer/token 等敏感凭证，零公网外传。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -1596,13 +1873,19 @@ struct BrainPanel: View {
 
                 localSpeechSection
 
+                localServicesOpsSection
+
                 personaSection
+
+                familyMembersSection
 
                 memoryGovernanceSection
 
                 familyUtilitySection
 
                 librarySearchSection
+
+                auditLogSection
 
                 DisclosureGroup("本机知识库安全挂载（Markdown / Obsidian，默认关闭）") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -1733,6 +2016,8 @@ struct BrainPanel: View {
             Task {
                 await reloadMemories()
                 await reloadFamilyUtilities()
+                await reloadFamilyMembers()
+                await reloadAuditLogs()
             }
         }
         .alert("确认清空全部记忆？", isPresented: $showClearMemoryConfirm) {
@@ -1748,6 +2033,18 @@ struct BrainPanel: View {
             }
         } message: {
             Text("此操作会删除本机保存的所有家庭与个人长期记忆，且无法恢复。")
+        }
+        .alert("确认清空审计日志？", isPresented: $showClearAuditConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("清空日志", role: .destructive) {
+                Task {
+                    try? await controller.auditLogStore.clearAll()
+                    await reloadAuditLogs()
+                    summary = "已清空本机审计台账"
+                }
+            }
+        } message: {
+            Text("此操作会清除本机保存的交互与动作审计记录，且无法恢复。")
         }
     }
 }
