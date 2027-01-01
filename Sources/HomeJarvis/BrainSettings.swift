@@ -227,9 +227,22 @@ struct BrainPanel: View {
     @AppStorage private var geminiLimit: Int
     @AppStorage private var openAILimit: Int
 
+    // Persona & transparent local memory governance
+    @State private var personaStyle: PersonaStyle
+    @State private var personaAssistantName: String
+    @State private var personaUserTitle: String
+    @State private var personaCustomTrait: String
+
     // Stage 7 & 8: Generic local opt-in extensions (zero hardcoded user paths)
     @State private var memberName = ""
-    @State private var memoryCount = 0
+    @State private var memories = [MemoryItem]()
+    @State private var memoryFilterQuery = ""
+    @State private var memoryScopeFilter = "all" // "all" | "shared" | "personal"
+    @State private var editingMemoryID: String?
+    @State private var draftMemoryFact = ""
+    @State private var draftMemoryScope = "家庭"
+    @State private var draftMemoryTags = ""
+    @State private var showClearMemoryConfirm = false
     @State private var vaultEnabled = false
     @State private var vaultRootPath = ""
     @State private var vaultReadSubdirs = ""
@@ -309,8 +322,90 @@ struct BrainPanel: View {
         ))
         _asrDraft = State(initialValue: LocalSpeechSettings.ASRDraft(from: LocalSpeechSettings.savedASR(in: defaults)))
         _ttsDraft = State(initialValue: LocalSpeechSettings.TTSDraft(from: LocalSpeechSettings.savedTTS(in: defaults)))
+        let savedPersona = defaults === UserDefaults.standard
+            ? controller.persona
+            : AssistantPersona.load(from: defaults)
+        _personaStyle = State(initialValue: savedPersona.style)
+        _personaAssistantName = State(initialValue: savedPersona.assistantName)
+        _personaUserTitle = State(initialValue: savedPersona.userTitle)
+        _personaCustomTrait = State(initialValue: savedPersona.customTrait)
         _geminiLimit = AppStorage(wrappedValue: 0, "jarvis.limit.Gemini", store: defaults)
         _openAILimit = AppStorage(wrappedValue: 0, "jarvis.limit.OpenAI", store: defaults)
+    }
+
+    private var draftPersona: AssistantPersona {
+        AssistantPersona(
+            style: personaStyle,
+            assistantName: personaAssistantName,
+            userTitle: personaUserTitle,
+            customTrait: personaCustomTrait
+        )
+    }
+
+    private var filteredMemories: [MemoryItem] {
+        let q = memoryFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return memories.filter { item in
+            switch memoryScopeFilter {
+            case "shared":
+                guard item.scope == .shared else { return false }
+            case "personal":
+                if case .shared = item.scope { return false }
+            default:
+                break
+            }
+            guard !q.isEmpty else { return true }
+            return item.key.lowercased().contains(q)
+                || item.value.lowercased().contains(q)
+                || item.scope.label.lowercased().contains(q)
+                || item.tags.joined(separator: " ").lowercased().contains(q)
+        }
+    }
+
+    private func reloadMemories() async {
+        memories = await controller.memoryStore.listAll()
+    }
+
+    private func savePersonaOnly() {
+        let next = draftPersona.normalized()
+        personaAssistantName = next.assistantName
+        personaUserTitle = next.userTitle
+        personaCustomTrait = next.customTrait
+        controller.updatePersona(next, defaults: defaults)
+        summary = "已保存人设与称呼设置"
+    }
+
+    private func submitMemoryDraft() {
+        let fact = draftMemoryFact.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !fact.isEmpty else {
+            summary = "请填写要记住的内容"
+            return
+        }
+        let tags = draftMemoryTags
+            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == " " })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let fallbackMember = memberName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scope = MemoryScope.parse(draftMemoryScope, member: fallbackMember.isEmpty ? nil : fallbackMember)
+        let editID = editingMemoryID
+        Task {
+            do {
+                if let editID {
+                    _ = try await controller.memoryStore.update(id: editID, fact: fact, scope: scope, tags: tags)
+                    summary = "已更新本机记忆"
+                } else {
+                    _ = try await controller.memoryStore.rememberFact(fact, scope: scope, tags: tags)
+                    summary = "已保存到本机长期记忆"
+                }
+                await controller.realtimeHub.reloadExtensionContext()
+                await reloadMemories()
+                editingMemoryID = nil
+                draftMemoryFact = ""
+                draftMemoryTags = ""
+                draftMemoryScope = "家庭"
+            } catch {
+                summary = error.localizedDescription
+            }
+        }
     }
 
     private func resolvedOpenAIKey() -> String {
@@ -574,6 +669,7 @@ struct BrainPanel: View {
     }
 
     private func saveExtensions() {
+        controller.updatePersona(draftPersona, defaults: defaults)
         guard defaults === UserDefaults.standard else { return }
         controller.memberName = memberName
         let dirs = vaultReadSubdirs
@@ -944,6 +1040,168 @@ struct BrainPanel: View {
         }
     }
 
+    private var personaSection: some View {
+        GroupBox("人设与称呼（本地 / 云端 / 实时语音统一）") {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("说话风格", selection: $personaStyle) {
+                    ForEach(PersonaStyle.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                Text(personaStyle.summary)
+                    .font(.caption).foregroundStyle(.secondary)
+
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("助手名称").font(.caption.bold())
+                        TextField(AssistantPersona.defaultAssistantName, text: $personaAssistantName)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("对你的称呼（可选）").font(.caption.bold())
+                        TextField("例如：主人、爸妈或自定义名字", text: $personaUserTitle)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自定义性格补充（一句以内，可选）").font(.caption.bold())
+                    TextField("例如：说话温柔幽默，关心家人作息", text: $personaCustomTrait)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("口吻预览：").font(.caption.bold()).foregroundStyle(.secondary)
+                    Text("「\(draftPersona.previewLine())」")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 2)
+
+                HStack {
+                    Text("切换本地 7B、云端规划或 Realtime 实时语音时，共用同一套人设与称呼。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("保存人设") { savePersonaOnly() }.controlSize(.small)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
+    private var memoryGovernanceSection: some View {
+        GroupBox("本机长期记忆治理（跨模型共享）") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("仅存本机，切换本地/云端模型共享，不会未经授权外传。")
+                    .font(.caption).foregroundStyle(.secondary)
+
+                HStack {
+                    Text("当前成员名称")
+                    TextField("留空表示仅使用家庭共享记忆", text: $memberName).textFieldStyle(.roundedBorder)
+                }
+
+                Divider()
+
+                // Add or edit a single memory item
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(editingMemoryID == nil ? "手工新增记忆" : "正在编辑选中记忆")
+                        .font(.caption.bold())
+                    TextField("例如：看电影时喜欢把客厅灯调到 20%", text: $draftMemoryFact)
+                        .textFieldStyle(.roundedBorder)
+                    HStack(spacing: 8) {
+                        TextField("作用域（默认 家庭，或成员名）", text: $draftMemoryScope)
+                            .textFieldStyle(.roundedBorder)
+                        TextField("标签（可选，逗号分隔）", text: $draftMemoryTags)
+                            .textFieldStyle(.roundedBorder)
+                        if editingMemoryID != nil {
+                            Button("取消") {
+                                editingMemoryID = nil
+                                draftMemoryFact = ""
+                                draftMemoryTags = ""
+                                draftMemoryScope = "家庭"
+                            }.controlSize(.small)
+                        }
+                        Button(editingMemoryID == nil ? "添加记忆" : "保存修改") {
+                            submitMemoryDraft()
+                        }.controlSize(.small)
+                    }
+                }
+
+                Divider()
+
+                // Filter bar
+                HStack(spacing: 8) {
+                    TextField("按关键字或成员筛选记忆…", text: $memoryFilterQuery)
+                        .textFieldStyle(.roundedBorder)
+                    Picker("作用域筛选", selection: $memoryScopeFilter) {
+                        Text("全部").tag("all")
+                        Text("家庭共享").tag("shared")
+                        Text("个人").tag("personal")
+                    }
+                    .labelsHidden()
+                    .frame(width: 96)
+                }
+
+                if filteredMemories.isEmpty {
+                    Text(memories.isEmpty ? "本机还没有保存长期记忆。" : "当前筛选条件下没有匹配的记忆。")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(filteredMemories.prefix(30)) { item in
+                            HStack(alignment: .top, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(item.scope.label)
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.accentColor.opacity(0.12))
+                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                                        if !item.tags.isEmpty {
+                                            Text(item.tags.joined(separator: " · "))
+                                                .font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Text(item.displayFact)
+                                        .font(.caption)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer()
+                                Button("编辑") {
+                                    editingMemoryID = item.id
+                                    draftMemoryFact = item.fact
+                                    draftMemoryScope = item.scope.shortLabel
+                                    draftMemoryTags = item.tags.joined(separator: ", ")
+                                }.controlSize(.mini)
+                                Button("遗忘", role: .destructive) {
+                                    Task {
+                                        _ = try? await controller.memoryStore.forgetByID(item.id)
+                                        await controller.realtimeHub.reloadExtensionContext()
+                                        await reloadMemories()
+                                    }
+                                }.controlSize(.mini)
+                            }
+                            .padding(.vertical, 2)
+                            if item.id != filteredMemories.prefix(30).last?.id {
+                                Divider()
+                            }
+                        }
+                    }
+                }
+
+                HStack {
+                    Text("本机共 \(memories.count) 条记忆（Application Support/HomeJarvis/memory.json）")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Spacer()
+                    if !memories.isEmpty {
+                        Button("清空全部记忆", role: .destructive) {
+                            showClearMemoryConfirm = true
+                        }.controlSize(.small)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -969,28 +1227,9 @@ struct BrainPanel: View {
 
                 localSpeechSection
 
-                GroupBox("本机长期记忆与成员（可选）") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("当前成员名称")
-                            TextField("留空表示仅使用家庭共享记忆", text: $memberName).textFieldStyle(.roundedBorder)
-                        }
-                        HStack {
-                            Text("本机已存记忆：\(memoryCount) 条（存储在 Application Support/HomeJarvis/memory.json）")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            if memoryCount > 0 {
-                                Button("清空记忆", role: .destructive) {
-                                    Task {
-                                        try? await controller.memoryStore.clearAll()
-                                        await controller.realtimeHub.reloadExtensionContext()
-                                        memoryCount = 0
-                                    }
-                                }.controlSize(.small)
-                            }
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-                }
+                personaSection
+
+                memoryGovernanceSection
 
                 DisclosureGroup("本机知识库安全挂载（Markdown / Obsidian，默认关闭）") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -1118,9 +1357,22 @@ struct BrainPanel: View {
             vaultInboxSubdir = vaultCfg.inboxSubdir
             mcpServers = MCPServerConfig.loadAll()
             Task {
-                let member = controller.memberName.isEmpty ? nil : controller.memberName
-                memoryCount = await controller.memoryStore.list(member: member).count
+                await reloadMemories()
             }
+        }
+        .alert("确认清空全部记忆？", isPresented: $showClearMemoryConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("清空全部", role: .destructive) {
+                Task {
+                    try? await controller.memoryStore.clearAll()
+                    await controller.realtimeHub.reloadExtensionContext()
+                    await reloadMemories()
+                    editingMemoryID = nil
+                    summary = "已清空本机全部长期记忆"
+                }
+            }
+        } message: {
+            Text("此操作会删除本机保存的所有家庭与个人长期记忆，且无法恢复。")
         }
     }
 }

@@ -205,7 +205,7 @@ public struct HomeHub: Sendable {
         }
         let data = try await request("states")
         guard let states = try? JSONDecoder().decode([Entry].self,from:data) else {
-            throw Problem.message("无法读取 Home Assistant 实体列表")
+            throw Problem.message("没能读到家里的设备列表，请稍后再试。")
         }
         return states.compactMap { entry -> HomeBinding? in
             let id = entry.entity_id

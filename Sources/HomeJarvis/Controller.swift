@@ -51,13 +51,21 @@ final class Controller {
     @ObservationIgnored var onClick: ((CGPoint) -> Void)?
 
     @ObservationIgnored lazy var realtimeHub = RealtimeHub(controller: self)
-    @ObservationIgnored let memoryStore = MemoryStore()
+    @ObservationIgnored let memoryStore: MemoryStore
     @ObservationIgnored let knowledgeVault = LocalKnowledgeVault(config: KnowledgeVaultConfig.load())
     @ObservationIgnored let mcpRegistry = MCPRegistry(configs: MCPServerConfig.loadAll())
+    var persona: AssistantPersona = AssistantPersona.load()
     var realtimeEnabled = false
     var realtimeModel: RealtimeModel = .mini
     var realtimeVoice: RealtimeVoice = .marin
     var realtimePhoneTurn = false
+
+    func updatePersona(_ next: AssistantPersona, defaults: UserDefaults? = nil) {
+        let normalized = next.normalized()
+        persona = normalized
+        normalized.save(to: defaults ?? userDefaults ?? .standard)
+        realtimeHub.refreshSessionConfig()
+    }
 
     var memberName: String {
         get { UserDefaults.standard.string(forKey: "jarvis.memberName") ?? "" }
@@ -97,11 +105,17 @@ final class Controller {
     init(
         hub: HomeHub? = HomeSettings.load(),
         media: @escaping Media.Handler = Media.perform,
-        audio: @escaping AudioHandler = SystemAudio.perform
+        audio: @escaping AudioHandler = SystemAudio.perform,
+        memoryStore: MemoryStore = MemoryStore(),
+        persona: AssistantPersona? = nil
     ) {
         self.hub = hub
         self.media = media
         self.audio = audio
+        self.memoryStore = memoryStore
+        if let persona {
+            self.persona = persona.normalized()
+        }
     }
 
     func clearHistory() {
@@ -372,6 +386,7 @@ final class Controller {
         automatic = defaults.object(forKey:"jarvis.autoDesktop") as? Bool ?? true
         confirmationMode = ExecutionPolicy.loadConfirmationMode(in: defaults)
         restrictToBoundTargets = ExecutionPolicy.loadRestrictToBoundTargets(in: defaults)
+        persona = AssistantPersona.load(from: defaults)
 
         let resolvedPolicy = withoutActuallyEscaping(cloudKeyLoader) { escapingLoader in
             BrainSettings.dataPolicy(defaults, loadKey: escapingLoader)
@@ -945,6 +960,57 @@ final class Controller {
                 return reply(prompt)
             }
         }
+        func executeMemorySteps(_ steps: [ToolCall], sentence: String) async throws -> Feedback {
+            guard !shortcut else { throw Problem.message("请改用语音或手机遥控器来管理记忆。") }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            guard steps.count == 1, let step = steps.first, step.action.isMemory else {
+                return reply("记住或忘掉事情请一次说一条。", warning: true)
+            }
+            let currentMember = memberName.isEmpty ? nil : memberName
+            switch step.action {
+            case .memoryRemember:
+                if ExecutionPolicy.isMemoryWriteSuppressedByUtterance(sentence) {
+                    return reply("好的，这条我先不记下来。")
+                }
+                let scope = MemoryScope.parse(step.scope, member: currentMember)
+                let saved = try await memoryStore.rememberFact(step.text, scope: scope)
+                await realtimeHub.reloadExtensionContext(pushSessionUpdate: false)
+                reportStep("已记住：\(saved.displayFact)", true)
+                remember(sentence + " → 已记住：" + saved.displayFact, channel: channel)
+                return reply("好，记住了。")
+            case .memoryRecall:
+                let hits = step.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? await memoryStore.list(member: currentMember)
+                    : await memoryStore.search(query: step.text, member: currentMember, limit: 5)
+                if hits.isEmpty {
+                    let answer = "我这边暂时还没记过这个，你可以直接告诉我让我记住。"
+                    remember(sentence + " → " + answer, channel: channel)
+                    return reply(answer)
+                }
+                let summaryItems = hits.prefix(3).map(\.displayFact).joined(separator: "；")
+                let spoken = hits.count == 1
+                    ? "我记得，\(summaryItems)。"
+                    : "我记得这些：\(summaryItems)。"
+                reportStep("查到 \(hits.count) 条本机记忆", true, activity: .looking)
+                remember(sentence + " → " + spoken, channel: channel)
+                return reply(spoken)
+            case .memoryForget:
+                let removed = try await memoryStore.forget(keyOrID: step.text, member: currentMember)
+                if removed {
+                    await realtimeHub.reloadExtensionContext(pushSessionUpdate: false)
+                    reportStep("已从本机遗忘：\(step.text)", true)
+                    let answer = "好，这条我帮你在本地忘掉了。"
+                    remember(sentence + " → " + answer, channel: channel)
+                    return reply(answer)
+                }
+                let answer = "我翻了一下本机记忆，没找到相关那条。"
+                remember(sentence + " → " + answer, channel: channel)
+                return reply(answer)
+            default:
+                return reply("这个操作我暂时还办不到。", warning: true)
+            }
+        }
         do {
             switch request {
             case .ping, .stop, .interrupt, .realtimeSession: return Feedback("已连接")
@@ -1143,10 +1209,20 @@ final class Controller {
                     } else {
                         state = "支持对话与低风险媒体控制"
                     }
+                    let currentMember = memberName.isEmpty ? nil : memberName
+                    let memoryContext = await memoryStore.promptContext(member: currentMember, maxItems: 6, maxChars: 360)
                     let proposal: Plan
                     do {
-                        proposal = try await planText(using: compatibleBrain, text: targets.current,
-                            context: previous, state: state, mediaOnly: false, fixtures: fixtures)
+                        proposal = try await planText(
+                            using: compatibleBrain,
+                            text: targets.current,
+                            context: previous,
+                            state: state,
+                            mediaOnly: false,
+                            fixtures: fixtures,
+                            persona: persona,
+                            memoryContext: memoryContext
+                        )
                     } catch {
                         if error is CancellationError { throw error }
                         try Task.checkCancellation()
@@ -1163,16 +1239,16 @@ final class Controller {
                                 if case .media(let mediaSteps) = verified {
                                     let outputs = try await executeCompatibleMedia(mediaSteps, sentence: sentence, session: session)
                                     guard generation == session else { return Feedback("已停止", warning: true) }
-                                    let prefix = compatibleBrain.endpoint.isLoopback ? "本地模型离线" : "兼容模型离线"
-                                    let detail = outputs.last ?? "已执行媒体操作"
-                                    let notice = "\(prefix)，已由规则模式处理：\(detail)"
+                                    let prefix = compatibleBrain.endpoint.isLoopback ? "本地模型暂时离线" : "模型服务暂时离线"
+                                    let detail = outputs.last ?? "已经帮你调好播放了"
+                                    let notice = "\(prefix)，我先直接帮你处理了：\(detail)"
                                     remember(sentence + " → " + notice, channel: channel)
                                     return reply(notice)
                                 }
                             }
                             let offlineMessage = compatibleBrain.endpoint.isLoopback
-                                ? "本地兼容模型离线或无法连接，未回落云端，请检查本地模型服务状态"
-                                : "兼容模型服务离线或无法连接，未回落云端，请检查服务地址和网络状态"
+                                ? "本地模型暂时离线连不上，未回落云端，请检查一下本机服务。"
+                                : "模型服务暂时离线连不上，未回落云端，请检查一下服务地址和网络。"
                             throw Problem.message(offlineMessage)
                         }
                         throw error
@@ -1184,6 +1260,10 @@ final class Controller {
                         let plain = try validatedProposal.checked(mediaOnly: false, desktop: false)
                         remember(sentence + " → " + plain.reply, channel: channel)
                         return reply(plain.reply)
+                    }
+                    if validatedProposal.steps.allSatisfy({ $0.action.isMemory }) {
+                        let checkedMemory = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        return try await executeMemorySteps(checkedMemory.steps, sentence: sentence)
                     }
                     if validatedProposal.steps.allSatisfy({ $0.action.household }) {
                         let resolvedPlan: Plan
@@ -1255,11 +1335,17 @@ final class Controller {
                         state = targets.focused ? targets.context : state + targets.context
                     }
                     if let opened = live.opened { state += " · 已提前打开" + (opened.localizedName ?? "播放器") + "，仍需返回完整动作" }
+                    let currentMember = memberName.isEmpty ? nil : memberName
+                    let memoryContext = shortcut ? "" : await memoryStore.promptContext(member: currentMember, maxItems: 10, maxChars: 600)
                     let proposal = try await planText(using: brain, text: targets?.current ?? sentence,
                                                       context: previous, state: state,
-                                                      mediaOnly: shortcut, fixtures: targets?.allowedNames)
+                                                      mediaOnly: shortcut, fixtures: targets?.allowedNames,
+                                                      persona: persona, memoryContext: memoryContext)
                     guard generation == session, !shortcut || shortSession == shortcutID else { return Feedback("已停止",warning:true) }
                     let plan = try (targets?.resolve(proposal) ?? proposal).checked(mediaOnly:shortcut, desktop:desktopEnabled)
+                    if plan.steps.allSatisfy({ $0.action.isMemory }), !plan.steps.isEmpty {
+                        return try await executeMemorySteps(plan.steps, sentence: sentence)
+                    }
                     // Resolve all named apps before starting a multi-step request.
                     if plan.steps.count > 1 {
                         for step in plan.steps where step.action == .openApp {
@@ -1386,9 +1472,19 @@ final class Controller {
         context: [String],
         state: String,
         mediaOnly: Bool,
-        fixtures: [String]?
+        fixtures: [String]?,
+        persona: AssistantPersona = .default,
+        memoryContext: String = ""
     ) async throws -> Plan {
-        try await planner.plan(text, context: context, state: state, mediaOnly: mediaOnly, fixtures: fixtures)
+        try await planner.plan(
+            text,
+            context: context,
+            state: state,
+            mediaOnly: mediaOnly,
+            fixtures: fixtures,
+            persona: persona,
+            memoryContext: memoryContext
+        )
     }
 
     private static func mentionsHousehold(_ sentence: String, bindings: [HomeBinding]) -> Bool {
@@ -1462,28 +1558,28 @@ final class Controller {
         guard !steps.isEmpty else {
             throw Problem.message("没有可执行的操作")
         }
-        // Hard safety boundary: compatible mode can NEVER run home writes or desktop GUI actions.
+        // Hard safety boundary: compatible mode can NEVER run desktop GUI actions; home writes go through dispatchHomeSteps.
         if steps.contains(where: { $0.action.desktop || ($0.action.household && $0.action != .homeStatus) }) {
-            throw Problem.message("兼容模式禁止执行家居写操作或桌面控制，已拒绝")
+            throw Problem.message("这边暂时还帮不了你直接操作这项功能。")
         }
         guard steps.allSatisfy(CompatibleBrain.isValidCompatibleStep) else {
-            throw Problem.message("兼容模式仅允许只读设备查询和低风险媒体控制，已拒绝")
+            throw Problem.message("这个操作我暂时还办不到。")
         }
         if steps.allSatisfy({ $0.action == .homeStatus }) {
             guard let allowed = allowedFixtures, !allowed.isEmpty else {
-                throw Problem.message("当前兼容模型仅支持纯对话、明确设备的只读状态查询和低风险媒体控制，未执行操作")
+                throw Problem.message("家里还没绑定可查询的设备。")
             }
             let items = try steps.map { try HomeOperation($0, bindings: readOnlyBindings) }
             guard items.allSatisfy({ !$0.device.isScene && $0.device.phoneName == nil }) else {
-                throw Problem.message("当前兼容模型仅支持只读状态查询，不支持场景或快捷指令")
+                throw Problem.message("查状态目前只支持家里的灯具和开关。")
             }
             return .homeStatus(items)
         }
         guard steps.allSatisfy({ CompatibleBrain.allowedMediaTools.contains($0.action) }) else {
-            throw Problem.message("兼容模式不允许混合家居查询与媒体控制，已拒绝")
+            throw Problem.message("请把查设备和调播放分开说。")
         }
         guard automatic else {
-            throw Problem.message("已关闭自动执行，未执行媒体控制")
+            throw Problem.message("你关了自动执行，我先没帮你调播放。")
         }
         return .media(steps)
     }
@@ -1497,11 +1593,11 @@ final class Controller {
         for step in steps {
             try Task.checkCancellation()
             guard generation == session else { throw CancellationError() }
-            guard !Self.veto(sentence) else { throw Problem.message("已取消，未执行操作") }
-            guard automatic else { throw Problem.message("已关闭自动执行，未执行媒体控制") }
+            guard !Self.veto(sentence) else { throw Problem.message("好的，已经取消了。") }
+            guard automatic else { throw Problem.message("你关了自动执行，我先没帮你调播放。") }
             guard CompatibleBrain.allowedMediaTools.contains(step.action),
                   CompatibleBrain.isValidCompatibleStep(step) else {
-                throw Problem.message("兼容模式禁止执行该动作，已拒绝")
+                throw Problem.message("这个操作我暂时还办不到。")
             }
             let output: String
             if step.action.media {

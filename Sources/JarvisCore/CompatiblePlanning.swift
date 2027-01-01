@@ -2,6 +2,29 @@ import Foundation
 
 public protocol TextPlanner: Sendable {
     func plan(_ text: String, context: [String], state: String, mediaOnly: Bool, fixtures: [String]?) async throws -> Plan
+    func plan(
+        _ text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]?,
+        persona: AssistantPersona,
+        memoryContext: String
+    ) async throws -> Plan
+}
+
+extension TextPlanner {
+    public func plan(
+        _ text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]?,
+        persona: AssistantPersona,
+        memoryContext: String
+    ) async throws -> Plan {
+        try await plan(text, context: context, state: state, mediaOnly: mediaOnly, fixtures: fixtures)
+    }
 }
 
 extension CloudBrain: TextPlanner {}
@@ -13,6 +36,8 @@ extension CompatibleBrain: TextPlanner {
     public static let homeControlToolName = "home_control"
     /// The restricted low-risk local media/volume tool exposed during compatible planning.
     public static let mediaToolName = "media_control"
+    /// The low-risk local long-term memory tool shared across Local, Cloud, and Realtime modes.
+    public static let memoryToolName = "memory"
 
     /// Household tools permitted in compatible mode (still subject to unified `ExecutionPolicy`
     /// whitelist verification, risk tiering, and high-risk confirmation).
@@ -26,6 +51,11 @@ extension CompatibleBrain: TextPlanner {
         .systemVolume, .adjustSystemVolume, .muteSystem, .unmuteSystem
     ]
 
+    /// Low-risk local memory operations permitted in compatible mode (pure local, no confirmation).
+    public static let allowedMemoryTools: Set<Tool> = [
+        .memoryRemember, .memoryRecall, .memoryForget
+    ]
+
     private static let homeControlActionNames = [
         "turn_on", "turn_off", "set_brightness", "dim", "brighten", "activate_scene"
     ]
@@ -33,6 +63,10 @@ extension CompatibleBrain: TextPlanner {
     private static let mediaActionNames = [
         "pause", "play", "next", "previous", "seek",
         "set_volume", "adjust_volume", "mute", "unmute"
+    ]
+
+    private static let memoryActionNames = [
+        "remember", "recall", "forget"
     ]
 
     private static let maxResponseBytes = 262_144
@@ -47,6 +81,29 @@ extension CompatibleBrain: TextPlanner {
             state: state,
             mediaOnly: mediaOnly,
             fixtures: fixtures,
+            persona: .default,
+            memoryContext: "",
+            allowTools: true
+        )
+    }
+
+    public func plan(
+        _ text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]? = nil,
+        persona: AssistantPersona = .default,
+        memoryContext: String = ""
+    ) async throws -> Plan {
+        try await planInternal(
+            text,
+            context: context,
+            state: state,
+            mediaOnly: mediaOnly,
+            fixtures: fixtures,
+            persona: persona,
+            memoryContext: memoryContext,
             allowTools: true
         )
     }
@@ -61,11 +118,13 @@ extension CompatibleBrain: TextPlanner {
             state: "",
             mediaOnly: false,
             fixtures: nil,
+            persona: .default,
+            memoryContext: "",
             allowTools: false
         )
         try Task.checkCancellation()
         guard result.steps.isEmpty else {
-            throw Problem.message("连接测试返回了非预期动作，未通过")
+            throw Problem.message("连接测试返回了意外动作，还没通过。")
         }
         let elapsed = start.duration(to: .now).components
         let ms = max(0, elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000)
@@ -75,39 +134,49 @@ extension CompatibleBrain: TextPlanner {
 
     /// Checks whether a single step satisfies the compatible-mode hard safety boundary.
     public static func isValidCompatibleStep(_ step: ToolCall) -> Bool {
-        step.valid && (allowedHomeTools.contains(step.action) || allowedMediaTools.contains(step.action))
+        step.valid && (
+            allowedHomeTools.contains(step.action)
+            || allowedMediaTools.contains(step.action)
+            || allowedMemoryTools.contains(step.action)
+        )
     }
 
     /// Enforces the compatible-mode hard safety boundary on a parsed plan:
     /// empty, all `.homeStatus` (unique, <= 6), all home writes (unique, <= 6, scenes standalone),
-    /// or all low-risk media/volume actions — never desktop actions, and never mixing categories.
+    /// all low-risk media/volume actions, or a single local memory action — never desktop actions, and never mixing categories.
     public static func validateCompatiblePlan(_ plan: Plan) throws -> Plan {
         guard !plan.steps.isEmpty else { return plan }
         guard plan.steps.count <= maxQueryTargets else {
-            throw Problem.message("一次最多处理 \(maxQueryTargets) 项操作，请分次说明。")
+            throw Problem.message("一次最多处理 \(maxQueryTargets) 项操作，请分次说。")
         }
         for step in plan.steps {
             guard step.valid else {
-                throw Problem.message("操作参数不完整，暂时没法执行。")
+                throw Problem.message("刚才没太听明白具体怎么操作，麻烦再说一遍。")
             }
             if step.action.desktop {
-                throw Problem.message("当前暂不支持控制电脑桌面。")
+                throw Problem.message("这边暂时还帮不了你直接操作电脑桌面。")
             }
-            guard allowedHomeTools.contains(step.action) || allowedMediaTools.contains(step.action) else {
-                throw Problem.message("这个操作暂时不支持。")
+            guard allowedHomeTools.contains(step.action)
+                    || allowedMediaTools.contains(step.action)
+                    || allowedMemoryTools.contains(step.action) else {
+                throw Problem.message("这个操作我暂时还办不到。")
             }
         }
         let hasHomeStatus = plan.steps.contains { $0.action == .homeStatus }
         let hasHomeWrite = plan.steps.contains { $0.action.household && $0.action != .homeStatus }
         let hasMedia = plan.steps.contains { allowedMediaTools.contains($0.action) }
-        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia].filter { $0 }.count
+        let hasMemory = plan.steps.contains { allowedMemoryTools.contains($0.action) }
+        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory].filter { $0 }.count
         guard categoryCount <= 1 else {
-            throw Problem.message("请把查询、家居控制和媒体操作分开说。")
+            throw Problem.message("请把查询、控制设备、媒体和记住事情分开说。")
+        }
+        if hasMemory && plan.steps.count > 1 {
+            throw Problem.message("记住或忘掉事情请一次说一条。")
         }
         if hasHomeStatus || hasHomeWrite {
             let names = plan.steps.map(\.text)
             guard Set(names).count == names.count else {
-                throw Problem.message("同一台设备重复指定了多次，已取消本次操作。")
+                throw Problem.message("同一台设备说了好几次，我先没动，麻烦再说一遍。")
             }
             if plan.steps.contains(where: { $0.action == .homeScene }) && plan.steps.count > 1 {
                 throw Problem.message("切换场景请单独说，不要和其他设备操作混在一起。")
@@ -126,7 +195,7 @@ extension CompatibleBrain: TextPlanner {
             return true
         }
         if let problem = error as? Problem, case .message(let text) = problem {
-            if text.hasPrefix("无法连接兼容服务") { return true }
+            if text.hasPrefix("无法连接兼容服务") || text.hasPrefix("连不上模型服务") { return true }
             if text.contains("HTTP 502") || text.contains("HTTP 503") || text.contains("HTTP 504") {
                 return true
             }
@@ -140,21 +209,25 @@ extension CompatibleBrain: TextPlanner {
         state: String,
         mediaOnly: Bool,
         fixtures: [String]?,
+        persona: AssistantPersona,
+        memoryContext: String,
         allowTools: Bool
     ) async throws -> Plan {
         try Task.checkCancellation()
         guard !mediaOnly else {
-            throw Problem.message("快捷指令入口仅支持本机媒体控制，请直接使用语音或文字对话。")
+            throw Problem.message("快捷指令入口只能控制媒体播放，请改用语音或文字直接跟我说。")
         }
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty, !Self.containsIllegalControlCharacter(trimmedText) else {
-            throw Problem.message("输入内容无效，未发送给模型。")
+            throw Problem.message("没收到有效内容，请再说一遍。")
         }
         let allowedFixtures = allowTools ? try Self.normalizedFixtures(fixtures) : nil
         let body = try buildRequestBody(
             text: trimmedText,
             context: context,
             fixtures: allowedFixtures,
+            persona: persona,
+            memoryContext: memoryContext,
             allowTools: allowTools
         )
 
@@ -168,10 +241,10 @@ extension CompatibleBrain: TextPlanner {
         } catch let posix as POSIXError {
             try Task.checkCancellation()
             _ = posix
-            throw Problem.message("无法连接兼容服务，请检查地址、服务状态及超时设置")
+            throw Problem.message("连不上模型服务，请检查一下地址和本地服务有没有开。")
         } catch {
             try Task.checkCancellation()
-            throw Problem.message("模型服务请求失败，未获得回复。")
+            throw Problem.message("刚才没连上模型服务，请稍后再试。")
         }
 
         try Task.checkCancellation()
@@ -188,28 +261,40 @@ extension CompatibleBrain: TextPlanner {
     """
 
     private static let toolSystemBasePrefix = """
-    你是中文家庭助手，回复自然简短口语化，尽量1句中文（≤25字）。
     调用工具必须使用标准 tool_calls，严禁在纯文本中输出工具名、参数或伪代码。
-    支持本机媒体与音量控制（\(mediaToolName)），暂不支持控制电脑桌面。
+    支持本机媒体与音量控制（\(mediaToolName)），以及本机长期记忆读写（\(memoryToolName)：remember=记住偏好/习惯/家庭信息，recall=回忆或查询已记住的事，forget=忘掉指定记忆），暂不支持直接操作电脑桌面。
     若用户否定家居操作但同时要求媒体控制（如不关灯但暂停电影或调音量），忽略被否定的家居部分，只用 tool_calls 调用 \(mediaToolName)。
-    纯否定、取消（算了/别动）、转述引用（他说/她说）或控制电脑桌面时，不调用工具，直接用简短自然中文回复。
+    纯否定、取消（算了/别动）、假设（如果/假如）、转述引用（他说/她说）或控制电脑桌面时，严禁调用设备写操作或 \(memoryToolName) 的 remember，直接用简短自然中文口语回复。
     """
 
     private static let homeToolsSystemSuffix = """
     已开放家居查询（\(statusToolName)）与家居控制（\(homeControlToolName)），最多\(maxQueryTargets)项不重复。
     询问设备状态（如开着吗、亮着吗、关着吗）调用 \(statusToolName)；明确要求开关灯、调亮度或切换场景时调用 \(homeControlToolName)。
-    只操作清单中已绑定的设备；未在清单中的设备绝不调用工具，直接自然告知还没绑定该设备。
+    只操作清单中已绑定的设备；未在清单中的设备绝不调用工具，直接自然告知家里还没绑定这台设备。
     """
 
-    private func buildRequestBody(text: String, context: [String], fixtures: [String]?, allowTools: Bool) throws -> Data {
+    private func buildRequestBody(
+        text: String,
+        context: [String],
+        fixtures: [String]?,
+        persona: AssistantPersona,
+        memoryContext: String,
+        allowTools: Bool
+    ) throws -> Data {
         let systemPrompt: String
         if !allowTools {
             systemPrompt = Self.probeSystemPrompt
-        } else if let fixtures {
-            let list = fixtures.map { "「\($0)」" }.joined(separator: "、")
-            systemPrompt = Self.toolSystemBasePrefix + "\n" + Self.homeToolsSystemSuffix + "\n已绑定设备：\(list)。"
         } else {
-            systemPrompt = Self.toolSystemBasePrefix
+            var sections = [persona.systemPrefix(), Self.toolSystemBasePrefix]
+            let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanMemory.isEmpty {
+                sections.append("本机长期记忆（跨模型共享，回答偏好与习惯时优先参考）：\n\(cleanMemory)")
+            }
+            if let fixtures {
+                let list = fixtures.map { "「\($0)」" }.joined(separator: "、")
+                sections.append(Self.homeToolsSystemSuffix + "\n已绑定设备：\(list)。")
+            }
+            systemPrompt = sections.joined(separator: "\n")
         }
 
         let cleanedContext = context
@@ -320,6 +405,38 @@ extension CompatibleBrain: TextPlanner {
                     "parameters": mediaParameters
                 ]
             ])
+            let memoryParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": Self.memoryActionNames,
+                        "description": "remember=记住偏好/习惯/家庭信息，recall=回忆或检索记忆，forget=遗忘指定记忆。"
+                    ],
+                    "content": [
+                        "type": "string",
+                        "description": "remember 时必填，要记住的完整中文事实或偏好。"
+                    ],
+                    "query": [
+                        "type": "string",
+                        "description": "recall 或 forget 时的关键词；recall 留空可查看最近记忆。"
+                    ],
+                    "scope": [
+                        "type": "string",
+                        "description": "可选，作用域，默认「家庭」，也可填「个人」或成员名。"
+                    ]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.memoryToolName,
+                    "description": "读写本机长期记忆（跨模型共享）。仅在用户明确要求记住/回忆/忘掉时调用，否定/假设/引用句严禁调用 remember。",
+                    "parameters": memoryParameters
+                ]
+            ])
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
         }
@@ -327,7 +444,7 @@ extension CompatibleBrain: TextPlanner {
         do {
             return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         } catch {
-            throw Problem.message("无法构造模型请求。")
+            throw Problem.message("刚才没能准备好发给模型的请求，请稍后再试。")
         }
     }
 
@@ -348,40 +465,47 @@ extension CompatibleBrain: TextPlanner {
         let value: Int?
     }
 
+    private struct MemoryArguments: Decodable {
+        let action: String
+        let content: String?
+        let query: String?
+        let scope: String?
+    }
+
     private static func parseResponse(_ data: Data, fixtures: [String]?, allowTools: Bool) throws -> Plan {
         guard !data.isEmpty, data.count < maxResponseBytes,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw Problem.message("模型返回内容无法识别，未执行。")
+            throw Problem.message("模型刚才没回复清楚，我先没动，麻烦再说一遍。")
         }
 
         if let errorValue = root["error"], !(errorValue is NSNull) {
-            throw Problem.message("模型服务返回错误，未获得有效回复。")
+            throw Problem.message("模型服务这边出了点状况，请稍后再试。")
         }
 
         guard let choices = root["choices"] as? [[String: Any]], choices.count == 1 else {
-            throw Problem.message("模型未返回唯一回复，未执行。")
+            throw Problem.message("模型刚才没给出明确回复，请再试一次。")
         }
 
         let choice = choices[0]
         guard let finishReason = choice["finish_reason"] as? String, !finishReason.isEmpty else {
-            throw Problem.message("模型回复未正常完成，未执行。")
+            throw Problem.message("模型话没说完，我先没动，请再试一次。")
         }
         guard let message = choice["message"] as? [String: Any],
               message["role"] as? String == "assistant" else {
-            throw Problem.message("模型返回消息格式无效，未执行。")
+            throw Problem.message("模型刚才没回复清楚，请再试一次。")
         }
 
         if let refusal = message["refusal"], !(refusal is NSNull) {
             if let text = refusal as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                throw Problem.message("模型拒绝处理本次请求，未执行。")
+                throw Problem.message("这个请求模型没法处理，我先没动。")
             }
             if !(refusal is String) {
-                throw Problem.message("模型返回消息格式无效，未执行。")
+                throw Problem.message("模型刚才没回复清楚，请再试一次。")
             }
         }
 
         if let legacyCall = message["function_call"], !(legacyCall is NSNull) {
-            throw Problem.message("模型返回了不受支持的旧版函数调用，未执行。")
+            throw Problem.message("模型返回了不支持的操作格式，我先没动。")
         }
 
         let rawToolCalls = try extractToolCalls(from: message)
@@ -389,14 +513,14 @@ extension CompatibleBrain: TextPlanner {
 
         if let toolCalls = rawToolCalls {
             guard allowTools else {
-                throw Problem.message("纯对话模式不允许调用工具，未执行。")
+                throw Problem.message("这次只是纯对话测试，不能执行操作。")
             }
             // OpenAI returns "tool_calls"; Ollama's OpenAI-compatible endpoint may report "stop".
             guard finishReason == "tool_calls" || finishReason == "stop" else {
-                throw Problem.message("模型工具调用未正常完成，未执行。")
+                throw Problem.message("模型的操作指令没说完，我先没动。")
             }
             guard (1...maxQueryTargets).contains(toolCalls.count) else {
-                throw Problem.message("一次最多处理 \(maxQueryTargets) 项操作，请分次说明。")
+                throw Problem.message("一次最多处理 \(maxQueryTargets) 项操作，请分次说。")
             }
             if toolCalls.count == 1 {
                 let (steps, fallbackReply) = try parseToolCall(toolCalls[0], allowedFixtures: fixtures)
@@ -421,10 +545,10 @@ extension CompatibleBrain: TextPlanner {
 
         // Plain assistant text path: never parse natural language into actions.
         guard finishReason == "stop" else {
-            throw Problem.message("模型回复被截断或未正常完成，未执行。")
+            throw Problem.message("模型话没说完，请再试一次。")
         }
         guard let reply = contentReply else {
-            throw Problem.message("模型未返回有效中文内容，未执行。")
+            throw Problem.message("模型刚才没说出有效内容，请再试一次。")
         }
         return Plan(reply: reply, steps: [])
     }
@@ -434,7 +558,7 @@ extension CompatibleBrain: TextPlanner {
             return nil
         }
         guard let rawArray = value as? [Any] else {
-            throw Problem.message("模型返回的工具调用格式无效，未执行。")
+            throw Problem.message("模型的操作指令没能识别，我先没动。")
         }
         if rawArray.isEmpty {
             return nil
@@ -443,7 +567,7 @@ extension CompatibleBrain: TextPlanner {
         calls.reserveCapacity(rawArray.count)
         for item in rawArray {
             guard let dict = item as? [String: Any] else {
-                throw Problem.message("模型返回的工具调用格式无效，未执行。")
+                throw Problem.message("模型的操作指令没能识别，我先没动。")
             }
             calls.append(dict)
         }
@@ -455,7 +579,7 @@ extension CompatibleBrain: TextPlanner {
             return nil
         }
         guard let text = value as? String else {
-            throw Problem.message("模型返回的文本格式无效，未执行。")
+            throw Problem.message("模型刚才没回复清楚，请再试一次。")
         }
         return try normalizeReply(text)
     }
@@ -464,15 +588,15 @@ extension CompatibleBrain: TextPlanner {
         guard call["type"] as? String == "function",
               let function = call["function"] as? [String: Any],
               let name = function["name"] as? String else {
-            throw Problem.message("模型返回的工具调用格式无效，未执行。")
+            throw Problem.message("模型的操作指令没能识别，我先没动。")
         }
         guard let argumentsText = function["arguments"] as? String else {
-            throw Problem.message("模型工具参数格式无效，未执行。")
+            throw Problem.message("刚才没太听明白具体怎么操作，麻烦再说一遍。")
         }
         switch name {
         case statusToolName:
             guard let allowedFixtures else {
-                throw Problem.message("当前还没有绑定可查询的家庭设备。")
+                throw Problem.message("家里还没绑定可查询的设备。")
             }
             let names = try parseStatusArguments(argumentsText, allowedFixtures: allowedFixtures)
             return (names.map { ToolCall(.homeStatus, text: $0) }, defaultStatusReply(for: names))
@@ -482,8 +606,11 @@ extension CompatibleBrain: TextPlanner {
         case mediaToolName:
             let step = try parseMediaArguments(argumentsText)
             return ([step], defaultMediaReply(for: step))
+        case memoryToolName:
+            let step = try parseMemoryArguments(argumentsText)
+            return ([step], defaultMemoryReply(for: step))
         default:
-            throw Problem.message("这个操作暂时不支持。")
+            throw Problem.message("这个操作我暂时还办不到。")
         }
     }
 
@@ -492,19 +619,19 @@ extension CompatibleBrain: TextPlanner {
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
               Set(rawObject.keys) == ["names"],
               let decoded = try? JSONDecoder().decode(StatusArguments.self, from: argumentsData) else {
-            throw Problem.message("查询参数不完整，未执行。")
+            throw Problem.message("没听清你要查哪台设备，麻烦再说一遍。")
         }
         let names = decoded.names
         guard (1...maxQueryTargets).contains(names.count) else {
-            throw Problem.message("一次最多查询 \(maxQueryTargets) 台设备。")
+            throw Problem.message("一次最多查 \(maxQueryTargets) 台设备。")
         }
         guard Set(names).count == names.count else {
-            throw Problem.message("重复指定了同一台设备，未执行。")
+            throw Problem.message("同一台设备重复说了，我先没查，麻烦再说一遍。")
         }
         let allowed = Set(allowedFixtures)
         for name in names where !allowed.contains(name) {
             let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw Problem.message("还没绑定\(label.isEmpty ? "这台设备" : label)，暂时没法查询它。")
+            throw Problem.message("家里还没绑定\(label.isEmpty ? "这台设备" : label)，暂时查不到。")
         }
         return names
     }
@@ -516,56 +643,56 @@ extension CompatibleBrain: TextPlanner {
               rawObject["target"] is String,
               Set(rawObject.keys).isSubset(of: ["action", "target", "brightness"]),
               let decoded = try? JSONDecoder().decode(HomeControlArguments.self, from: argumentsData) else {
-            throw Problem.message("家居控制参数不完整，未执行。")
+            throw Problem.message("没太听明白要怎么控制这台设备，麻烦再说一遍。")
         }
 
         // Strict code-level whitelist check before constructing any write ToolCall.
         let target = decoded.target
         guard allowedFixtures.contains(target) else {
             let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw Problem.message("还没绑定\(clean.isEmpty ? "这台设备" : clean)，暂时没法控制它。")
+            throw Problem.message("家里还没绑定\(clean.isEmpty ? "这台设备" : clean)，暂时控制不了。")
         }
 
         let step: ToolCall
         switch decoded.action {
         case "turn_on":
             guard (decoded.brightness ?? 0) == 0 else {
-                throw Problem.message("开灯参数有误，未执行。")
+                throw Problem.message("开灯指令没理顺，我先没动，请再说一遍。")
             }
             step = ToolCall(.homeOn, text: target)
         case "turn_off":
             guard (decoded.brightness ?? 0) == 0 else {
-                throw Problem.message("关灯参数有误，未执行。")
+                throw Problem.message("关灯指令没理顺，我先没动，请再说一遍。")
             }
             step = ToolCall(.homeOff, text: target)
         case "set_brightness":
             guard let level = decoded.brightness, (0...100).contains(level) else {
-                throw Problem.message("亮度需要在 0 到 100 之间。")
+                throw Problem.message("亮度要在 0 到 100 之间。")
             }
             step = level == 0 ? ToolCall(.homeOff, text: target) : ToolCall(.homeBrightness, value: level, text: target)
         case "dim":
             let level = decoded.brightness ?? 30
             guard (1...100).contains(level) else {
-                throw Problem.message("亮度需要在 1 到 100 之间。")
+                throw Problem.message("亮度要在 1 到 100 之间。")
             }
             step = ToolCall(.homeBrightness, value: level, text: target)
         case "brighten":
             let level = decoded.brightness ?? 80
             guard (1...100).contains(level) else {
-                throw Problem.message("亮度需要在 1 到 100 之间。")
+                throw Problem.message("亮度要在 1 到 100 之间。")
             }
             step = ToolCall(.homeBrightness, value: level, text: target)
         case "activate_scene":
             guard (decoded.brightness ?? 0) == 0 else {
-                throw Problem.message("场景参数有误，未执行。")
+                throw Problem.message("切换场景的指令没理顺，请再说一遍。")
             }
             step = ToolCall(.homeScene, text: target)
         default:
-            throw Problem.message("暂不支持这个家居动作。")
+            throw Problem.message("这个家居动作我暂时还办不到。")
         }
 
         guard step.valid, allowedHomeTools.contains(step.action) else {
-            throw Problem.message("家居控制参数无效，未执行。")
+            throw Problem.message("刚才没太听明白具体怎么操作，麻烦再说一遍。")
         }
         return step
     }
@@ -576,61 +703,102 @@ extension CompatibleBrain: TextPlanner {
               rawObject["action"] is String,
               Set(rawObject.keys).isSubset(of: ["action", "value"]),
               let decoded = try? JSONDecoder().decode(MediaArguments.self, from: argumentsData) else {
-            throw Problem.message("媒体控制参数无效，未执行。")
+            throw Problem.message("没太听明白要怎么调播放或音量，麻烦再说一遍。")
         }
 
         let step: ToolCall
         switch decoded.action {
         case "pause":
             guard (decoded.value ?? 0) == 0 else {
-                throw Problem.message("媒体控制参数无效，未执行。")
+                throw Problem.message("没太听明白要怎么调播放，麻烦再说一遍。")
             }
             step = ToolCall(.pause)
         case "play":
             guard (decoded.value ?? 0) == 0 else {
-                throw Problem.message("媒体控制参数无效，未执行。")
+                throw Problem.message("没太听明白要怎么调播放，麻烦再说一遍。")
             }
             step = ToolCall(.play)
         case "next":
             guard (decoded.value ?? 0) == 0 else {
-                throw Problem.message("媒体控制参数无效，未执行。")
+                throw Problem.message("没太听明白要怎么切歌，麻烦再说一遍。")
             }
             step = ToolCall(.nextTrack)
         case "previous":
             guard (decoded.value ?? 0) == 0 else {
-                throw Problem.message("媒体控制参数无效，未执行。")
+                throw Problem.message("没太听明白要怎么切歌，麻烦再说一遍。")
             }
             step = ToolCall(.previousTrack)
         case "mute":
             guard (decoded.value ?? 0) == 0 else {
-                throw Problem.message("媒体控制参数无效，未执行。")
+                throw Problem.message("没太听明白静音要求，麻烦再说一遍。")
             }
             step = ToolCall(.muteSystem)
         case "unmute":
             guard (decoded.value ?? 0) == 0 else {
-                throw Problem.message("媒体控制参数无效，未执行。")
+                throw Problem.message("没太听明白取消静音要求，麻烦再说一遍。")
             }
             step = ToolCall(.unmuteSystem)
         case "seek":
             guard let seconds = decoded.value, (-3600...3600).contains(seconds), seconds != 0 else {
-                throw Problem.message("快进或后退秒数无效，未执行。")
+                throw Problem.message("快进或后退的秒数不太对，麻烦再说一遍。")
             }
             step = ToolCall(.seek, value: seconds)
         case "set_volume":
             guard let level = decoded.value, (0...100).contains(level) else {
-                throw Problem.message("音量需要在 0 到 100 之间。")
+                throw Problem.message("音量要在 0 到 100 之间。")
             }
             step = ToolCall(.systemVolume, value: level)
         case "adjust_volume":
             guard let delta = decoded.value, (-100...100).contains(delta), delta != 0 else {
-                throw Problem.message("音量调整幅度无效，未执行。")
+                throw Problem.message("音量调幅不太对，麻烦再说一遍。")
             }
             step = ToolCall(.adjustSystemVolume, value: delta)
         default:
-            throw Problem.message("暂不支持这个媒体动作。")
+            throw Problem.message("这个媒体动作我暂时还办不到。")
         }
         guard step.valid, allowedMediaTools.contains(step.action) else {
-            throw Problem.message("媒体控制参数无效，未执行。")
+            throw Problem.message("没太听明白要怎么调播放或音量，麻烦再说一遍。")
+        }
+        return step
+    }
+
+    private static func parseMemoryArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["action"] is String,
+              Set(rawObject.keys).isSubset(of: ["action", "content", "query", "scope"]),
+              let decoded = try? JSONDecoder().decode(MemoryArguments.self, from: argumentsData) else {
+            throw Problem.message("没听清你要记住或忘掉什么，麻烦再说一遍。")
+        }
+        let cleanScope = decoded.scope?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let scopeValue = (cleanScope?.isEmpty == false) ? String(cleanScope!.prefix(24)) : nil
+
+        let step: ToolCall
+        switch decoded.action {
+        case "remember":
+            let content = (decoded.content ?? decoded.query ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !content.isEmpty, content.count <= 160, !containsIllegalControlCharacter(content) else {
+                throw Problem.message("没听清你要记住什么，麻烦再说一遍。")
+            }
+            step = ToolCall(.memoryRemember, text: content, scope: scopeValue)
+        case "recall":
+            let query = (decoded.query ?? decoded.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard query.count <= 160, !containsIllegalControlCharacter(query) else {
+                throw Problem.message("没听清你要查哪条记忆，麻烦再说一遍。")
+            }
+            step = ToolCall(.memoryRecall, text: query, scope: scopeValue)
+        case "forget":
+            let query = (decoded.query ?? decoded.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty, query.count <= 160, !containsIllegalControlCharacter(query) else {
+                throw Problem.message("没听清你要忘掉哪一条，麻烦再说一遍。")
+            }
+            step = ToolCall(.memoryForget, text: query, scope: scopeValue)
+        default:
+            throw Problem.message("这个记忆操作我暂时还办不到。")
+        }
+        guard step.valid, allowedMemoryTools.contains(step.action) else {
+            throw Problem.message("没听清你要记住或忘掉什么，麻烦再说一遍。")
         }
         return step
     }
@@ -644,7 +812,7 @@ extension CompatibleBrain: TextPlanner {
             let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed == item, item.count <= 200,
                   !item.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
-                throw Problem.message("已绑定设备列表无效，未发起请求。")
+                throw Problem.message("设备列表有点问题，请检查一下米家绑定。")
             }
             if seen.insert(item).inserted {
                 result.append(item)
@@ -656,7 +824,7 @@ extension CompatibleBrain: TextPlanner {
 
     private static func normalizeReply(_ raw: String) throws -> String? {
         guard !containsIllegalControlCharacter(raw) else {
-            throw Problem.message("模型回复包含非法控制字符，未执行。")
+            throw Problem.message("模型刚才没回复清楚，请再试一次。")
         }
         let collapsed = raw
             .components(separatedBy: .whitespacesAndNewlines)
@@ -717,6 +885,15 @@ extension CompatibleBrain: TextPlanner {
             return step.value > 0 ? "好的，把音量调高 \(step.value)%。" : "好的，把音量调低 \(abs(step.value))%。"
         case .muteSystem: return "好的，已设为静音。"
         case .unmuteSystem: return "好的，已取消静音。"
+        default: return "好的。"
+        }
+    }
+
+    private static func defaultMemoryReply(for step: ToolCall) -> String {
+        switch step.action {
+        case .memoryRemember: return "好，记住了。"
+        case .memoryRecall: return "我帮你翻一下本机记忆。"
+        case .memoryForget: return "好，这条我帮你在本地忘掉了。"
         default: return "好的。"
         }
     }

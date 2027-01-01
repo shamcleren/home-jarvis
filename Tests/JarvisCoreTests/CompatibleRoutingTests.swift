@@ -457,7 +457,7 @@ private actor RoutingSignal {
         }
         controller.configureCompatible(brain)
 
-        // 1. Pure chat exposes only media_control (never home_status), no home inventory, no entity IDs, and no desktop/app state.
+        // 1. Pure chat exposes only media_control + memory (never home_status), no home inventory, no entity IDs, and no desktop/app state.
         let chat = await controller.handle(text: "今天适合散步吗")
         #expect(chat.warning != true)
         #expect(chat.answer == "今天天气不错，适合出门走走。")
@@ -465,8 +465,9 @@ private actor RoutingSignal {
         let chatRaw = try #require(await recorder.last())
         let chatReq = try decodeJSON(chatRaw)
         let chatTools = try #require(chatReq["tools"] as? [JSONDict])
-        #expect(chatTools.count == 1)
+        #expect(chatTools.count == 2)
         #expect((chatTools[0]["function"] as? JSONDict)?["name"] as? String == CompatibleBrain.mediaToolName)
+        #expect((chatTools[1]["function"] as? JSONDict)?["name"] as? String == CompatibleBrain.memoryToolName)
         let chatDump = String(decoding: chatRaw, as: UTF8.self)
         for forbidden in ["客厅灯", "厨房灯", "房间开关左路", "衣帽间主灯", "观影模式", "关掉所有灯", "light.", "switch.", "scene.", "iphone.", "目标应用", CompatibleBrain.statusToolName] {
             #expect(!chatDump.contains(forbidden))

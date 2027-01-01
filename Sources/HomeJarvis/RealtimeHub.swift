@@ -90,7 +90,7 @@ final class RealtimeHub {
     func reloadExtensionContext(pushSessionUpdate: Bool = true) async {
         guard let controller else { return }
         let member = controller.memberName.isEmpty ? nil : controller.memberName
-        cachedMemoryPrompt = await controller.memoryStore.promptContext(member: member, maxChars: 600)
+        cachedMemoryPrompt = await controller.memoryStore.promptContext(member: member, maxItems: 10, maxChars: 600)
         cachedVaultReadable = await controller.knowledgeVault.isReadable()
         cachedVaultWritable = await controller.knowledgeVault.isWritable()
         cachedMCPServerNames = await controller.mcpRegistry.enabledServers().map(\.name)
@@ -213,7 +213,7 @@ final class RealtimeHub {
 
     func buildInstructions() -> String {
         guard let controller else {
-            return "你是中文家庭管家 Jarvis。回复自然、简短、口语化，不念技术实体 ID。"
+            return AssistantPersona.default.systemPrefix()
         }
         var lights = [String]()
         var switches = [String]()
@@ -240,8 +240,8 @@ final class RealtimeHub {
         }
 
         var parts = [
-            "你是住在家里的中文语音管家 Jarvis，运行在用户的 Mac 上，通过 iPhone 实时语音对话。",
-            "风格：自然、简短、口语化，每次 1 到 2 句话直接给结论；绝不念出 light.xxx/switch.xxx/scene.xxx 等实体 ID。",
+            controller.persona.systemPrefix(),
+            "运行环境：你运行在用户的 Mac 上，通过 iPhone 实时语音对话。",
             "对话工作记忆：主动记住用户在当前对话中交代的临时信息、暗号、偏好、约定和后续修改；若用户更新旧规则，以最新修改为准，被问到时直接准确回答，不要拒绝记住会话内信息。",
             "家居安全：只操作用户明确要求的已绑定设备；未在清单中的设备须诚实告知未找到并给候选名澄清，绝不猜测代换；否定或取消（如「先别关」「算了」）时绝对不要调用控制动作。",
             "执行节奏：调用 control_home、media_control、mac_control 等快工具时直接调用工具，不要先说「好的稍等我来查一下」等过渡废话，拿到结果后再一次性简洁回复；只有调用慢任务 desktop_task 返回 started 后，才先用一句简短自然的话告知已开始处理。",
@@ -1016,27 +1016,35 @@ final class RealtimeHub {
     }
 
     private func executeMemoryTool(args: [String: Any], turnID: UUID) async -> String {
-        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        guard let controller else { return Self.json(["ok": false, "error": "中枢还没准备好"]) }
         let action = (args["action"] as? String ?? "").lowercased()
         let member = controller.memberName.isEmpty ? nil : controller.memberName
         switch action {
         case "remember":
-            let key = args["key"] as? String ?? ""
-            let value = args["value"] as? String ?? ""
-            let scopeRaw = (args["scope"] as? String ?? "shared").lowercased()
-            let scope: MemoryScope = (scopeRaw == "personal" && member != nil) ? .personal(member!) : .shared
+            let utterance = turnUserTranscript[turnID] ?? ""
+            if ExecutionPolicy.isMemoryWriteSuppressedByUtterance(utterance) {
+                return Self.json(["ok": false, "suppressed": true, "spoken": "好的，这条我先不记下来。"])
+            }
+            let key = (args["key"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = (args["value"] as? String ?? args["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let scope = MemoryScope.parse(args["scope"] as? String, member: member)
             do {
-                let item = try await controller.memoryStore.remember(key: key, value: value, scope: scope)
+                let item: MemoryItem
+                if key.isEmpty {
+                    item = try await controller.memoryStore.rememberFact(value, scope: scope)
+                } else {
+                    item = try await controller.memoryStore.remember(key: key, value: value, scope: scope)
+                }
                 await reloadExtensionContext(pushSessionUpdate: false)
                 emitToolStatus(turnID: turnID, label: "已记住「\(item.key)」", activity: .acting, completed: true)
-                return Self.json(["ok": true, "scope": item.scope.label, "key": item.key, "value": item.value])
+                return Self.json(["ok": true, "scope": item.scope.label, "key": item.key, "value": item.value, "spoken": "好，记住了。"])
             } catch {
                 return Self.json(["ok": false, "error": error.localizedDescription])
             }
-        case "search":
+        case "search", "recall":
             let query = args["query"] as? String ?? (args["key"] as? String ?? "")
             let hits = await controller.memoryStore.search(query: query, member: member, limit: 8)
-            emitToolStatus(turnID: turnID, label: "检索长期记忆(\(hits.count)条)", activity: .looking, completed: true)
+            emitToolStatus(turnID: turnID, label: "查到 \(hits.count) 条本机记忆", activity: .looking, completed: true)
             let rows = hits.map { ["scope": $0.scope.label, "key": $0.key, "value": $0.value] }
             return Self.json(["ok": true, "items": rows])
         case "list":
@@ -1044,17 +1052,22 @@ final class RealtimeHub {
             let rows = all.prefix(20).map { ["scope": $0.scope.label, "key": $0.key, "value": $0.value] }
             return Self.json(["ok": true, "count": all.count, "items": rows])
         case "forget":
-            let key = args["key"] as? String ?? (args["query"] as? String ?? "")
+            let key = args["key"] as? String ?? (args["query"] as? String ?? (args["content"] as? String ?? ""))
             do {
                 let removed = try await controller.memoryStore.forget(keyOrID: key, member: member)
                 if removed { await reloadExtensionContext(pushSessionUpdate: false) }
-                emitToolStatus(turnID: turnID, label: removed ? "已忘掉「\(key)」" : "未找到记忆「\(key)」", activity: .acting, completed: true)
-                return Self.json(["ok": removed, "removed": removed, "key": key])
+                emitToolStatus(turnID: turnID, label: removed ? "已忘掉「\(key)」" : "没找到「\(key)」相关记忆", activity: .acting, completed: true)
+                return Self.json([
+                    "ok": removed,
+                    "removed": removed,
+                    "key": key,
+                    "spoken": removed ? "好，这条我帮你在本地忘掉了。" : "我翻了一下本机记忆，没找到相关那条。"
+                ])
             } catch {
                 return Self.json(["ok": false, "error": error.localizedDescription])
             }
         default:
-            return Self.json(["ok": false, "error": "不支持的记忆操作：\(action)"])
+            return Self.json(["ok": false, "error": "这个记忆操作暂时不支持"])
         }
     }
 

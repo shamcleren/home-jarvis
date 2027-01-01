@@ -159,6 +159,22 @@ public enum ExecutionPolicy {
         "算了", "「", "」", "“", "”", "\""
     ]
 
+    private static let memoryWriteSuppressionMarkers = [
+        "他说", "她说", "刚才说", "刚说", "转述", "引用",
+        "如果", "假如", "要是", "万一", "假设",
+        "别记住", "不要记住", "不用记住", "别记下来", "不要记下来", "不用记下来",
+        "别记", "不要记", "不用记", "先别记", "先不要记",
+        "算了", "「", "」", "“", "”", "\""
+    ]
+
+    /// Code-level anti-accidental-write guard for local long-term memory writes:
+    /// suppresses hallucinated `remember` calls on negated, retracted, quoted, or hypothetical utterances.
+    public static func isMemoryWriteSuppressedByUtterance(_ raw: String) -> Bool {
+        let compact = raw.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return false }
+        return memoryWriteSuppressionMarkers.contains(where: compact.contains)
+    }
+
     /// Code-level anti-accidental-write guard for household write actions:
     /// even if a model hallucinates a write tool call on a negated, retracted, quoted, or hypothetical utterance,
     /// household writes are suppressed with 0 HA requests.
@@ -235,7 +251,7 @@ public enum ExecutionPolicy {
             return .allow(risk: .readOnly, resolvedHome: [])
         }
         guard steps.allSatisfy(\.valid) else {
-            return .deny(message: "操作参数不完整，暂时没法执行。")
+            return .deny(message: "刚才没太听明白具体怎么操作，麻烦再说一遍。")
         }
 
         // 1. Desktop GUI actions: blocked in compatible mode; gated by desktopEnabled elsewhere.
@@ -326,7 +342,15 @@ public enum ExecutionPolicy {
             return .allow(risk: risk, resolvedHome: resolved)
         }
 
-        // 3. Low-risk local media playback and system-audio controls.
+        // 3. Low-risk local memory operations (no confirmation required; pure local personal memory).
+        if steps.allSatisfy({ $0.action.isMemory }) {
+            guard steps.count == 1 else {
+                return .deny(message: "记住或忘掉事情请一次说一条。")
+            }
+            return .allow(risk: .lowRisk, resolvedHome: [])
+        }
+
+        // 4. Low-risk local media playback and system-audio controls.
         if steps.allSatisfy({ $0.action == .systemStatus }) {
             return .allow(risk: .readOnly, resolvedHome: [])
         }

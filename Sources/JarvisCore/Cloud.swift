@@ -36,6 +36,8 @@ public enum Tool: String, Codable, CaseIterable, Sendable {
     case systemVolume, adjustSystemVolume, muteSystem, unmuteSystem, systemStatus
     case homeStatus, homeOn, homeOff, homeBrightness, homeScene
     public var household:Bool { [.homeStatus,.homeOn,.homeOff,.homeBrightness,.homeScene].contains(self) }
+    case memoryRemember, memoryRecall, memoryForget
+    public var isMemory: Bool { [.memoryRemember, .memoryRecall, .memoryForget].contains(self) }
     case macAction, openApp, inspect, click, type, enter, tencentSearch, tencentPlay, orcaMessage
 
     public var media: Bool {
@@ -56,18 +58,23 @@ public struct ToolCall: Codable, Equatable, Sendable {
     public let action: Tool
     public let value: Int
     public let text: String
+    public let scope: String?
 
-    public init(_ action: Tool, value: Int = 0, text: String = "") {
+    public init(_ action: Tool, value: Int = 0, text: String = "", scope: String? = nil) {
         self.action = action
         self.value = value
         self.text = text
+        self.scope = scope
     }
 
     var valid: Bool {
         guard text.count <= 200, !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
+        if let scope, scope.count > 40 || scope.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) { return false }
         switch action {
         case .homeBrightness: return !text.isEmpty && (1...100).contains(value)
         case .homeStatus,.homeOn,.homeOff,.homeScene: return !text.isEmpty && value == 0
+        case .memoryRemember, .memoryForget: return value == 0 && !text.trimmingCharacters(in: .whitespaces).isEmpty
+        case .memoryRecall: return value == 0
         case .macAction: return value == 0 && MacAction(rawValue:text) != nil
         case .seek: return text.isEmpty && (-3600...3600).contains(value) && value != 0
         case .systemVolume: return text.isEmpty && (0...100).contains(value)
@@ -92,26 +99,29 @@ public struct Plan: Codable, Sendable {
     public func checked(mediaOnly: Bool, desktop: Bool) throws -> Self {
         guard steps.count <= 6, (1...180).contains(reply.count),
               !reply.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-              steps.allSatisfy(\.valid) else { throw Problem.message("模型动作或参数无效，未执行") }
+              steps.allSatisfy(\.valid) else { throw Problem.message("刚才没能理顺这个操作，麻烦再说一遍。") }
         if mediaOnly && steps.contains(where: { !$0.action.media }) {
-            throw Problem.message("快捷指令仅允许全局媒体操作，请使用原生遥控器")
+            throw Problem.message("快捷指令仅允许全局媒体操作，请改用手机遥控器。")
+        }
+        if steps.contains(where: { $0.action.isMemory }), steps.count > 1 {
+            throw Problem.message("记住或忘掉事情请单独说，不要和其他操作混在一起。")
         }
         if steps.contains(where: { $0.action.household }), steps.count > 1 {
             let queries = steps.allSatisfy { $0.action == .homeStatus }
             let writes = steps.allSatisfy { [.homeOn,.homeOff,.homeBrightness].contains($0.action) }
             guard (queries || writes), Set(steps.map(\.text)).count == steps.count else {
-                throw Problem.message("请将查询、设备控制、场景和桌面操作分开，避免重复指定同一设备")
+                throw Problem.message("请把查询、设备控制、场景和桌面操作分开说，别重复同一台设备。")
             }
         }
         if !desktop && steps.contains(where: { $0.action.desktop }) {
-            throw Problem.message("请先在 Mac 开启桌面控制")
+            throw Problem.message("请先在 Mac 控制台打开「桌面控制」。")
         }
         if let first = steps.firstIndex(where: {  $0.action.desktop && $0.action != .openApp && $0.action != .macAction }),
            first != steps.indices.last {
             let suffix = steps[first...]
             guard suffix.allSatisfy({ $0.desktopStep != nil }),
                   !suffix.dropLast().contains(where: { $0.action == .enter }) else {
-                throw Problem.message("请将窗口操作放在最后，提交后需另发指令")
+                throw Problem.message("请把窗口操作放在最后，提交后再发下一条。")
             }
         }
         return self
@@ -267,6 +277,18 @@ public struct CloudBrain: Sendable {
     }
 
     public func plan(_ text: String, context: [String], state: String, mediaOnly: Bool, fixtures: [String]? = nil) async throws -> Plan {
+        try await plan(text, context: context, state: state, mediaOnly: mediaOnly, fixtures: fixtures, persona: .default, memoryContext: "")
+    }
+
+    public func plan(
+        _ text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]? = nil,
+        persona: AssistantPersona = .default,
+        memoryContext: String = ""
+    ) async throws -> Plan {
         let householdOnly = fixtures?.isEmpty == false && !mediaOnly
         var textSchema:Object = ["type":"string"]
         if householdOnly { textSchema["enum"] = fixtures }
@@ -280,16 +302,23 @@ public struct CloudBrain: Sendable {
             "type":"object", "additionalProperties":false, "required":["reply","steps"],
             "properties":["reply":["type":"string"],"steps":["type":"array","items":item] as [String:Any]]
         ]
-        let prompt = householdOnly ? """
-        中文家居管家。只理解 current，state 列出的灯均已接入，可以开、关和查询。用户的房间别称已替换成准确设备名。history 仅供追问，不能重放。只调用一次 home_plan，reply 简短非空单行，不预报成功。只按最终明确意图操作，取消、否定、引用、假设、歧义、未配置或超出范围时返回空 steps 并说明，不代换设备。每个设备单独一步，最多六步，text 精确复制「」内别名，value 固定 0。开灯用 homeOn，关灯 homeOff，问是否开着用 homeStatus。明确调光时对可调光目标用 homeBrightness，value 为百分比整数 1 到 100。查询和控制分开。
+        let basePrompt = householdOnly ? """
+        只理解 current，state 列出的灯均已接入，可以开、关和查询。用户的房间别称已替换成准确设备名。history 仅供追问，不能重放。只调用一次 home_plan，reply 简短非空单行，不预报成功。只按最终明确意图操作，取消、否定、引用、假设、歧义、未配置或超出范围时返回空 steps 并说明，不代换设备。每个设备单独一步，最多六步，text 精确复制「」内别名，value 固定 0。开灯用 homeOn，关灯 homeOff，问是否开着用 homeStatus。明确调光时对可调光目标用 homeBrightness，value 为百分比整数 1 到 100。查询和控制分开。
         """ : """
-        中文 Mac 管家。只处理 current，history 已结束不可重放。闲聊和纯知识问答用空 steps 自然回答。追问时结合最近两轮理解“它、刚才那个、那…呢”。改口只执行更正后的部分，不重复之前动作。纠正明显同音错字，保留否定，外发原文不改。仅执行最终明确意图，引用、取消、假设、歧义、超出工具范围均不操作，必要时追问。只调用一次 home_plan。reply 必须为非空、单行、简短中文，不预报成功。最多六步。动作参数严格遵守以下格式。
+        只处理 current，history 已结束不可重放。闲聊和纯知识问答用空 steps 自然回答。追问时结合最近两轮理解“它、刚才那个、那…呢”。改口只执行更正后的部分，不重复之前动作。纠正明显同音错字，保留否定，外发原文不改。仅执行最终明确意图，引用、取消、假设、歧义、超出工具范围均不操作，必要时追问。只调用一次 home_plan。reply 必须为非空、单行、简短中文，不预报成功。最多六步。动作参数严格遵守以下格式。
         非数值动作 value 固定为 0。只有 seek、adjustSystemVolume、systemVolume、homeBrightness 有数值。媒体键、音量、seek、systemStatus 的 text 必须为空字符串。
         播放暂停是切换键。seek 整数秒后退为负，仅发一次方向键。绝对音量用 systemVolume，0到100。调大调小用 adjustSystemVolume，调小一点 value=-10。systemStatus 查音量。看进度用 inspect 不猜。
+        长期记忆：用户明确要求记住偏好/习惯/家庭信息时单步调用 memoryRemember（text 填完整事实，value=0）；回忆或问记住过什么时调用 memoryRecall（text 填关键词或空串，value=0）；要求忘掉某条记忆时调用 memoryForget（text 填关键词，value=0）。遇到否定、假设或转述引用时严禁调用 memoryRemember。
         家电只用家庭工具。每个设备单独一个 step，text 必须精确复制一个「」内的别名，去掉括号，禁止包括类别或合并多个名字。查询多个设备必须分别生成多个 homeStatus。控制用 homeOn、homeOff、homeBrightness（仅调光灯，1到100）。查询与控制分开。已有场景 homeScene 必须单独调用。组和组内左右键不要重复操作。问哪些灯亮着时查询已配置的灯和照明开关。只执行明确要求的范围，纠正口误后每个目标最多一次，否定的动作不要调用。缺少范围时先追问，未配置的设备提示到「米家」添加，禁止代换、桌面操作或声称已执行。
         通用窗口和导航用 macAction，text 只填以下一个英文操作名：\(MacAction.names)。操作指定应用时先 openApp；还原最小化用 restore，最大化用 maximize。切回上一个应用只用 previousApp。用户纠正窗口位置时只用 leftHalf 或 rightHalf，不重复打开应用。切换标签是 nextTab 或 previousTab，翻页用 pageDown 或 pageUp。读前台应用用 frontApp。不要用键盘输入模拟快捷键。
         openApp 写应用名。窗口操作放最后，inspect 写问题，click 写控件，type 写原文，enter 必须最后。发送、提交、删除需用户确认。orcaMessage 仅填消息。腾讯视频搜片并播放时 steps 只有一项 tencentPlay；只搜索时只有一项 tencentSearch。它们已包含打开应用、搜索、点击，不另加 openApp、play、click 或其他步骤。text 仅为片名，value=0，默认原版正片，不付费。播放后全屏由本机处理，别追加步骤。单独要求全屏或退出全屏用 macAction 的 fullScreen 或 exitFullScreen。
         """
+        let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        var promptParts = [persona.systemPrefix(), basePrompt]
+        if !cleanMemory.isEmpty {
+            promptParts.append("本机长期记忆（跨模型共享，回答偏好与习惯时优先参考）：\n\(cleanMemory)")
+        }
+        let prompt = promptParts.joined(separator: "\n")
         let input = try JSONSerialization.data(withJSONObject: ["current":text,"history":context,"state":state] as [String:Any])
         return try await invoke(Plan.self, name:"home_plan", instructions:prompt,
                                 input:String(decoding: input, as: UTF8.self), schema:schema)

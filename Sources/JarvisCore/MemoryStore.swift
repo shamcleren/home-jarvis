@@ -12,6 +12,28 @@ public enum MemoryScope: Codable, Hashable, Sendable {
         case .personal(let member): "个人(\(member))"
         }
     }
+
+    public var shortLabel: String {
+        switch self {
+        case .shared: "家庭"
+        case .personal(let member): member
+        }
+    }
+
+    public static func parse(_ raw: String?, member: String?) -> MemoryScope {
+        let clean = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = clean.lowercased()
+        if clean.isEmpty || ["shared", "family", "home", "家庭", "家庭共享", "全家"].contains(lower) {
+            return .shared
+        }
+        if ["personal", "private", "self", "me", "个人", "我", "自己"].contains(lower) {
+            if let m = member?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+                return .personal(m)
+            }
+            return .shared
+        }
+        return .personal(String(clean.prefix(24)))
+    }
 }
 
 public struct MemoryItem: Codable, Identifiable, Equatable, Sendable {
@@ -21,6 +43,17 @@ public struct MemoryItem: Codable, Identifiable, Equatable, Sendable {
     public var scope: MemoryScope
     public var tags: [String]
     public var updatedAt: Date
+
+    /// Canonical fact text stored in this memory entry.
+    public var fact: String { value }
+
+    /// Concise human-readable fact line without duplicating key when key == value.
+    public var displayFact: String {
+        if key == value || value.hasPrefix(key + "：") || value.hasPrefix(key + ":") {
+            return value
+        }
+        return "\(key)：\(value)"
+    }
 
     public init(
         id: String = UUID().uuidString,
@@ -115,45 +148,97 @@ public actor MemoryStore {
         return item
     }
 
+    @discardableResult
+    public func rememberFact(
+        _ fact: String,
+        scope: MemoryScope = .shared,
+        tags: [String] = []
+    ) throws -> MemoryItem {
+        let cleanFact = Self.cleanSingleLine(fact, maxLength: 160)
+        guard !cleanFact.isEmpty else {
+            throw Problem.message("还没听清要记住的内容，请再说一遍。")
+        }
+        let key = Self.deriveKey(from: cleanFact)
+        return try remember(key: key, value: cleanFact, scope: scope, tags: tags)
+    }
+
+    @discardableResult
+    public func update(
+        id: String,
+        key: String? = nil,
+        fact: String,
+        scope: MemoryScope,
+        tags: [String] = []
+    ) throws -> MemoryItem {
+        ensureLoaded()
+        guard let idx = items.firstIndex(where: { $0.id == id }) else {
+            throw Problem.message("没找到这条记忆。")
+        }
+        let cleanFact = Self.cleanSingleLine(fact, maxLength: 160)
+        guard !cleanFact.isEmpty else {
+            throw Problem.message("记忆内容不能为空。")
+        }
+        let cleanKey = (key.map { Self.cleanSingleLine($0, maxLength: 48) }).flatMap { $0.isEmpty ? nil : $0 }
+            ?? Self.deriveKey(from: cleanFact)
+        let cleanTags = Array(Set(tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+        let updated = MemoryItem(
+            id: items[idx].id,
+            key: cleanKey,
+            value: cleanFact,
+            scope: scope,
+            tags: cleanTags,
+            updatedAt: Date()
+        )
+        items[idx] = updated
+        try persist()
+        return updated
+    }
+
     public func list(member: String? = nil) -> [MemoryItem] {
         ensureLoaded()
         return items
             .filter { isVisible($0, to: member) }
-            .sorted { $0.updatedAt > $1.updatedAt }
+            .sorted(by: Self.recentSort)
+    }
+
+    /// Returns all persisted memory items across all scopes for local governance UI.
+    public func listAll() -> [MemoryItem] {
+        ensureLoaded()
+        return items.sorted(by: Self.recentSort)
     }
 
     public func search(query: String, member: String? = nil, limit: Int = 8) -> [MemoryItem] {
         ensureLoaded()
-        let tokens = query
-            .lowercased()
-            .split { $0.isWhitespace || $0.isPunctuation }
-            .map(String.init)
-            .filter { !$0.isEmpty }
+        let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let visible = items.filter { isVisible($0, to: member) }
-        guard !tokens.isEmpty else {
-            return Array(visible.sorted { $0.updatedAt > $1.updatedAt }.prefix(limit))
+        guard !cleanQuery.isEmpty else {
+            return Array(visible.sorted(by: Self.recentSort).prefix(max(1, limit)))
         }
-
+        let tokens = Self.extractSearchTokens(cleanQuery)
         let scored: [(MemoryItem, Int)] = visible.compactMap { item in
-            let hayKey = item.key.lowercased()
-            let hayVal = item.value.lowercased()
-            let hayTags = item.tags.joined(separator: " ").lowercased()
-            var score = 0
-            for token in tokens {
-                if hayKey.contains(token) { score += 3 }
-                if hayTags.contains(token) { score += 2 }
-                if hayVal.contains(token) { score += 1 }
-            }
+            let score = Self.matchScore(item: item, rawQuery: cleanQuery, tokens: tokens)
             return score > 0 ? (item, score) : nil
         }
 
         return scored
             .sorted { lhs, rhs in
                 if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
-                return lhs.0.updatedAt > rhs.0.updatedAt
+                return Self.recentSort(lhs.0, rhs.0)
             }
             .prefix(max(1, limit))
             .map(\.0)
+    }
+
+    @discardableResult
+    public func forgetByID(_ id: String) throws -> Bool {
+        ensureLoaded()
+        let target = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return false }
+        let before = items.count
+        items.removeAll { $0.id == target }
+        guard items.count != before else { return false }
+        try persist()
+        return true
     }
 
     @discardableResult
@@ -166,7 +251,26 @@ public actor MemoryStore {
             guard isVisible(item, to: member) else { return false }
             return item.id == target || item.key.caseInsensitiveCompare(target) == .orderedSame
         }
-        guard items.count != before else { return false }
+        if items.count != before {
+            try persist()
+            return true
+        }
+        // Fallback: natural-language keyword match against visible memories (remove top-scoring match).
+        let cleanQuery = target.lowercased()
+        let tokens = Self.extractSearchTokens(cleanQuery)
+        let best = items
+            .filter { isVisible($0, to: member) }
+            .compactMap { item -> (MemoryItem, Int)? in
+                let score = Self.matchScore(item: item, rawQuery: cleanQuery, tokens: tokens)
+                return score > 0 ? (item, score) : nil
+            }
+            .sorted { lhs, rhs in
+                if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                return Self.recentSort(lhs.0, rhs.0)
+            }
+            .first?.0
+        guard let best else { return false }
+        items.removeAll { $0.id == best.id }
         try persist()
         return true
     }
@@ -177,20 +281,115 @@ public actor MemoryStore {
         try persist()
     }
 
-    /// Compact summary injected into system prompt, strictly bounded in character budget.
-    public func promptContext(member: String? = nil, maxChars: Int = 800) -> String {
+    /// Compact summary injected into system prompt, strictly bounded in item count and character budget.
+    /// Deterministic ordering preserves local LLM KV-cache prefix stability across turns.
+    public func promptContext(
+        member: String? = nil,
+        query: String? = nil,
+        maxItems: Int = 8,
+        maxChars: Int = 380
+    ) -> String {
         let visible = list(member: member)
-        guard !visible.isEmpty, maxChars > 40 else { return "" }
+        guard !visible.isEmpty, maxItems > 0, maxChars > 40 else { return "" }
+
+        let selected: [MemoryItem]
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let relevant = search(query: query, member: member, limit: maxItems)
+            let pickedIDs = Set(relevant.map(\.id))
+            let remainder = visible.filter { !pickedIDs.contains($0.id) }
+            selected = Array((relevant + remainder).prefix(maxItems))
+        } else {
+            selected = Array(visible.prefix(maxItems))
+        }
+
+        // Sort deterministically by (scope, key, id) so identical memory snapshots produce byte-identical prefixes.
+        let ordered = selected.sorted(by: Self.stablePromptSort)
+
         var lines = [String]()
         var used = 0
-        for item in visible {
-            let prefix = item.scope == .shared ? "[家庭]" : "[\(item.scope.label)]"
-            let line = "- \(prefix) \(item.key)：\(item.value)"
-            if used + line.count + 1 > maxChars { break }
+        for item in ordered {
+            let prefix = "[\(item.scope.shortLabel)]"
+            let rawLine = "- \(prefix) \(item.displayFact)"
+            let separator = lines.isEmpty ? 0 : 1
+            let remaining = maxChars - used - separator
+            guard remaining > 12 else { break }
+            let line: String
+            if rawLine.count <= remaining {
+                line = rawLine
+            } else {
+                line = String(rawLine.prefix(remaining - 1)) + "…"
+            }
             lines.append(line)
-            used += line.count + 1
+            used += separator + line.count
+            if used >= maxChars { break }
         }
         return lines.joined(separator: "\n")
+    }
+
+    private static func recentSort(_ lhs: MemoryItem, _ rhs: MemoryItem) -> Bool {
+        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+        if lhs.key != rhs.key { return lhs.key.localizedStandardCompare(rhs.key) == .orderedAscending }
+        return lhs.id < rhs.id
+    }
+
+    private static func stablePromptSort(_ lhs: MemoryItem, _ rhs: MemoryItem) -> Bool {
+        let lRank = lhs.scope == .shared ? 0 : 1
+        let rRank = rhs.scope == .shared ? 0 : 1
+        if lRank != rRank { return lRank < rRank }
+        if lhs.scope.shortLabel != rhs.scope.shortLabel {
+            return lhs.scope.shortLabel.localizedStandardCompare(rhs.scope.shortLabel) == .orderedAscending
+        }
+        if lhs.key != rhs.key { return lhs.key.localizedStandardCompare(rhs.key) == .orderedAscending }
+        return lhs.id < rhs.id
+    }
+
+    private static func cleanSingleLine(_ raw: String, maxLength: Int) -> String {
+        let filtered = raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        let collapsed = String(String.UnicodeScalarView(filtered))
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if collapsed.count <= maxLength { return collapsed }
+        return String(collapsed.prefix(maxLength))
+    }
+
+    private static func deriveKey(from fact: String) -> String {
+        if fact.count <= 24 { return fact }
+        return String(fact.prefix(24))
+    }
+
+    private static func extractSearchTokens(_ lowerQuery: String) -> [String] {
+        let rawParts = lowerQuery
+            .split { $0.isWhitespace || $0.isPunctuation }
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        var tokens = Set<String>(rawParts)
+        // Add CJK 2-gram tokens so natural Chinese queries without spaces (e.g. "喜欢20%亮度") match accurately.
+        for part in rawParts where part.count >= 4 {
+            let chars = Array(part)
+            for i in 0..<(chars.count - 1) {
+                let bigram = String(chars[i...(i + 1)])
+                if !["我的", "那个", "这条", "那条", "一下", "什么", "关于", "喜欢"].contains(bigram) {
+                    tokens.insert(bigram)
+                }
+            }
+        }
+        return Array(tokens)
+    }
+
+    private static func matchScore(item: MemoryItem, rawQuery: String, tokens: [String]) -> Int {
+        let hayKey = item.key.lowercased()
+        let hayVal = item.value.lowercased()
+        let hayTags = item.tags.joined(separator: " ").lowercased()
+        var score = 0
+        if hayKey.contains(rawQuery) { score += 6 }
+        if hayVal.contains(rawQuery) { score += 5 }
+        for token in tokens {
+            if hayKey.contains(token) { score += 3 }
+            if hayTags.contains(token) { score += 2 }
+            if hayVal.contains(token) { score += 1 }
+        }
+        return score
     }
 
     private func isVisible(_ item: MemoryItem, to member: String?) -> Bool {
