@@ -81,11 +81,13 @@ final class Controller {
     var realtimeModel: RealtimeModel = .mini
     var realtimeVoice: RealtimeVoice = .marin
     var realtimePhoneTurn = false
+    var configRevision: Int = 0
 
     func updateLibrarySearchRoots(_ roots: [String], defaults: UserDefaults? = nil) {
         let normalized = LibrarySearchSettings.normalizeRoots(roots)
         librarySearchRoots = normalized
         LibrarySearchSettings.saveRoots(normalized, to: defaults ?? userDefaults ?? .standard)
+        configRevision &+= 1
         realtimeHub.refreshSessionConfig()
     }
 
@@ -93,23 +95,27 @@ final class Controller {
         let normalized = next.normalized()
         persona = normalized
         normalized.save(to: defaults ?? userDefaults ?? .standard)
+        configRevision &+= 1
         realtimeHub.refreshSessionConfig()
     }
 
     func updateVisionSettings(_ next: LocalVisionSettings, defaults: UserDefaults? = nil) {
         visionSettings = next
         next.save(to: defaults ?? userDefaults ?? .standard)
+        configRevision &+= 1
     }
 
     func updateWakeWordConfig(_ next: WakeWordConfig, defaults: UserDefaults? = nil) {
         wakeWordConfig = next
         next.save(to: defaults ?? userDefaults ?? .standard)
         wakeWordEngine.updateConfig(next)
+        configRevision &+= 1
     }
 
     func updateRoomAliases(_ next: [String: [String]], defaults: UserDefaults? = nil) {
         roomAliases = next
         RoomAliasStore.save(next, to: defaults ?? userDefaults ?? .standard)
+        configRevision &+= 1
         realtimeHub.refreshSessionConfig()
     }
 
@@ -479,6 +485,7 @@ final class Controller {
         if let pair = pairing, pair.host != "127.0.0.1", pair.remoteHost != nil, !policy.allowsRemoteFallback {
             start(pair.host, show: false)
         }
+        configRevision &+= 1
         realtimeHub.notifyModelChanged()
     }
 
@@ -1664,220 +1671,23 @@ final class Controller {
             guard !shortcut else { throw Problem.message("请改用语音或手机遥控器修改设置。") }
             try Task.checkCancellation()
             guard session == generation else { return Feedback("已停止", warning: true) }
-            let decision = ExecutionPolicy.evaluate(
-                steps,
-                entry: entry,
-                bindings: bindings,
-                discoveredBindings: discoveredHomeBindings + (catalog?.devices.flatMap(\.controls) ?? []),
-                rooms: rooms,
-                desktopEnabled: desktopEnabled,
-                confirmationMode: confirmationMode,
-                restrictToBoundTargets: restrictToBoundTargets,
-                memberRole: activeMemberRole,
-                catalog: catalog,
-                roomAliases: roomAliases
-            )
-            let actorName = memberName.isEmpty ? "默认成员" : memberName
-            let route = lastTurnRoute
-            let auditOutbound = resolvedAuditOutbound(route: route, usedHomeAssistant: false)
-
-            switch decision {
-            case .deny(let message):
-                configAuditRecordedThisTurn = true
-                await auditLogStore.record(AuditLogEntry(
-                    memberName: actorName,
-                    source: request == nil ? .mac : .iphone,
-                    route: route,
-                    outbound: auditOutbound,
-                    summary: "权限拦截 · \(sentence) → \(message)",
-                    actionsExecuted: ["assistant_config 拦截"],
-                    verified: false
-                ))
-                return reply(message, warning: true)
-            case .requireConfirmation(_, let prompt, _):
-                return reply(prompt, warning: true)
-            case .allow:
-                guard let only = steps.first else { return reply("好的。") }
-                let payload = try AssistantConfigPayload.decode(from: only.text)
-                let defaults = userDefaults ?? .standard
-                let (spoken, auditAction): (String, String) = try await {
-                    switch payload.action {
-                    case .setPersona:
-                        var next = persona
-                        var changes = [String]()
-                        if let title = payload.userTitle, !title.isEmpty {
-                            next.userTitle = title
-                            changes.append("称呼改为「\(title)」")
-                        }
-                        if let name = payload.assistantName, !name.isEmpty {
-                            next.assistantName = name
-                            changes.append("助手名字改为「\(name)」")
-                        }
-                        if let style = AssistantConfigPayload.parsePersonaStyle(payload.style) {
-                            next.style = style
-                            changes.append("风格改为「\(style.label)」")
-                        }
-                        if let trait = payload.customTrait, !trait.isEmpty {
-                            next.customTrait = trait
-                            changes.append("补充性格「\(trait)」")
-                        }
-                        guard !changes.isEmpty else {
-                            throw Problem.message("没听清要怎么调整称呼、名字或风格，麻烦再说一遍。")
-                        }
-                        updatePersona(next, defaults: defaults)
-                        let detail = changes.joined(separator: "，")
-                        return ("好的，已经把\(detail)。", "set_persona: \(detail)")
-
-                    case .manageMember:
-                        let parsedRole = AssistantConfigPayload.parseFamilyRole(payload.role) ?? .member
-                        let targetName = payload.memberName ?? activeMember?.name ?? (memberName.isEmpty ? "家庭成员" : memberName)
-                        let deviceID: String? = payload.bindCurrentDevice == true
-                            ? (Host.current().localizedName ?? "当前设备")
-                            : nil
-                        let saved: FamilyMember
-                        if var existing = await familyMemberStore.find(name: targetName) {
-                            if payload.role != nil { existing.role = parsedRole }
-                            if let deviceID { existing.deviceIdentifier = deviceID }
-                            saved = try await familyMemberStore.upsert(existing)
-                        } else {
-                            saved = try await familyMemberStore.add(
-                                name: targetName,
-                                role: parsedRole,
-                                deviceIdentifier: deviceID
-                            )
-                        }
-                        if payload.bindCurrentDevice == true {
-                            setActiveMember(saved)
-                        }
-                        let bindNote = payload.bindCurrentDevice == true ? "，并已设为当前设备成员" : ""
-                        let detail = "成员「\(saved.name)」(\(saved.role.label))\(bindNote)"
-                        return ("好的，已经记下\(detail)。", "manage_member: \(detail)")
-
-                    case .bindRoomAlias:
-                        guard let rawRoom = payload.room else {
-                            throw Problem.message("请告诉我要归属到哪个房间。")
-                        }
-                        let roomKey = RoomAliasStore.canonicalRoomKey(rawRoom)
-                        guard !roomKey.isEmpty else {
-                            throw Problem.message("没听清房间名称，麻烦再说一遍。")
-                        }
-                        var requestedNames = [String]()
-                        if let single = payload.deviceName, !single.isEmpty { requestedNames.append(single) }
-                        if let multi = payload.deviceNames { requestedNames.append(contentsOf: multi) }
-                        guard !requestedNames.isEmpty else {
-                            throw Problem.message("请告诉我要把哪台设备算作「\(roomKey)」的灯。")
-                        }
-                        let pool = effectiveHomeBindings
-                        var verifiedNames = [String]()
-                        var verifiedBindings = [HomeBinding]()
-                        for name in requestedNames {
-                            guard let resolved = ExecutionPolicy.resolveBinding(name, in: pool, rooms: rooms),
-                                  !resolved.isScene else {
-                                throw Problem.message("家里还没找到「\(name)」这台已绑定设备，暂时无法归类。")
-                            }
-                            if !verifiedNames.contains(resolved.name) {
-                                verifiedNames.append(resolved.name)
-                                verifiedBindings.append(resolved)
-                            }
-                        }
-                        let updated: [String: [String]]
-                        let actionVerb: String
-                        if payload.aliasMode?.lowercased() == "remove" {
-                            updated = RoomAliasStore.remove(room: roomKey, deviceNames: verifiedNames, in: defaults)
-                            actionVerb = "移出"
-                        } else {
-                            updated = RoomAliasStore.add(room: roomKey, deviceNames: verifiedNames, in: defaults)
-                            actionVerb = "归到"
-                            if roomKey == "卧室", (rooms[.bedroom] ?? "").isEmpty, let first = verifiedBindings.first {
-                                rooms[.bedroom] = first.entity
-                                defaults.set(first.entity, forKey: RoomLighting.bedroom.preference)
-                            } else if roomKey == "衣帽间", (rooms[.dressing] ?? "").isEmpty, let first = verifiedBindings.first {
-                                rooms[.dressing] = first.entity
-                                defaults.set(first.entity, forKey: RoomLighting.dressing.preference)
-                            }
-                        }
-                        roomAliases = updated
-                        let joined = verifiedNames.joined(separator: "、")
-                        return ("好的，已经把「\(joined)」\(actionVerb)\(roomKey)灯里了。", "bind_room_alias: \(joined) -> \(roomKey)")
-
-                    case .setPolicy:
-                        var changes = [String]()
-                        if let rawMode = payload.confirmationMode {
-                            guard let mode = AssistantConfigPayload.parseConfirmationMode(rawMode) else {
-                                throw Problem.message("确认模式支持免确认、仅高风险或严格模式，请再说一遍。")
-                            }
-                            confirmationMode = mode
-                            ExecutionPolicy.saveConfirmationMode(mode, in: defaults)
-                            changes.append("确认模式改为「\(mode.label)」")
-                        }
-                        if payload.wakeWordEnabled != nil || !(payload.wakeWords?.isEmpty ?? true) {
-                            var nextWake = wakeWordConfig
-                            if let enabled = payload.wakeWordEnabled {
-                                nextWake.enabled = enabled
-                                changes.append(enabled ? "开启离线唤醒词" : "关闭离线唤醒词")
-                            }
-                            if let words = payload.wakeWords, !words.isEmpty {
-                                nextWake = WakeWordConfig(
-                                    enabled: nextWake.enabled,
-                                    wakeWords: words,
-                                    vadEnergyThreshold: nextWake.vadEnergyThreshold,
-                                    silenceTailMs: nextWake.silenceTailMs,
-                                    minSpeechMs: nextWake.minSpeechMs,
-                                    maxSpeechMs: nextWake.maxSpeechMs,
-                                    commandTimeoutSeconds: nextWake.commandTimeoutSeconds,
-                                    playbackCooldownMs: nextWake.playbackCooldownMs
-                                )
-                                changes.append("唤醒词设为「\(words.joined(separator: "、"))」")
-                            }
-                            updateWakeWordConfig(nextWake, defaults: defaults)
-                        }
-                        guard !changes.isEmpty else {
-                            throw Problem.message("没听清要调整哪项安全或唤醒策略，麻烦再说一遍。")
-                        }
-                        let detail = changes.joined(separator: "，")
-                        return ("好的，已将\(detail)。", "set_policy: \(detail)")
-
-                    case .saveRoutine:
-                        guard let rawName = payload.routineName, !rawName.isEmpty else {
-                            throw Problem.message("请告诉我要保存的情景名称。")
-                        }
-                        let sceneActions = resolveRoutineActions(
-                            structured: payload.routineActions,
-                            description: payload.description,
-                            bindings: effectiveHomeBindings
-                        )
-                        guard !sceneActions.isEmpty else {
-                            throw Problem.message("没能识别「\(rawName)」情景对应的设备或媒体动作，请说清楚具体要开关哪些灯。")
-                        }
-                        let existing = await familySceneStore.find(matching: rawName)
-                        let triggers = payload.triggers ?? existing?.triggers ?? [rawName]
-                        let scene = FamilyScene(
-                            id: existing?.id ?? UUID().uuidString,
-                            name: existing?.name ?? rawName,
-                            triggers: triggers,
-                            actions: sceneActions,
-                            isPresetSkeleton: false
-                        )
-                        let saved = try await familySceneStore.upsert(scene)
-                        let summary = "情景「\(saved.name)」(\(saved.actions.count)步)"
-                        return ("好的，已经把「\(saved.name)」情景更新为 \(saved.actions.count) 个动作。", "save_routine: \(summary)")
-                    }
-                }()
-
-                reportStep(auditAction, true)
-                configAuditRecordedThisTurn = true
-                await auditLogStore.record(AuditLogEntry(
-                    memberName: actorName,
-                    source: request == nil ? .mac : .iphone,
-                    route: route,
-                    outbound: auditOutbound,
-                    summary: "\(sentence) → \(spoken)",
-                    actionsExecuted: [auditAction],
-                    verified: true
-                ))
-                remember(sentence + " → " + spoken, channel: channel)
-                return reply(spoken)
+            guard let only = steps.first, steps.count == 1 else {
+                return reply("修改助手配置请一次说清楚一项。", warning: true)
             }
+            let payload = try AssistantConfigPayload.decode(from: only.text)
+            let outcome = try await performAssistantConfig(
+                payload,
+                entry: entry,
+                sentence: sentence,
+                source: request == nil ? .mac : .iphone
+            )
+            configAuditRecordedThisTurn = true
+            if outcome.denied {
+                return reply(outcome.spoken, warning: true)
+            }
+            reportStep(outcome.auditAction, true)
+            remember(sentence + " → " + outcome.spoken, channel: channel)
+            return reply(outcome.spoken)
         }
         do {
             switch request {
@@ -2384,6 +2194,9 @@ final class Controller {
                     if plan.steps.allSatisfy({ $0.action.isFamilyUtility || $0.action.isFamilyScene }), !plan.steps.isEmpty {
                         return try await executeFamilyUtilityOrSceneSteps(plan.steps, entry: .standard, sentence: sentence)
                     }
+                    if plan.steps.allSatisfy({ $0.action.isAssistantConfig }), !plan.steps.isEmpty {
+                        return try await executeAssistantConfigSteps(plan.steps, entry: .standard, sentence: sentence)
+                    }
                     // Resolve all named apps before starting a multi-step request.
                     if plan.steps.count > 1 {
                         for step in plan.steps where step.action == .openApp {
@@ -2485,6 +2298,11 @@ final class Controller {
                     let output = try await media(command.call,target)
                     reportStep(output,true)
                     return reply(output)
+                }
+                if !shortcut, let localConfig = ConversationalConfigParser.parse(sentence) {
+                    let encoded = try localConfig.encodedText()
+                    let step = ToolCall(.assistantConfig, text: encoded, scope: localConfig.action.rawValue)
+                    return try await executeAssistantConfigSteps([step], entry: .compatible, sentence: sentence)
                 }
                 guard let intent = Intent.parse(sentence) else { throw Problem.message("未匹配口令，保持不变") }
                 try Task.checkCancellation()
@@ -3325,6 +3143,481 @@ final class Controller {
         default:
             throw Problem.message("未知的桌面视觉任务：\(task)")
         }
+    }
+
+    // MARK: - Conversational Assistant Configuration (Single Source of Truth)
+
+    func buildConfigSummary() async -> AssistantConfigSummary {
+        let defaults = userDefaults ?? .standard
+        let scenes = await familySceneStore.list()
+        let savedTTS = LocalSpeechSettings.savedTTS(in: defaults)
+        let savedASR = LocalSpeechSettings.savedASR(in: defaults)
+        let voiceDesc: String
+        if realtimeEnabled {
+            voiceDesc = "实时语音（\(realtimeVoice.rawValue)）"
+        } else {
+            let asrLabel = savedASR.enabled ? "本地语音识别" : "系统听写"
+            let ttsLabel: String
+            if savedTTS.enabled {
+                if let preset = LocalTTSPreset.all.first(where: { $0.voice == savedTTS.voice && !$0.usesAppleSystem }) {
+                    ttsLabel = preset.voice == "zf_xiaoxiao" ? "晓晓女声"
+                        : preset.voice == "zm_yunxi" ? "云希男声" : preset.voice
+                } else {
+                    ttsLabel = savedTTS.voice
+                }
+            } else {
+                ttsLabel = "系统播报"
+            }
+            voiceDesc = "\(asrLabel) · \(ttsLabel)"
+        }
+        let brainDesc: String
+        if let compatibleBrain {
+            brainDesc = compatibleBrain.model
+        } else if let brain {
+            brainDesc = brain.model.label
+        } else {
+            brainDesc = "本地规则（未连接模型）"
+        }
+        let memberDesc: String
+        if let active = activeMember {
+            memberDesc = "\(active.name)（\(active.role.shortLabel)）"
+        } else {
+            memberDesc = activeMemberRole.shortLabel
+        }
+        return AssistantConfigSummary(
+            dataPolicy: dataPolicy,
+            allowLAN: allowLAN,
+            activeBrainLabel: brainDesc,
+            voiceSummary: voiceDesc,
+            persona: persona,
+            confirmationMode: confirmationMode,
+            wakeWordEnabled: wakeWordConfig.enabled,
+            wakeWords: wakeWordConfig.wakeWords,
+            roomAliasCount: roomAliases.count,
+            routineCount: scenes.count,
+            memberLabel: memberDesc
+        )
+    }
+
+    func performAssistantConfig(
+        _ payload: AssistantConfigPayload,
+        entry: ExecutionEntry,
+        sentence: String,
+        source: AuditSource = .mac,
+        speechStore: LocalSpeechSettings.CredentialStore = .keychain
+    ) async throws -> (spoken: String, auditAction: String, denied: Bool) {
+        let encoded = try payload.encodedText()
+        let step = ToolCall(.assistantConfig, text: encoded, scope: payload.action.rawValue)
+        let decision = ExecutionPolicy.evaluate(
+            [step],
+            entry: entry,
+            bindings: bindings,
+            discoveredBindings: discoveredHomeBindings + (catalog?.devices.flatMap(\.controls) ?? []),
+            rooms: rooms,
+            desktopEnabled: desktopEnabled,
+            confirmationMode: confirmationMode,
+            restrictToBoundTargets: restrictToBoundTargets,
+            memberRole: activeMemberRole,
+            catalog: catalog,
+            roomAliases: roomAliases
+        )
+        let actorName = memberName.isEmpty ? "默认成员" : memberName
+        let route = lastTurnRoute
+        let auditOutbound = resolvedAuditOutbound(route: route, usedHomeAssistant: false)
+
+        switch decision {
+        case .deny(let message):
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actorName,
+                source: source,
+                route: route,
+                outbound: auditOutbound,
+                summary: "权限拦截 · \(AssistantConfigSummary.redactSensitive(sentence)) → \(message)",
+                actionsExecuted: ["assistant_config 拦截"],
+                verified: false
+            ))
+            return (message, "assistant_config 拦截", true)
+
+        case .requireConfirmation(_, let prompt, _):
+            return (prompt, "assistant_config 待确认", true)
+
+        case .allow:
+            let defaults = userDefaults ?? .standard
+            let (spoken, auditAction): (String, String) = try await {
+                switch payload.action {
+                case .getSummary:
+                    let summary = await buildConfigSummary().formattedSummary()
+                    return (summary, "get_summary")
+
+                case .setPersona:
+                    var next = persona
+                    var changes = [String]()
+                    if let title = payload.userTitle, !title.isEmpty {
+                        next.userTitle = title
+                        changes.append("称呼改为「\(title)」")
+                    }
+                    if let name = payload.assistantName, !name.isEmpty {
+                        next.assistantName = name
+                        changes.append("助手名字改为「\(name)」")
+                    }
+                    if let style = AssistantConfigPayload.parsePersonaStyle(payload.style) {
+                        next.style = style
+                        changes.append("口吻改为「\(style.label)」")
+                    }
+                    if let trait = payload.customTrait, !trait.isEmpty {
+                        next.customTrait = trait
+                        changes.append("补充性格「\(trait)」")
+                    }
+                    guard !changes.isEmpty else {
+                        throw Problem.message("没听清要怎么调整称呼、名字或风格，麻烦再说一遍。")
+                    }
+                    updatePersona(next, defaults: defaults)
+                    let detail = changes.joined(separator: "，")
+                    return ("已把\(detail)，现在生效。", "set_persona: \(detail)")
+
+                case .manageMember:
+                    let parsedRole = AssistantConfigPayload.parseFamilyRole(payload.role) ?? .member
+                    let targetName = payload.memberName ?? activeMember?.name ?? (memberName.isEmpty ? "家庭成员" : memberName)
+                    let deviceID: String? = payload.bindCurrentDevice == true
+                        ? (Host.current().localizedName ?? "当前设备")
+                        : nil
+                    let saved: FamilyMember
+                    if var existing = await familyMemberStore.find(name: targetName) {
+                        if payload.role != nil { existing.role = parsedRole }
+                        if let deviceID { existing.deviceIdentifier = deviceID }
+                        saved = try await familyMemberStore.upsert(existing)
+                    } else {
+                        saved = try await familyMemberStore.add(
+                            name: targetName,
+                            role: parsedRole,
+                            deviceIdentifier: deviceID
+                        )
+                    }
+                    if payload.bindCurrentDevice == true {
+                        setActiveMember(saved)
+                    }
+                    configRevision &+= 1
+                    let bindNote = payload.bindCurrentDevice == true ? "，并已设为当前设备成员" : ""
+                    let detail = "成员「\(saved.name)」(\(saved.role.label))\(bindNote)"
+                    return ("好的，已经记下\(detail)。", "manage_member: \(detail)")
+
+                case .bindRoomAlias:
+                    guard let rawRoom = payload.room else {
+                        throw Problem.message("请告诉我要归属到哪个房间。")
+                    }
+                    let roomKey = RoomAliasStore.canonicalRoomKey(rawRoom)
+                    guard !roomKey.isEmpty else {
+                        throw Problem.message("没听清房间名称，麻烦再说一遍。")
+                    }
+                    var requestedNames = [String]()
+                    if let single = payload.deviceName, !single.isEmpty { requestedNames.append(single) }
+                    if let multi = payload.deviceNames { requestedNames.append(contentsOf: multi) }
+                    guard !requestedNames.isEmpty else {
+                        throw Problem.message("请告诉我要把哪台设备算作「\(roomKey)」的灯。")
+                    }
+                    let pool = effectiveHomeBindings
+                    var verifiedNames = [String]()
+                    var verifiedBindings = [HomeBinding]()
+                    for name in requestedNames {
+                        guard let resolved = ExecutionPolicy.resolveBinding(name, in: pool, rooms: rooms),
+                              !resolved.isScene else {
+                            throw Problem.message("家里还没找到「\(name)」这台已绑定设备，暂时无法归类。")
+                        }
+                        if !verifiedNames.contains(resolved.name) {
+                            verifiedNames.append(resolved.name)
+                            verifiedBindings.append(resolved)
+                        }
+                    }
+                    let updated: [String: [String]]
+                    let actionVerb: String
+                    if payload.aliasMode?.lowercased() == "remove" {
+                        updated = RoomAliasStore.remove(room: roomKey, deviceNames: verifiedNames, in: defaults)
+                        actionVerb = "移出"
+                    } else {
+                        updated = RoomAliasStore.add(room: roomKey, deviceNames: verifiedNames, in: defaults)
+                        actionVerb = "归到"
+                        if roomKey == "卧室", (rooms[.bedroom] ?? "").isEmpty, let first = verifiedBindings.first {
+                            rooms[.bedroom] = first.entity
+                            defaults.set(first.entity, forKey: RoomLighting.bedroom.preference)
+                        } else if roomKey == "衣帽间", (rooms[.dressing] ?? "").isEmpty, let first = verifiedBindings.first {
+                            rooms[.dressing] = first.entity
+                            defaults.set(first.entity, forKey: RoomLighting.dressing.preference)
+                        }
+                    }
+                    roomAliases = updated
+                    configRevision &+= 1
+                    let joined = verifiedNames.joined(separator: "、")
+                    return ("好的，已经把「\(joined)」\(actionVerb)\(roomKey)灯里了。", "bind_room_alias: \(joined) -> \(roomKey)")
+
+                case .setPolicy:
+                    let requestedPolicy = payload.dataPolicy.flatMap(AssistantConfigPayload.parseDataPolicy)
+                    if payload.dataPolicy != nil && requestedPolicy == nil {
+                        throw Problem.message("运行模式支持仅本地、混合或实时语音模式，请再说一遍。")
+                    }
+                    let requestedConfirm = payload.confirmationMode.flatMap(AssistantConfigPayload.parseConfirmationMode)
+                    if payload.confirmationMode != nil && requestedConfirm == nil {
+                        throw Problem.message("确认模式支持直接执行、仅高风险确认或严格确认，请再说一遍。")
+                    }
+                    let relaxing = AssistantConfigPayload.isPolicyRelaxation(
+                        currentPolicy: dataPolicy,
+                        requestedPolicy: requestedPolicy,
+                        currentAllowLAN: allowLAN,
+                        requestedAllowLAN: payload.allowLAN,
+                        currentConfirm: confirmationMode,
+                        requestedConfirm: requestedConfirm
+                    )
+                    if relaxing && !AssistantConfigPayload.hasExplicitRelaxationIntent(sentence) {
+                        await auditLogStore.record(AuditLogEntry(
+                            memberName: actorName,
+                            source: source,
+                            route: route,
+                            outbound: auditOutbound,
+                            summary: "策略放宽意图不明确拦截 · \(AssistantConfigSummary.redactSensitive(sentence))",
+                            actionsExecuted: ["assistant_config 策略放宽拦截"],
+                            verified: false
+                        ))
+                        throw Problem.message("放宽出网或安全确认策略需要明确说明切换指令，这次我先保持原设置。")
+                    }
+
+                    var changes = [String]()
+                    if requestedPolicy != nil || payload.allowLAN != nil {
+                        let nextPolicy = requestedPolicy ?? dataPolicy
+                        let nextAllowLAN = payload.allowLAN ?? allowLAN
+                        BrainSettings.saveDataPolicy(nextPolicy, allowLAN: nextAllowLAN, to: defaults)
+                        applyDataPolicy(nextPolicy, allowLAN: nextAllowLAN)
+                        if let requestedPolicy {
+                            let label: String = switch requestedPolicy {
+                            case .local: "仅本地模式"
+                            case .hybrid: "混合模式"
+                            case .realtime: "实时语音模式"
+                            }
+                            changes.append("运行模式切到「\(label)」")
+                        }
+                        if let allowLAN = payload.allowLAN {
+                            changes.append(allowLAN ? "允许局域网服务" : "关闭局域网服务")
+                        }
+                    }
+                    if let mode = requestedConfirm {
+                        confirmationMode = mode
+                        ExecutionPolicy.saveConfirmationMode(mode, in: defaults)
+                        configRevision &+= 1
+                        changes.append("确认模式改为「\(mode.label)」")
+                    }
+                    if payload.wakeWordEnabled != nil || !(payload.wakeWords?.isEmpty ?? true) {
+                        var nextWake = wakeWordConfig
+                        if let enabled = payload.wakeWordEnabled {
+                            nextWake.enabled = enabled
+                            changes.append(enabled ? "开启离线唤醒词" : "关闭离线唤醒词")
+                        }
+                        if let words = payload.wakeWords, !words.isEmpty {
+                            nextWake = WakeWordConfig(
+                                enabled: nextWake.enabled,
+                                wakeWords: words,
+                                vadEnergyThreshold: nextWake.vadEnergyThreshold,
+                                silenceTailMs: nextWake.silenceTailMs,
+                                minSpeechMs: nextWake.minSpeechMs,
+                                maxSpeechMs: nextWake.maxSpeechMs,
+                                commandTimeoutSeconds: nextWake.commandTimeoutSeconds,
+                                playbackCooldownMs: nextWake.playbackCooldownMs
+                            )
+                            changes.append("唤醒词设为「\(words.joined(separator: "、"))」")
+                        }
+                        updateWakeWordConfig(nextWake, defaults: defaults)
+                    }
+                    guard !changes.isEmpty else {
+                        throw Problem.message("没听清要调整哪项运行、安全或唤醒策略，麻烦再说一遍。")
+                    }
+                    let detail = changes.joined(separator: "，")
+                    let tag = relaxing ? "set_policy(relaxed)" : "set_policy"
+                    return ("好的，已将\(detail)，现在生效。", "\(tag): \(detail)")
+
+                case .setVoice:
+                    var changes = [String]()
+                    if let rawPreset = payload.voicePreset {
+                        if let preset = AssistantConfigPayload.parseVoicePreset(rawPreset) {
+                            if preset.usesAppleSystem {
+                                LocalSpeechSettings.setTTSMode(.appleSystem, in: defaults)
+                                restoreLocalSpeech(defaults: defaults, speechStore: speechStore, policy: dataPolicy, allowLAN: allowLAN)
+                                changes.append("语音播报切换为系统语音")
+                            } else {
+                                _ = try LocalSpeechSettings.saveTTS(
+                                    mode: .externalOpenAICompatible,
+                                    address: preset.address,
+                                    model: preset.model,
+                                    voice: preset.voice,
+                                    speed: preset.speed,
+                                    responseFormat: preset.responseFormat,
+                                    enteredKey: "",
+                                    in: defaults,
+                                    store: speechStore,
+                                    policy: dataPolicy,
+                                    allowLAN: allowLAN
+                                )
+                                restoreLocalSpeech(defaults: defaults, speechStore: speechStore, policy: dataPolicy, allowLAN: allowLAN)
+                                let shortName = preset.voice == "zf_xiaoxiao" ? "晓晓女声"
+                                    : preset.voice == "zm_yunxi" ? "云希男声" : preset.voice
+                                changes.append("播报音色切换为「\(shortName)」")
+                            }
+                        } else if let rtVoice = AssistantConfigPayload.parseRealtimeVoice(rawPreset) {
+                            realtimeVoice = rtVoice
+                            defaults.set(rtVoice.rawValue, forKey: BrainSettings.realtimeVoicePreference)
+                            if realtimeEnabled {
+                                realtimeHub.voice = rtVoice
+                                realtimeHub.refreshSessionConfig()
+                            }
+                            changes.append("实时语音音色切换为「\(rtVoice.rawValue)」")
+                        } else {
+                            throw Problem.message("暂不支持这个音色预设，可以说「换成晓晓女声」「换成云希男声」或「换成系统语音」。")
+                        }
+                    }
+                    if let ttsEnabled = payload.ttsEnabled {
+                        defaults.set(ttsEnabled, forKey: "jarvis.tts")
+                        changes.append(ttsEnabled ? "开启本机朗读" : "关闭本机朗读")
+                    }
+                    guard !changes.isEmpty else {
+                        throw Problem.message("请告诉我要切换哪种音色或是否开启朗读。")
+                    }
+                    configRevision &+= 1
+                    let detail = changes.joined(separator: "，")
+                    return ("好的，已将\(detail)，现在生效。", "set_voice: \(detail)")
+
+                case .saveRoutine:
+                    guard let rawName = payload.routineName, !rawName.isEmpty else {
+                        throw Problem.message("请告诉我要保存的情景名称。")
+                    }
+                    let sceneActions = resolveRoutineActions(
+                        structured: payload.routineActions,
+                        description: payload.description,
+                        bindings: effectiveHomeBindings
+                    )
+                    guard !sceneActions.isEmpty else {
+                        throw Problem.message("没能识别「\(rawName)」情景对应的设备或媒体动作，请说清楚具体要开关哪些灯。")
+                    }
+                    let existing = await familySceneStore.find(matching: rawName)
+                    let triggers = payload.triggers ?? existing?.triggers ?? [rawName]
+                    let scene = FamilyScene(
+                        id: existing?.id ?? UUID().uuidString,
+                        name: existing?.name ?? rawName,
+                        triggers: triggers,
+                        actions: sceneActions,
+                        isPresetSkeleton: false
+                    )
+                    let saved = try await familySceneStore.upsert(scene)
+                    configRevision &+= 1
+                    let summary = "情景「\(saved.name)」(\(saved.actions.count)步)"
+                    return ("好的，已经把「\(saved.name)」情景更新为 \(saved.actions.count) 个动作。", "save_routine: \(summary)")
+                }
+            }()
+
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actorName,
+                source: source,
+                route: route,
+                outbound: auditOutbound,
+                summary: "\(AssistantConfigSummary.redactSensitive(sentence)) → \(AssistantConfigSummary.redactSensitive(spoken))",
+                actionsExecuted: [auditAction],
+                verified: true
+            ))
+            return (spoken, auditAction, false)
+        }
+    }
+
+    /// Unified conversational settings entry for the Settings top command bar.
+    /// Runs offline deterministic parsing first, then falls back to the active LLM restricted strictly to `assistant_config`.
+    func applyConversationalConfig(
+        _ rawText: String,
+        source: AuditSource = .mac,
+        speechStore: LocalSpeechSettings.CredentialStore = .keychain
+    ) async -> (ok: Bool, reply: String) {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            return (false, "告诉我你想查看或修改哪项设置吧。")
+        }
+        guard text.count <= 200 else {
+            return (false, "指令有点长，可以拆成一句简短的设置要求。")
+        }
+
+        if let directPayload = ConversationalConfigParser.parse(text) {
+            lastTurnRoute = .fastPath
+            do {
+                let result = try await performAssistantConfig(
+                    directPayload,
+                    entry: .compatible,
+                    sentence: text,
+                    source: source,
+                    speechStore: speechStore
+                )
+                return (!result.denied, result.spoken)
+            } catch {
+                return (false, error.localizedDescription)
+            }
+        }
+
+        if let compatibleBrain {
+            lastTurnRoute = .localLLM
+            do {
+                let plan = try await compatibleBrain.plan(
+                    text,
+                    context: [],
+                    state: "用户正在设置页管理助手配置，仅使用 assistant_config 工具或用中文回答配置问题。",
+                    mediaOnly: false,
+                    fixtures: nil,
+                    persona: persona,
+                    memoryContext: ""
+                )
+                if plan.steps.count == 1, let only = plan.steps.first, only.action == .assistantConfig {
+                    let payload = try AssistantConfigPayload.decode(from: only.text)
+                    let result = try await performAssistantConfig(
+                        payload,
+                        entry: .compatible,
+                        sentence: text,
+                        source: source,
+                        speechStore: speechStore
+                    )
+                    return (!result.denied, result.spoken)
+                }
+                if plan.steps.isEmpty {
+                    return (true, AssistantConfigSummary.redactSensitive(plan.reply))
+                }
+                return (false, "这里仅用于调整设置，控制设备请回到主对话窗口。")
+            } catch {
+                return (false, error.localizedDescription)
+            }
+        }
+
+        if let brain {
+            lastTurnRoute = .cloud
+            do {
+                let plan = try await brain.plan(
+                    text,
+                    context: [],
+                    state: "用户正在设置页管理助手配置，仅使用 assistantConfig 工具或用中文回答配置问题。",
+                    mediaOnly: false,
+                    fixtures: nil,
+                    persona: persona,
+                    memoryContext: ""
+                )
+                if plan.steps.count == 1, let only = plan.steps.first, only.action == .assistantConfig {
+                    let payload = try AssistantConfigPayload.decode(from: only.text)
+                    let result = try await performAssistantConfig(
+                        payload,
+                        entry: .standard,
+                        sentence: text,
+                        source: source,
+                        speechStore: speechStore
+                    )
+                    return (!result.denied, result.spoken)
+                }
+                if plan.steps.isEmpty {
+                    return (true, AssistantConfigSummary.redactSensitive(plan.reply))
+                }
+                return (false, "这里仅用于调整设置，控制设备请回到主对话窗口。")
+            } catch {
+                return (false, error.localizedDescription)
+            }
+        }
+
+        return (false, "还没明白这项设置，试试「查看当前配置」「切到仅本地」「换成温柔管家」或「关闭唤醒词」。")
     }
 
     static func addresses() -> [String] {

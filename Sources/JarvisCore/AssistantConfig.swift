@@ -111,20 +111,29 @@ public enum RoomAliasStore {
 // MARK: - Conversational Configuration Tool (`assistant_config`)
 
 public enum AssistantConfigAction: String, CaseIterable, Codable, Sendable {
+    case getSummary = "get_summary"
     case setPersona = "set_persona"
     case manageMember = "manage_member"
     case bindRoomAlias = "bind_room_alias"
     case setPolicy = "set_policy"
+    case setVoice = "set_voice"
     case saveRoutine = "save_routine"
 
     public var label: String {
         switch self {
+        case .getSummary: "查看当前配置"
         case .setPersona: "修改助手人设"
         case .manageMember: "管理家庭成员"
         case .bindRoomAlias: "绑定房间灯具别名"
-        case .setPolicy: "修改安全与唤醒策略"
+        case .setPolicy: "修改运行与安全策略"
+        case .setVoice: "调整语音与音色"
         case .saveRoutine: "保存复合情景"
         }
+    }
+
+    /// True when the action only reads sanitized configuration state without mutating anything.
+    public var isReadOnly: Bool {
+        self == .getSummary
     }
 
     /// True when only the household owner (`FamilyRole.owner`) may perform this configuration action.
@@ -166,9 +175,15 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
     public let aliasMode: String?
 
     // set_policy
+    public let dataPolicy: String?
+    public let allowLAN: Bool?
     public let confirmationMode: String?
     public let wakeWordEnabled: Bool?
     public let wakeWords: [String]?
+
+    // set_voice
+    public let voicePreset: String?
+    public let ttsEnabled: Bool?
 
     // save_routine
     public let routineName: String?
@@ -189,9 +204,13 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         deviceName: String? = nil,
         deviceNames: [String]? = nil,
         aliasMode: String? = nil,
+        dataPolicy: String? = nil,
+        allowLAN: Bool? = nil,
         confirmationMode: String? = nil,
         wakeWordEnabled: Bool? = nil,
         wakeWords: [String]? = nil,
+        voicePreset: String? = nil,
+        ttsEnabled: Bool? = nil,
         routineName: String? = nil,
         triggers: [String]? = nil,
         routineActions: [AssistantConfigRoutineAction]? = nil,
@@ -209,9 +228,13 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         self.deviceName = deviceName
         self.deviceNames = deviceNames
         self.aliasMode = aliasMode
+        self.dataPolicy = dataPolicy
+        self.allowLAN = allowLAN
         self.confirmationMode = confirmationMode
         self.wakeWordEnabled = wakeWordEnabled
         self.wakeWords = wakeWords
+        self.voicePreset = voicePreset
+        self.ttsEnabled = ttsEnabled
         self.routineName = routineName
         self.triggers = triggers
         self.routineActions = routineActions
@@ -243,14 +266,14 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         switch clean {
         case "warmfamily", "warm", "温暖", "温暖家人", "家人", "亲切":
             return .warmFamily
-        case "butler", "管家", "礼貌", "礼貌管家", "正式":
+        case "butler", "管家", "礼貌", "礼貌管家", "温柔管家", "正式":
             return .butler
         case "concise", "简洁", "干练", "极简", "干练极简", "简短", "直接":
             return .concise
         default:
-            if clean.contains("简洁") || clean.contains("简短") || clean.contains("干练") { return .concise }
+            if clean.contains("简洁") || clean.contains("简短") || clean.contains("干练") || clean.contains("极简") { return .concise }
             if clean.contains("管家") || clean.contains("礼貌") { return .butler }
-            if clean.contains("温暖") || clean.contains("亲切") || clean.contains("家人") { return .warmFamily }
+            if clean.contains("温暖") || clean.contains("亲切") || clean.contains("家人") || clean.contains("温柔") { return .warmFamily }
             return nil
         }
     }
@@ -282,18 +305,399 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !clean.isEmpty else { return nil }
         switch clean {
-        case "autonomous", "免确认", "直接执行", "自动":
+        case "autonomous", "免确认", "直接执行", "自动", "自主执行":
             return .autonomous
         case "highriskonly", "high_risk_only", "highrisk", "高风险", "仅高风险", "仅批量与场景确认":
             return .highRiskOnly
-        case "strict", "严格", "全部确认", "全部写操作确认":
+        case "strict", "严格", "严格确认", "全部确认", "全部写操作确认":
             return .strict
         default:
-            if clean.contains("免确认") || clean.contains("直接") { return .autonomous }
+            if clean.contains("免确认") || clean.contains("直接") || clean.contains("自主") { return .autonomous }
             if clean.contains("高风险") || clean.contains("批量") { return .highRiskOnly }
-            if clean.contains("严格") || clean.contains("全部") { return .strict }
+            if clean.contains("严格") || clean.contains("全部") || clean.contains("每次") { return .strict }
             return nil
         }
+    }
+
+    public static func parseDataPolicy(_ raw: String?) -> DataPolicy? {
+        guard let raw else { return nil }
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return nil }
+        switch clean {
+        case "local", "纯本地", "仅本地", "本地", "离线", "本地模式", "纯本地模式", "仅本地模式":
+            return .local
+        case "hybrid", "混合", "混合模式", "云端文字", "云端":
+            return .hybrid
+        case "realtime", "实时", "实时语音", "原生实时", "实时模式", "实时语音模式":
+            return .realtime
+        default:
+            if clean.contains("实时") || clean.contains("realtime") { return .realtime }
+            if clean.contains("混合") || clean.contains("hybrid") || clean.contains("云端") { return .hybrid }
+            if clean.contains("本地") || clean.contains("离线") || clean.contains("local") { return .local }
+            return nil
+        }
+    }
+
+    public static func parseVoicePreset(_ raw: String?) -> LocalTTSPreset? {
+        guard let raw else { return nil }
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return nil }
+        if let exact = LocalTTSPreset.all.first(where: { $0.id.lowercased() == clean || $0.voice.lowercased() == clean }) {
+            return exact
+        }
+        if clean.contains("apple") || clean.contains("苹果") || clean.contains("系统语音") || clean == "系统" {
+            return .appleSystem
+        }
+        if clean.contains("yunxi") || clean.contains("云希") || clean.contains("男声") || clean.contains("男音") {
+            return .kokoroYunxi
+        }
+        if clean.contains("cosy") || clean.contains("口语") || clean.contains("自然女声") {
+            return .cosyVoice2
+        }
+        if clean.contains("qwen") || clean.contains("mlx") {
+            return .qwen3TTSMLX
+        }
+        if clean.contains("xiaoxiao") || clean.contains("xiaobei") || clean.contains("晓晓") || clean.contains("晓北") || clean.contains("女声") || clean.contains("女音") || clean.contains("kokoro") {
+            return .kokoroXiaoxiao
+        }
+        return nil
+    }
+
+    public static func parseRealtimeVoice(_ raw: String?) -> RealtimeVoice? {
+        guard let raw else { return nil }
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return nil }
+        return RealtimeVoice.allCases.first { $0.rawValue.lowercased() == clean }
+    }
+
+    /// Returns true if the requested policy change widens outbound network exposure or relaxes execution confirmation.
+    public static func isPolicyRelaxation(
+        currentPolicy: DataPolicy,
+        requestedPolicy: DataPolicy?,
+        currentAllowLAN: Bool,
+        requestedAllowLAN: Bool?,
+        currentConfirm: ExecutionConfirmationMode,
+        requestedConfirm: ExecutionConfirmationMode?
+    ) -> Bool {
+        func policyRank(_ p: DataPolicy) -> Int {
+            switch p {
+            case .local: 0
+            case .hybrid: 1
+            case .realtime: 2
+            }
+        }
+        func confirmStrictness(_ m: ExecutionConfirmationMode) -> Int {
+            switch m {
+            case .autonomous: 0
+            case .highRiskOnly: 1
+            case .strict: 2
+            }
+        }
+        if let requestedPolicy, policyRank(requestedPolicy) > policyRank(currentPolicy) {
+            return true
+        }
+        if let requestedAllowLAN, requestedAllowLAN && !currentAllowLAN {
+            return true
+        }
+        if let requestedConfirm, confirmStrictness(requestedConfirm) < confirmStrictness(currentConfirm) {
+            return true
+        }
+        return false
+    }
+
+    /// Ensures policy relaxation only occurs when the user's utterance states explicit change intent without hedging or negation.
+    public static func hasExplicitRelaxationIntent(_ sentence: String) -> Bool {
+        let compact = sentence.trimmingCharacters(in: .whitespacesAndNewlines).filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return false }
+        let hedgingOrNegation = ["如果", "假如", "要是", "万一", "能不能", "可以吗", "会不会", "不要", "别", "先不", "取消", "算了", "?", "？"]
+        if hedgingOrNegation.contains(where: compact.contains) {
+            return false
+        }
+        let explicitVerbs = ["切", "改", "换", "开", "启用", "允许", "设", "放宽", "调", "用", "免确认", "直接执行", "混合", "实时"]
+        return explicitVerbs.contains(where: compact.contains)
+    }
+}
+
+// MARK: - Sanitized Configuration Summary
+
+public struct AssistantConfigSummary: Equatable, Sendable {
+    public let dataPolicy: DataPolicy
+    public let allowLAN: Bool
+    public let activeBrainLabel: String
+    public let voiceSummary: String
+    public let persona: AssistantPersona
+    public let confirmationMode: ExecutionConfirmationMode
+    public let wakeWordEnabled: Bool
+    public let wakeWords: [String]
+    public let roomAliasCount: Int
+    public let routineCount: Int
+    public let memberLabel: String
+
+    public init(
+        dataPolicy: DataPolicy,
+        allowLAN: Bool,
+        activeBrainLabel: String,
+        voiceSummary: String,
+        persona: AssistantPersona,
+        confirmationMode: ExecutionConfirmationMode,
+        wakeWordEnabled: Bool,
+        wakeWords: [String],
+        roomAliasCount: Int,
+        routineCount: Int,
+        memberLabel: String
+    ) {
+        self.dataPolicy = dataPolicy
+        self.allowLAN = allowLAN
+        self.activeBrainLabel = activeBrainLabel
+        self.voiceSummary = voiceSummary
+        self.persona = persona
+        self.confirmationMode = confirmationMode
+        self.wakeWordEnabled = wakeWordEnabled
+        self.wakeWords = wakeWords
+        self.roomAliasCount = roomAliasCount
+        self.routineCount = routineCount
+        self.memberLabel = memberLabel
+    }
+
+    public func formattedSummary() -> String {
+        let modeText: String = switch dataPolicy {
+        case .local: allowLAN ? "仅本地（允许局域网）" : "仅本地"
+        case .hybrid: "混合模式"
+        case .realtime: "实时语音模式"
+        }
+        let wakeText = wakeWordEnabled
+            ? "已开启（\(wakeWords.isEmpty ? "贾维斯" : wakeWords.joined(separator: "、"))）"
+            : "已关闭"
+        let titlePart = persona.userTitle.isEmpty ? "未指定" : persona.userTitle
+        var parts = [
+            "运行模式：\(modeText)",
+            "当前大脑：\(Self.redactSensitive(activeBrainLabel))",
+            "语音：\(Self.redactSensitive(voiceSummary))",
+            "人设：\(persona.assistantName)（称呼你「\(titlePart)」，\(persona.style.label)）",
+            "执行确认：\(confirmationMode.label)",
+            "唤醒词：\(wakeText)",
+            "房间归属 \(roomAliasCount) 组 · 情景 \(routineCount) 个",
+            "当前身份：\(memberLabel)"
+        ]
+        parts = parts.map { Self.redactSensitive($0) }
+        return parts.joined(separator: "；") + "。"
+    }
+
+    /// Strips any accidental secret-like token pattern so summaries can never leak API keys or credentials.
+    public static func redactSensitive(_ text: String) -> String {
+        let patterns = [
+            #"sk-[A-Za-z0-9_\-]{8,}"#,
+            #"AIza[0-9A-Za-z_\-]{12,}"#,
+            #"(?i)bearer\s+[A-Za-z0-9._\-]{8,}"#,
+            #"(?i)(api[_-]?key|token|secret)\s*[:=]\s*\S+"#
+        ]
+        var output = text
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(output.startIndex..<output.endIndex, in: output)
+                output = regex.stringByReplacingMatches(in: output, range: range, withTemplate: "[已隐藏]")
+            }
+        }
+        return output
+    }
+}
+
+// MARK: - Deterministic Conversational Config Parser (Offline-Ready)
+
+/// Parses common natural Chinese settings commands into structured `AssistantConfigPayload`
+/// without requiring an active LLM, while keeping complex utterances eligible for LLM planning.
+public enum ConversationalConfigParser {
+    private static let generalNegationOrHedging = [
+        "如果", "假如", "要是", "万一", "刚才说", "他说", "她说",
+        "先别改", "不要改", "别改", "先不要", "算了"
+    ]
+
+    public static func parse(_ rawText: String) -> AssistantConfigPayload? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 160 else { return nil }
+        let compact = trimmed
+            .filter { !$0.isWhitespace }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。！!？?，,"))
+        guard !compact.isEmpty else { return nil }
+        if generalNegationOrHedging.contains(where: compact.contains) {
+            return nil
+        }
+
+        // 1. Read-only configuration summary queries
+        let summaryPhrases = [
+            "查看当前配置", "当前配置", "查看配置", "看看配置", "配置摘要",
+            "查看当前设置", "当前设置", "查看设置", "看看设置", "我的设置",
+            "现在是什么模式", "现在什么模式", "现在什么设置", "当前什么模式",
+            "现在是什么配置", "现在用的什么模型", "当前状态摘要"
+        ]
+        if summaryPhrases.contains(where: compact.contains) {
+            return AssistantConfigPayload(action: .getSummary)
+        }
+
+        // 2. Wake word toggles & custom wake words
+        if compact.contains("唤醒词") || compact.contains("唤醒") {
+            let disableMarkers = ["静音", "关闭", "关掉", "停用", "取消", "禁用", "别开", "不要开"]
+            let enableMarkers = ["开启", "打开", "启用", "恢复"]
+            if let custom = extractAfterMarkers(compact, markers: ["唤醒词改成", "唤醒词改为", "唤醒词设为", "唤醒词换成"]) {
+                let words = custom
+                    .split(whereSeparator: { $0 == "、" || $0 == "，" || $0 == "," || $0 == "和" })
+                    .map { cleanQuotes(String($0)) }
+                    .filter { !$0.isEmpty && $0.count <= 16 }
+                if !words.isEmpty {
+                    return AssistantConfigPayload(action: .setPolicy, wakeWordEnabled: true, wakeWords: Array(words.prefix(6)))
+                }
+            }
+            if disableMarkers.contains(where: compact.contains) {
+                return AssistantConfigPayload(action: .setPolicy, wakeWordEnabled: false)
+            }
+            if enableMarkers.contains(where: compact.contains) {
+                return AssistantConfigPayload(action: .setPolicy, wakeWordEnabled: true)
+            }
+        }
+
+        // 3. Data policy / running mode switches
+        let modeIntentMarkers = ["切", "改", "换", "设", "用", "开", "进入", "模式", "局域网"]
+        if modeIntentMarkers.contains(where: compact.contains) {
+            if compact.contains("允许局域网") || compact.contains("开启局域网") {
+                return AssistantConfigPayload(action: .setPolicy, allowLAN: true)
+            }
+            if compact.contains("关闭局域网") || compact.contains("禁止局域网") || compact.contains("仅本机回环") {
+                return AssistantConfigPayload(action: .setPolicy, allowLAN: false)
+            }
+            if (compact.contains("纯本地") || compact.contains("仅本地") || compact.contains("离线模式") || compact.contains("本地模式"))
+                && !compact.contains("不要") && !compact.contains("别切") {
+                return AssistantConfigPayload(action: .setPolicy, dataPolicy: DataPolicy.local.rawValue)
+            }
+            if (compact.contains("混合模式") || compact.contains("切到混合") || compact.contains("换成混合") || compact.contains("改为混合"))
+                && !compact.contains("不要") && !compact.contains("别切") {
+                return AssistantConfigPayload(action: .setPolicy, dataPolicy: DataPolicy.hybrid.rawValue)
+            }
+            if (compact.contains("实时语音模式") || compact.contains("切到实时") || compact.contains("换成实时") || compact.contains("改为实时") || compact.contains("原生实时"))
+                && !compact.contains("不要") && !compact.contains("别切") {
+                return AssistantConfigPayload(action: .setPolicy, dataPolicy: DataPolicy.realtime.rawValue)
+            }
+        }
+
+        // 4. Execution confirmation mode
+        if compact.contains("确认") || compact.contains("直接执行") || compact.contains("自主执行") {
+            if compact.contains("免确认") || compact.contains("直接执行") || compact.contains("自主执行") {
+                if !compact.contains("不要") && !compact.contains("别") {
+                    return AssistantConfigPayload(action: .setPolicy, confirmationMode: ExecutionConfirmationMode.autonomous.rawValue)
+                }
+            }
+            if compact.contains("仅高风险") || compact.contains("高风险确认") || compact.contains("仅批量") {
+                return AssistantConfigPayload(action: .setPolicy, confirmationMode: ExecutionConfirmationMode.highRiskOnly.rawValue)
+            }
+            if compact.contains("严格确认") || compact.contains("严格模式") || compact.contains("全部确认") || compact.contains("每次都确认") {
+                return AssistantConfigPayload(action: .setPolicy, confirmationMode: ExecutionConfirmationMode.strict.rawValue)
+            }
+        }
+
+        // 5. Voice preset / local TTS
+        let voiceMarkers = ["音色", "声音", "语音", "播报", "朗读", "晓晓", "云希", "女声", "男声", "cosyvoice", "qwen3"]
+        if voiceMarkers.contains(where: { compact.lowercased().contains($0) }) {
+            if compact.contains("关闭本机朗读") || compact.contains("关掉本机朗读") || compact.contains("关闭朗读") || compact.contains("静音播报") {
+                return AssistantConfigPayload(action: .setVoice, ttsEnabled: false)
+            }
+            if compact.contains("开启本机朗读") || compact.contains("打开本机朗读") || compact.contains("开启朗读") {
+                return AssistantConfigPayload(action: .setVoice, ttsEnabled: true)
+            }
+            if let preset = AssistantConfigPayload.parseVoicePreset(compact) {
+                return AssistantConfigPayload(action: .setVoice, voicePreset: preset.id)
+            }
+        }
+
+        // 6. Persona (user title / assistant name / style)
+        var userTitle: String?
+        var assistantName: String?
+        var style: PersonaStyle?
+        if let rawTitle = extractAfterMarkers(compact, markers: ["以后叫我", "称呼改为", "称呼改成", "把我叫作", "叫我"]) {
+            let cut = rawTitle.components(separatedBy: CharacterSet(charactersIn: "，,并且然后说话")).first ?? rawTitle
+            let clean = cleanQuotes(cut)
+            if !clean.isEmpty && clean.count <= AssistantPersona.maxUserTitleLength && !["什么", "啥", "谁"].contains(clean) {
+                userTitle = clean
+            }
+        }
+        if let rawName = extractAfterMarkers(compact, markers: ["助手名字改为", "助手名字改成", "你以后叫", "改名叫", "给你改名叫"]) {
+            let cut = rawName.components(separatedBy: CharacterSet(charactersIn: "，,并且然后")).first ?? rawName
+            let clean = cleanQuotes(cut)
+            if !clean.isEmpty && clean.count <= AssistantPersona.maxNameLength {
+                assistantName = clean
+            }
+        }
+        if compact.contains("管家") || compact.contains("礼貌") {
+            style = .butler
+        } else if compact.contains("简洁") || compact.contains("干练") || compact.contains("极简") || compact.contains("简短") {
+            style = .concise
+        } else if compact.contains("温暖") || compact.contains("亲切") || compact.contains("家人") || compact.contains("温柔") {
+            style = .warmFamily
+        }
+        if userTitle != nil || assistantName != nil || style != nil {
+            return AssistantConfigPayload(
+                action: .setPersona,
+                userTitle: userTitle,
+                assistantName: assistantName,
+                style: style?.rawValue
+            )
+        }
+
+        // 7. Room alias binding ("把XX归到YY灯" / "把XX算作YY灯" / "把XX移出YY灯")
+        if compact.hasPrefix("把"),
+           let (device, room, isRemove) = parseRoomAliasSentence(compact) {
+            return AssistantConfigPayload(
+                action: .bindRoomAlias,
+                room: room,
+                deviceName: device,
+                aliasMode: isRemove ? "remove" : "add"
+            )
+        }
+
+        return nil
+    }
+
+    private static func extractAfterMarkers(_ text: String, markers: [String]) -> String? {
+        for marker in markers {
+            if let range = text.range(of: marker) {
+                let tail = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty { return tail }
+            }
+        }
+        return nil
+    }
+
+    private static func cleanQuotes(_ raw: String) -> String {
+        raw.trimmingCharacters(in: CharacterSet(charactersIn: "「」『』“”\"'‘’：: "))
+    }
+
+    private static func parseRoomAliasSentence(_ compact: String) -> (device: String, room: String, isRemove: Bool)? {
+        let body = String(compact.dropFirst()) // drop leading "把"
+        let addSplits = ["也算作", "算作", "归到", "归入", "加到", "加入"]
+        for sep in addSplits {
+            if let range = body.range(of: sep) {
+                let dev = cleanQuotes(String(body[..<range.lowerBound]))
+                var room = cleanQuotes(String(body[range.upperBound...]))
+                for tail in ["里", "里面", "中"] where room.hasSuffix(tail) && room.count > tail.count {
+                    room.removeLast(tail.count)
+                }
+                if !dev.isEmpty && !room.isEmpty {
+                    return (dev, room, false)
+                }
+            }
+        }
+        let removeSplits = ["移出", "移除出", "从"]
+        for sep in removeSplits where sep != "从" {
+            if let range = body.range(of: sep) {
+                let dev = cleanQuotes(String(body[..<range.lowerBound]))
+                var room = cleanQuotes(String(body[range.upperBound...]))
+                for tail in ["里", "里面", "中"] where room.hasSuffix(tail) && room.count > tail.count {
+                    room.removeLast(tail.count)
+                }
+                if !dev.isEmpty && !room.isEmpty {
+                    return (dev, room, true)
+                }
+            }
+        }
+        return nil
     }
 }
 

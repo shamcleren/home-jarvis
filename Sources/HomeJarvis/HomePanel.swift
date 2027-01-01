@@ -115,6 +115,7 @@ struct HomePanel: View {
     @State private var checking = false
     @State private var trusted = false
     @State private var showCatalog = false
+    @State private var showAdvanced = false
     @State private var choices = [HomeBinding]()
 
     private func configure(save:Bool, discover:Bool = false) async {
@@ -129,24 +130,24 @@ struct HomePanel: View {
             if discover || !devices.isEmpty || !address.isEmpty {
                 let url = try HomeHub.endpoint(address)
                 if url.scheme == "http" && !trusted {
-                    throw Problem.message("HTTP 会明文传输令牌，请使用 HTTPS 或确认信任此局域网")
+                    throw Problem.message("HTTP 需在「高级选项」中确认信任局域网，或改用 HTTPS")
                 }
                 if address == HomeSettings.address && key.isEmpty { hub = HomeSettings.load() }
                 else { hub = try HomeHub(address:address,key:key) }
-                guard let hub else { throw Problem.message("请粘贴该服务器的长期访问令牌") }
-                result = "只读检查中…"
+                guard let hub else { throw Problem.message("请填写长期访问令牌") }
+                result = "检查中…"
                 if discover {
                     choices = try await hub.candidates()
-                    result = choices.isEmpty ? "未找到灯光或场景，请先在 Home Assistant 中添加设备" : "找到 \(choices.count) 项，请选择要添加的设备，可修改等号左侧的别名。"
+                    result = choices.isEmpty ? "未发现可用灯光或场景" : "发现 \(choices.count) 项设备，可点击「添加」快速加入"
                     return
                 }
                 var reports = [String]()
                 for device in devices { reports.append(try await hub.check(device)) }
                 if reports.isEmpty {
                     let list = try await hub.catalog()
-                    result = "已发现 " + String(list.devices.count) + " 台米家设备"
+                    result = "已连接 · 发现 \(list.devices.count) 台设备"
                 } else { result = reports.joined(separator:" · ") }
-            } else { result = "手机上的快捷指令需在 iPhone 上核对，Mac 不会试运行。" }
+            } else { result = "手机快捷指令需在 iPhone 上核对" }
             if save {
                 guard !controller.busy, controller.pending == nil else { throw Problem.message("请等当前操作结束") }
                 let newAddress = devices.isEmpty && hub == nil ? "" : address
@@ -164,96 +165,149 @@ struct HomePanel: View {
                 controller.bindings = bindings
                 controller.hub = hub
                 controller.scheduleCatalog()
+                controller.configRevision &+= 1
                 token = ""
                 dismiss()
             }
         } catch { result = error.localizedDescription }
     }
+
     var body: some View {
-        VStack(alignment:.leading,spacing:12) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("米家与家庭场景",systemImage:"house").font(.title2.bold())
+                Label("家居设备", systemImage: "house.fill").font(.title3.weight(.semibold))
                 Spacer()
-                Button(controller.catalogSyncing ? "同步中…" : "设备清单 · " + controller.catalogNotice) { showCatalog = true }
-                    .disabled(controller.hub == nil || address != HomeSettings.address)
-            }.sheet(isPresented:$showCatalog) { CatalogPanel(controller:controller) }
-            Text("在 Home Assistant 添加小米官方 Xiaomi Home，登录并选择家庭。填入实际实体 ID，保存时仅读取状态，不执行场景。")
-            HStack {
-                TextField("Home Assistant 地址，例如 https://ha.example.org",text:$address)
-                    .onChange(of:address) { trusted = false; token = ""; choices = [] }
-                if let url = try? HomeHub.endpoint(address) {
-                    Link("打开 Home Assistant",destination:url)
+                Button(controller.catalogSyncing ? "同步中…" : "设备清单 · \(controller.catalogNotice)") {
+                    showCatalog = true
                 }
+                .controlSize(.small)
+                .disabled(controller.hub == nil || address != HomeSettings.address)
             }
-            HStack {
-                Button("测试连接") {
-                    Task {
-                        checking = true
-                        defer { checking = false }
-                        do {
-                            try await HomeHub.probe(address)
-                            result = "已连接 Home Assistant，尚未验证令牌。"
-                        } catch { result = error.localizedDescription }
+            .sheet(isPresented: $showCatalog) { CatalogPanel(controller: controller) }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    TextField("Home Assistant 地址", text: $address)
+                        .onChange(of: address) { trusted = false; token = ""; choices = [] }
+                    Button("测试") {
+                        Task {
+                            checking = true
+                            defer { checking = false }
+                            do {
+                                try await HomeHub.probe(address)
+                                result = "服务器可达"
+                            } catch { result = error.localizedDescription }
+                        }
+                    }
+                    if let url = try? HomeHub.endpoint(address) {
+                        Link(destination: url) { Image(systemName: "arrow.up.right.square") }
+                            .help("在浏览器打开 Home Assistant")
                     }
                 }
-                Text("只读检查服务器，不发送令牌").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("本地网络权限") {
-                    if let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
-                        NSWorkspace.shared.open(url)
-                    }
+
+                SecureField("访问令牌（已保存可留空）", text: $token)
+                    .onChange(of: token) { choices = [] }
+
+                if address.hasPrefix("http://") {
+                    Toggle("信任局域网 HTTP 连接", isOn: $trusted)
+                        .controlSize(.small)
                 }
-            }
-            SecureField("长期访问令牌 · 原地址留空沿用钥匙串",text:$token)
-                .onChange(of:token) { choices = [] }
-            if address.hasPrefix("http://") {
-                Toggle("我信任这个家庭网络，允许 HTTP 明文传输令牌",isOn:$trusted)
-            }
-            HStack {
-                Text("别名与实体，每行一项").bold()
-                Spacer()
-                Button("查找灯光、开关和场景") { Task { await configure(save:false,discover:true) } }
-                if !choices.isEmpty {
-                    Menu("添加") {
-                        ForEach(choices,id:\.entity) { item in
-                            Button(item.name + " · " + item.entity) {
-                                if !lines.isEmpty && !lines.hasSuffix("\n") { lines += "\n" }
-                                lines += item.name + "=" + item.entity
+
+                HStack {
+                    Text("确认策略").font(.callout)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { controller.confirmationMode },
+                        set: { controller.confirmationMode = $0 }
+                    )) {
+                        ForEach(ExecutionConfirmationMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 190)
+                }
+
+                HStack(spacing: 8) {
+                    Button("发现设备") { Task { await configure(save: false, discover: true) } }
+                        .controlSize(.small)
+                    if !choices.isEmpty {
+                        Menu("添加（\(choices.count)）") {
+                            ForEach(choices, id: \.entity) { item in
+                                Button("\(item.name) · \(item.entity)") {
+                                    if !lines.isEmpty && !lines.hasSuffix("\n") { lines += "\n" }
+                                    lines += "\(item.name)=\(item.entity)"
+                                    showAdvanced = true
+                                }
                             }
                         }
-                    }.fixedSize()
-                }
-            }
-            Text("客厅灯=light.living_room\n客厅开关左键=switch.living_left\n观影模式=scene.movie\n关掉所有灯=iphone.关掉所有灯").font(.callout.monospaced()).textSelection(.enabled)
-            TextEditor(text:$lines).font(.body.monospaced()).frame(height:100)
-            Divider()
-            HStack {
-                Text("家居控制确认策略").bold()
-                Spacer()
-                Picker("", selection: Binding(
-                    get: { controller.confirmationMode },
-                    set: { controller.confirmationMode = $0 }
-                )) {
-                    ForEach(ExecutionConfirmationMode.allCases, id: \.self) { mode in
-                        Text(mode.label).tag(mode)
+                        .controlSize(.small)
+                        .fixedSize()
                     }
+                    Spacer()
+                    Text("已绑定 \(HomeBinding.parseCount(lines)) 项")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .labelsHidden()
-                .frame(width: 200)
             }
-            Toggle("仅限手工绑定设备（关闭时允许控制 Home Assistant 已同步的全部设备）", isOn: Binding(
-                get: { controller.restrictToBoundTargets },
-                set: { controller.restrictToBoundTargets = $0 }
-            ))
-            Text("云端规划只使用别名，不发送实体 ID 和访问令牌。手机快捷指令仍在 iPhone 上核对。").font(.caption).foregroundStyle(.secondary)
-            if !result.isEmpty { Text(result).lineLimit(4).textSelection(.enabled) }
+            .padding(12)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            DisclosureGroup("高级绑定与网络", isExpanded: $showAdvanced) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("别名=实体ID（每行一项，如 客厅灯=light.living）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextEditor(text: $lines)
+                        .font(.callout.monospaced())
+                        .frame(height: 92)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    Toggle("仅控制手工绑定设备", isOn: Binding(
+                        get: { controller.restrictToBoundTargets },
+                        set: { controller.restrictToBoundTargets = $0 }
+                    ))
+                    .controlSize(.small)
+                    Button("打开系统本地网络权限") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.top, 6)
+            }
+            .font(.callout)
+
+            if !result.isEmpty {
+                Text(result)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+            }
+
             HStack {
-                Button("只读检查") { Task { await configure(save:false) } }
+                Button("检查") { Task { await configure(save: false) } }
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("检查并保存") { Task { await configure(save:true) } }.buttonStyle(.borderedProminent)
+                Button("保存") { Task { await configure(save: true) } }
+                    .buttonStyle(.borderedProminent)
             }
-        }.textFieldStyle(.roundedBorder).padding(22).frame(width:540).disabled(checking).interactiveDismissDisabled(checking)
+        }
+        .textFieldStyle(.roundedBorder)
+        .padding(20)
+        .frame(width: 470)
+        .disabled(checking)
+        .interactiveDismissDisabled(checking)
+    }
+}
+
+private extension HomeBinding {
+    static func parseCount(_ text: String) -> Int {
+        text.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && $0.contains("=") }
+            .count
     }
 }
 

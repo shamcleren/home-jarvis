@@ -802,7 +802,7 @@ extension CompatibleBrain: TextPlanner {
                 "type": "function",
                 "function": [
                     "name": Self.assistantConfigToolName,
-                    "description": "改配置",
+                    "description": "查/改配置",
                     "parameters": assistantConfigParameters
                 ]
             ])
@@ -880,9 +880,13 @@ extension CompatibleBrain: TextPlanner {
         let device_name: String?
         let device_names: [String]?
         let alias_mode: String?
+        let data_policy: String?
+        let allow_lan: Bool?
         let confirmation_mode: String?
         let wake_word_enabled: Bool?
         let wake_words: [String]?
+        let voice_preset: String?
+        let tts_enabled: Bool?
         let routine_name: String?
         let triggers: [String]?
         let routine_actions: [AssistantConfigRoutineAction]?
@@ -1421,7 +1425,8 @@ extension CompatibleBrain: TextPlanner {
             "user_title", "assistant_name", "style", "custom_trait",
             "member_name", "role", "bind_current_device",
             "room", "device_name", "device_names", "alias_mode",
-            "confirmation_mode", "wake_word_enabled", "wake_words",
+            "data_policy", "allow_lan", "confirmation_mode", "wake_word_enabled", "wake_words",
+            "voice_preset", "tts_enabled",
             "routine_name", "triggers", "routine_actions", "description"
         ]
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
@@ -1461,9 +1466,21 @@ extension CompatibleBrain: TextPlanner {
         let resolvedBindCurrent = decoded.bind_current_device ?? (action == .manageMember ? decoded.enabled : nil)
         let resolvedDeviceName = decoded.device_name ?? (action == .bindRoomAlias ? (decoded.device ?? decoded.name) : nil)
         let resolvedDeviceNames = decoded.device_names ?? (action == .bindRoomAlias ? decoded.items : nil)
-        let resolvedConfirmMode = decoded.confirmation_mode ?? (action == .setPolicy ? decoded.value : nil)
+
+        var resolvedDataPolicy = decoded.data_policy
+        var resolvedConfirmMode = decoded.confirmation_mode
+        if action == .setPolicy, let compactVal = decoded.value {
+            if resolvedDataPolicy == nil, AssistantConfigPayload.parseDataPolicy(compactVal) != nil {
+                resolvedDataPolicy = compactVal
+            } else if resolvedConfirmMode == nil {
+                resolvedConfirmMode = compactVal
+            }
+        }
+        let resolvedAllowLAN = decoded.allow_lan
         let resolvedWakeEnabled = decoded.wake_word_enabled ?? (action == .setPolicy ? decoded.enabled : nil)
         let resolvedWakeWords = decoded.wake_words ?? (action == .setPolicy ? decoded.items : nil)
+        let resolvedVoicePreset = decoded.voice_preset ?? (action == .setVoice ? (decoded.value ?? decoded.name) : nil)
+        let resolvedTTSEnabled = decoded.tts_enabled ?? (action == .setVoice ? decoded.enabled : nil)
         let resolvedRoutineName = decoded.routine_name ?? (action == .saveRoutine ? decoded.name : nil)
         let resolvedDescription = decoded.description ?? (action == .saveRoutine ? decoded.value : nil)
 
@@ -1480,9 +1497,13 @@ extension CompatibleBrain: TextPlanner {
             deviceName: try cleanOpt(resolvedDeviceName, maxLen: 40),
             deviceNames: try cleanList(resolvedDeviceNames, maxItems: 12, maxLen: 40),
             aliasMode: try cleanOpt(decoded.alias_mode, maxLen: 16),
+            dataPolicy: try cleanOpt(resolvedDataPolicy, maxLen: 24),
+            allowLAN: resolvedAllowLAN,
             confirmationMode: try cleanOpt(resolvedConfirmMode, maxLen: 24),
             wakeWordEnabled: resolvedWakeEnabled,
             wakeWords: try cleanList(resolvedWakeWords, maxItems: 8, maxLen: 24),
+            voicePreset: try cleanOpt(resolvedVoicePreset, maxLen: 48),
+            ttsEnabled: resolvedTTSEnabled,
             routineName: try cleanOpt(resolvedRoutineName, maxLen: 32),
             triggers: try cleanList(decoded.triggers, maxItems: 8, maxLen: 24),
             routineActions: decoded.routine_actions,
@@ -1490,6 +1511,8 @@ extension CompatibleBrain: TextPlanner {
         )
 
         switch action {
+        case .getSummary:
+            break
         case .setPersona:
             guard payload.userTitle != nil || payload.assistantName != nil || payload.style != nil || payload.customTrait != nil else {
                 throw Problem.message("请告诉我要修改什么称呼、名字或说话风格。")
@@ -1503,8 +1526,12 @@ extension CompatibleBrain: TextPlanner {
                 throw Problem.message("请告诉我要把哪台设备归到哪个房间。")
             }
         case .setPolicy:
-            guard payload.confirmationMode != nil || payload.wakeWordEnabled != nil || !(payload.wakeWords?.isEmpty ?? true) else {
-                throw Problem.message("请告诉我要修改确认模式还是唤醒词配置。")
+            guard payload.dataPolicy != nil || payload.allowLAN != nil || payload.confirmationMode != nil || payload.wakeWordEnabled != nil || !(payload.wakeWords?.isEmpty ?? true) else {
+                throw Problem.message("请告诉我要修改运行模式、确认策略还是唤醒词配置。")
+            }
+        case .setVoice:
+            guard payload.voicePreset != nil || payload.ttsEnabled != nil else {
+                throw Problem.message("请告诉我要切换哪种语音音色，或是否开启朗读。")
             }
         case .saveRoutine:
             guard payload.routineName != nil,

@@ -198,7 +198,7 @@ struct BrainPanel: View {
         var label: String {
             switch self {
             case .cloud: "云端模型"
-            case .compatible: "兼容文字模式"
+            case .compatible: "本地模型"
             }
         }
     }
@@ -209,6 +209,14 @@ struct BrainPanel: View {
     let speechCredentialStore: LocalSpeechSettings.CredentialStore
 
     @Environment(\.dismiss) private var dismiss
+
+    // Conversational settings bar state
+    @State private var chatCommand = ""
+    @State private var chatFeedback: (ok: Bool, text: String)?
+    @State private var runningChatCommand = false
+    @FocusState private var chatFocused: Bool
+
+    // Core settings state
     @State private var dataPolicy: DataPolicy
     @State private var allowLAN: Bool
     @State private var mode: Mode
@@ -227,17 +235,21 @@ struct BrainPanel: View {
     @AppStorage private var geminiLimit: Int
     @AppStorage private var openAILimit: Int
 
-    // Persona & transparent local memory governance
+    // Persona & voice
     @State private var personaStyle: PersonaStyle
     @State private var personaAssistantName: String
     @State private var personaUserTitle: String
     @State private var personaCustomTrait: String
 
-    // Stage 7 & 8: Generic local opt-in extensions (zero hardcoded user paths)
+    // Progressive disclosure toggles (all collapsed by default for visual calm)
+    @State private var showAdvanced = false
+    @State private var showHomeSheet = false
+
+    // Advanced & governance state
     @State private var memberName = ""
     @State private var memories = [MemoryItem]()
     @State private var memoryFilterQuery = ""
-    @State private var memoryScopeFilter = "all" // "all" | "shared" | "personal"
+    @State private var memoryScopeFilter = "all"
     @State private var editingMemoryID: String?
     @State private var draftMemoryFact = ""
     @State private var draftMemoryScope = "家庭"
@@ -249,7 +261,6 @@ struct BrainPanel: View {
     @State private var vaultInboxSubdir = ""
     @State private var libraryRoots: [String] = []
     @State private var newLibraryRootPath = ""
-    // Family utilities & compound scenes governance
     @State private var activeTimers = [FamilyTimerItem]()
     @State private var familyLists = [String]()
     @State private var selectedFamilyList = FamilyListStore.defaultListName
@@ -264,12 +275,10 @@ struct BrainPanel: View {
     @State private var draftSceneActions = [FamilySceneAction]()
     @State private var mcpServers = [MCPServerConfig]()
     @State private var newMCPName = ""
-    @State private var newMCPMode = 0 // 0 = HTTP, 1 = stdio
+    @State private var newMCPMode = 0
     @State private var newMCPEndpoint = ""
     @State private var newMCPAllowTools = ""
     @State private var newMCPReadOnly = true
-
-    // v0.4.5: Multi-member family sharing & transparent audit ledger
     @State private var familyMembers = [FamilyMember]()
     @State private var newFamilyMemberName = ""
     @State private var newFamilyMemberRole: FamilyRole = .member
@@ -279,8 +288,6 @@ struct BrainPanel: View {
     @State private var auditEntries = [AuditLogEntry]()
     @State private var auditStats = AuditSummaryStats(total: 0, cloudOutboundCount: 0, localOnlyCount: 0, deviceChangeCount: 0)
     @State private var showClearAuditConfirm = false
-
-    // v0.4.7: Multimodal vision routing & living-room offline wake word
     @State private var localVisionEnabled: Bool
     @State private var localVisionAddress: String
     @State private var localVisionModel: String
@@ -379,6 +386,8 @@ struct BrainPanel: View {
         _wakeWordsText = State(initialValue: savedWake.wakeWords.joined(separator: ", "))
     }
 
+    // MARK: - Computed Helpers & Synchronization
+
     private var draftPersona: AssistantPersona {
         AssistantPersona(
             style: personaStyle,
@@ -387,6 +396,1053 @@ struct BrainPanel: View {
             customTrait: personaCustomTrait
         )
     }
+
+    private var quickConfigChips: [String] {
+        [
+            "查看当前配置",
+            dataPolicy == .local ? "切到混合模式" : "切到纯本地模式",
+            personaStyle == .butler ? "换成温暖家人" : "换成温柔管家",
+            wakeWordEnabled ? "静音唤醒词" : "开启唤醒词"
+        ]
+    }
+
+    private var statusBadgeText: String {
+        let policyText: String = switch dataPolicy {
+        case .local: "仅本地"
+        case .hybrid: "混合"
+        case .realtime: "实时语音"
+        }
+        return "\(policyText) · \(controller.activeModelLabel)"
+    }
+
+    private var policyOneLiner: String {
+        switch dataPolicy {
+        case .local: "全部在本机运行，不上传对话与音频"
+        case .hybrid: "优先本地，按需连接云端模型"
+        case .realtime: "支持低延迟云端实时语音对话"
+        }
+    }
+
+    private var selectedVoicePresetID: String {
+        if ttsDraft.mode == .appleSystem { return LocalTTSPreset.appleSystem.id }
+        if let matched = LocalTTSPreset.all.first(where: { !$0.usesAppleSystem && $0.voice == ttsDraft.voice }) {
+            return matched.id
+        }
+        return LocalTTSPreset.kokoroXiaoxiao.id
+    }
+
+    private func voicePresetShortLabel(_ preset: LocalTTSPreset) -> String {
+        switch preset.id {
+        case LocalTTSPreset.kokoroXiaoxiao.id: "晓晓女声（推荐）"
+        case LocalTTSPreset.kokoroYunxi.id: "云希男声"
+        case LocalTTSPreset.cosyVoice2.id: "自然口语女声"
+        case LocalTTSPreset.qwen3TTSMLX.id: "本地暖声"
+        case LocalTTSPreset.appleSystem.id: "系统语音"
+        default: preset.title
+        }
+    }
+
+    private func syncFromController() {
+        dataPolicy = controller.dataPolicy
+        allowLAN = controller.allowLAN
+        if controller.compatibleBrain != nil {
+            mode = .compatible
+        } else if controller.brain != nil || controller.realtimeEnabled {
+            mode = .cloud
+        }
+        realtimeEnabled = controller.realtimeEnabled
+        realtimeVoice = controller.realtimeVoice
+        personaStyle = controller.persona.style
+        personaAssistantName = controller.persona.assistantName
+        personaUserTitle = controller.persona.userTitle
+        personaCustomTrait = controller.persona.customTrait
+        wakeWordEnabled = controller.wakeWordConfig.enabled
+        wakeWordsText = controller.wakeWordConfig.wakeWords.joined(separator: ", ")
+        localVisionEnabled = controller.visionSettings.enabled
+        localVisionAddress = controller.visionSettings.address
+        localVisionModel = controller.visionSettings.model
+        localVisionPreferLocal = controller.visionSettings.preferLocal
+        asrDraft = LocalSpeechSettings.ASRDraft(from: LocalSpeechSettings.savedASR(in: defaults))
+        ttsDraft = LocalSpeechSettings.TTSDraft(from: LocalSpeechSettings.savedTTS(in: defaults))
+        Task {
+            await reloadFamilyMembers()
+            await reloadFamilyUtilities()
+            await reloadAuditLogs()
+        }
+    }
+
+    private func runChatCommand(_ raw: String? = nil) {
+        let text = (raw ?? chatCommand).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !runningChatCommand else { return }
+        if raw == nil { chatCommand = "" }
+        runningChatCommand = true
+        Task {
+            defer { runningChatCommand = false }
+            let result = await controller.applyConversationalConfig(
+                text,
+                source: .mac,
+                speechStore: speechCredentialStore
+            )
+            chatFeedback = (result.ok, result.reply)
+            syncFromController()
+        }
+    }
+
+    // MARK: - Body
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerSection
+                .padding(.horizontal, 22)
+                .padding(.top, 18)
+                .padding(.bottom, 12)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    brainCard
+                    voiceAndPersonaCard
+                    homeAndScenesCard
+                    advancedDisclosureSection
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 16)
+            }
+
+            Divider()
+
+            footerBar
+                .padding(.horizontal, 22)
+                .padding(.vertical, 12)
+        }
+        .frame(width: 540, height: 610)
+        .disabled(testing)
+        .interactiveDismissDisabled(testing)
+        .sheet(isPresented: $showHomeSheet) { HomePanel(controller: controller) }
+        .onChange(of: controller.configRevision) {
+            syncFromController()
+        }
+        .onAppear {
+            libraryRoots = controller.librarySearchRoots
+            guard defaults === UserDefaults.standard else { return }
+            memberName = controller.memberName
+            let vaultCfg = KnowledgeVaultConfig.load()
+            vaultEnabled = vaultCfg.enabled
+            vaultRootPath = vaultCfg.rootPath
+            vaultReadSubdirs = vaultCfg.allowedReadSubdirs.joined(separator: ", ")
+            vaultInboxSubdir = vaultCfg.inboxSubdir
+            mcpServers = MCPServerConfig.loadAll()
+            Task {
+                await reloadMemories()
+                await reloadFamilyUtilities()
+                await reloadFamilyMembers()
+                await reloadAuditLogs()
+            }
+        }
+        .alert("确认清空全部记忆？", isPresented: $showClearMemoryConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("清空全部", role: .destructive) {
+                Task {
+                    try? await controller.memoryStore.clearAll()
+                    await controller.realtimeHub.reloadExtensionContext()
+                    await reloadMemories()
+                    editingMemoryID = nil
+                    summary = "已清空全部长期记忆"
+                }
+            }
+        } message: {
+            Text("将删除本机保存的所有长期记忆，且无法恢复。")
+        }
+        .alert("确认清空审计日志？", isPresented: $showClearAuditConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("清空日志", role: .destructive) {
+                Task {
+                    try? await controller.auditLogStore.clearAll()
+                    await reloadAuditLogs()
+                    summary = "已清空审计日志"
+                }
+            }
+        } message: {
+            Text("将清除本机保存的交互与操作记录，且无法恢复。")
+        }
+    }
+
+    // MARK: - Top Conversational Settings Header
+
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center) {
+                Text("设置")
+                    .font(.title2.weight(.semibold))
+                Spacer()
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(dataPolicy == .local ? Color.green : Color.accentColor)
+                        .frame(width: 7, height: 7)
+                    Text(statusBadgeText)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.05), in: Capsule())
+            }
+
+            // Conversational-first command bar
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.tint)
+                TextField("告诉 Jarvis 你想改什么…", text: $chatCommand)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5))
+                    .focused($chatFocused)
+                    .onSubmit { runChatCommand() }
+                if runningChatCommand {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Button { runChatCommand() } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundStyle(chatCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.secondary.opacity(0.45) : Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(chatCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityLabel("发送设置指令")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(.background, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(chatFocused ? Color.accentColor.opacity(0.85) : Color.primary.opacity(0.12), lineWidth: 1)
+            )
+
+            // 4 ultra-clean quick chips
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(quickConfigChips, id: \.self) { chip in
+                        Button {
+                            runChatCommand(chip)
+                        } label: {
+                            Text(chip)
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(runningChatCommand)
+                    }
+                }
+            }
+
+            if let feedback = chatFeedback {
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: feedback.ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(feedback.ok ? Color.green : Color.orange)
+                        .padding(.top, 1)
+                    Text(feedback.text)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    Button {
+                        chatFeedback = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    (feedback.ok ? Color.green : Color.orange).opacity(0.09),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+            }
+        }
+    }
+
+    // MARK: - Core Card 1: Running Mode & Brain
+
+    private var brainCard: some View {
+        settingsCard(title: "运行与大脑", symbol: "cpu") {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    Text("运行模式").font(.callout)
+                    Spacer()
+                    Picker("", selection: $dataPolicy) {
+                        Text("仅本地").tag(DataPolicy.local)
+                        Text("混合").tag(DataPolicy.hybrid)
+                        Text("实时语音").tag(DataPolicy.realtime)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 240)
+                    .onChange(of: dataPolicy) {
+                        if !dataPolicy.allowsRealtimeCloud { realtimeEnabled = false }
+                        if !dataPolicy.allowsCloudModels { mode = .compatible }
+                        summary = ""
+                    }
+                }
+                Text(policyOneLiner)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Divider()
+
+                HStack {
+                    Text("大脑来源").font(.callout)
+                    Spacer()
+                    Picker("", selection: $mode) {
+                        ForEach(Mode.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 200)
+                    .onChange(of: mode) {
+                        key = ""
+                        compatible.key = ""
+                        summary = ""
+                    }
+                }
+
+                if mode == .compatible {
+                    HStack(spacing: 8) {
+                        Text("当前模型").font(.callout)
+                        Spacer()
+                        TextField("例如 gemma4:12b", text: $compatible.model)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 170)
+                        Button("发现") { discoverCompatibleModels() }
+                            .controlSize(.small)
+                        if !compatible.discoveredModels.isEmpty {
+                            Menu("\(compatible.discoveredModels.count) 个") {
+                                ForEach(compatible.discoveredModels, id: \.self) { name in
+                                    Button(name) { compatible.model = name }
+                                }
+                            }
+                            .controlSize(.small)
+                            .fixedSize()
+                        }
+                    }
+                } else {
+                    HStack {
+                        Text("日常模型").font(.callout)
+                        Spacer()
+                        Picker("", selection: $model) {
+                            ForEach(CloudModel.allCases, id: \.self) { Text($0.label).tag($0) }
+                        }
+                        .labelsHidden()
+                        .frame(width: 190)
+                        .onChange(of: model) { visualModel = model.visualDefault }
+                    }
+
+                    HStack {
+                        Text("视觉模型").font(.callout)
+                        Spacer()
+                        Picker("", selection: $visualModel) {
+                            ForEach(model.visualOptions, id: \.self) { Text($0.label).tag($0) }
+                        }
+                        .labelsHidden()
+                        .frame(width: 190)
+                    }
+
+                    HStack {
+                        Text("密钥").font(.callout)
+                        Spacer()
+                        SecureField("已保存可留空", text: $key)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 190)
+                    }
+
+                    if dataPolicy.allowsRealtimeCloud {
+                        Toggle("启用实时语音对话", isOn: $realtimeEnabled)
+                            .controlSize(.small)
+                        if realtimeEnabled {
+                            HStack {
+                                Text("实时音色").font(.callout)
+                                Spacer()
+                                Picker("", selection: $realtimeVoice) {
+                                    ForEach(RealtimeVoice.allCases, id: \.self) { Text($0.label).tag($0) }
+                                }
+                                .labelsHidden()
+                                .frame(width: 190)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Core Card 2: Voice & Persona
+
+    private var voiceAndPersonaCard: some View {
+        settingsCard(title: "语音与人设", symbol: "waveform") {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("助手名字").font(.caption).foregroundStyle(.secondary)
+                        TextField("贾维斯", text: $personaAssistantName)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { savePersonaOnly() }
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("怎么称呼你").font(.caption).foregroundStyle(.secondary)
+                        TextField("留空自动称呼", text: $personaUserTitle)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { savePersonaOnly() }
+                    }
+                }
+
+                HStack {
+                    Text("说话风格").font(.callout)
+                    Spacer()
+                    Picker("", selection: $personaStyle) {
+                        ForEach(PersonaStyle.allCases, id: \.self) { style in
+                            Text(style.label).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 240)
+                    .onChange(of: personaStyle) { savePersonaOnly(silent: true) }
+                }
+
+                HStack {
+                    Text("播报音色").font(.callout)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { selectedVoicePresetID },
+                        set: { nextID in
+                            guard let preset = LocalTTSPreset.all.first(where: { $0.id == nextID }) else { return }
+                            ttsDraft.applyPreset(preset)
+                            try? saveLocalSpeech(policy: dataPolicy, allowLAN: allowLAN)
+                            summary = "播报音色已切到\(voicePresetShortLabel(preset))"
+                        }
+                    )) {
+                        ForEach(LocalTTSPreset.all) { preset in
+                            Text(voicePresetShortLabel(preset)).tag(preset.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 190)
+                }
+
+                Toggle("离线唤醒词", isOn: $wakeWordEnabled)
+                    .controlSize(.small)
+                    .onChange(of: wakeWordEnabled) { saveWakeWordSettingsOnly(silent: true) }
+
+                HStack {
+                    Text("操作确认").font(.callout)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { controller.confirmationMode },
+                        set: { next in
+                            controller.confirmationMode = next
+                            ExecutionPolicy.saveConfirmationMode(next, in: defaults)
+                            controller.configRevision &+= 1
+                        }
+                    )) {
+                        ForEach(ExecutionConfirmationMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 190)
+                }
+            }
+        }
+    }
+
+    // MARK: - Core Card 3: Home & Scenes
+
+    private var homeAndScenesCard: some View {
+        settingsCard(title: "家居与情景", symbol: "house") {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("智能家居连接").font(.callout)
+                        Text(controller.hub == nil ? "未连接 Home Assistant" : controller.catalogNotice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("管理家居…") { showHomeSheet = true }
+                        .controlSize(.small)
+                }
+
+                Divider()
+
+                HStack {
+                    Text("复合情景").font(.callout)
+                    Spacer()
+                    Text("\(familyScenes.count) 个已就绪")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Toggle("本地视觉识图", isOn: $localVisionEnabled)
+                    .controlSize(.small)
+                    .onChange(of: localVisionEnabled) { saveVisionSettingsOnly(silent: true) }
+            }
+        }
+    }
+
+    // MARK: - Progressive Disclosure: Advanced Settings (Collapsed by Default)
+
+    private var advancedDisclosureSection: some View {
+        DisclosureGroup(isExpanded: $showAdvanced) {
+            VStack(alignment: .leading, spacing: 10) {
+                setupAndHealthDisclosure
+                serviceEndpointsDisclosure
+                householdDataDisclosure
+                extensionsDisclosure
+                auditLogDisclosure
+            }
+            .padding(.top, 10)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("高级设置")
+                    .font(.callout.weight(.medium))
+                Text("服务参数 · 记忆与成员 · 目录扩展 · 审计")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(14)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var setupAndHealthDisclosure: some View {
+        let report = setupGuideReport
+        return DisclosureGroup("环境体检与本地服务（\(report.summaryText)）") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(report.nextStepTitle).font(.caption.weight(.semibold))
+                    Spacer()
+                    Button {
+                        Task { await controller.inspectLocalServices() }
+                    } label: {
+                        if controller.inspectingServices {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("检测本地服务", systemImage: "stethoscope")
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.inspectingServices)
+                }
+
+                ForEach(report.checks) { item in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(item.status.badge)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                item.status == .ready
+                                    ? Color.green.opacity(0.16)
+                                    : (item.status == .attention ? Color.orange.opacity(0.18) : Color.secondary.opacity(0.14)),
+                                in: Capsule()
+                            )
+                        Text("\(item.title)：\(item.summary)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let snap = controller.servicesSnapshot {
+                    Divider()
+                    ForEach(snap.records) { rec in
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(rec.state == .healthy ? Color.green : (rec.state == .down ? Color.red : Color.orange))
+                                .frame(width: 7, height: 7)
+                            Text("\(rec.service.displayName) · \(rec.state.label)")
+                                .font(.caption.weight(.medium))
+                            Text(rec.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 8)
+        }
+        .font(.callout)
+    }
+
+    private var serviceEndpointsDisclosure: some View {
+        let hasSavedForCurrent = CompatibleSettings.hasSavedKey(for: compatible.address, in: defaults)
+        let reusingSavedKey = hasSavedForCurrent && !compatible.clearSavedKey
+        return DisclosureGroup("服务地址与语音细项") {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("允许局域网设备提供模型与语音服务", isOn: $allowLAN)
+                    .controlSize(.small)
+
+                if mode == .compatible {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("本地模型服务地址").font(.caption.weight(.semibold))
+                        TextField(CompatibleSettings.defaultAddress, text: compatibleAddressBinding)
+                            .textFieldStyle(.roundedBorder)
+                        SecureField(reusingSavedKey ? "留空沿用已保存密钥" : "可选访问密钥", text: compatibleKeyBinding)
+                            .textFieldStyle(.roundedBorder)
+                        if reusingSavedKey {
+                            Button("清除已保存密钥", role: .destructive) {
+                                compatible.markClearSavedKey()
+                                summary = "已标记清除密钥，点「保存并启用」生效"
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
+                } else {
+                    Toggle("允许云端识别应用窗口", isOn: $vision)
+                        .controlSize(.small)
+                    HStack(spacing: 8) {
+                        Text("每日额度上限").font(.caption)
+                        TextField("Gemini", value: $geminiLimit, format: .number).frame(width: 74)
+                        Text("Gemini").font(.caption).foregroundStyle(.secondary)
+                        TextField("OpenAI", value: $openAILimit, format: .number).frame(width: 74)
+                        Text("OpenAI").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .textFieldStyle(.roundedBorder)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("语音识别").font(.caption.weight(.semibold))
+                        Spacer()
+                        Picker("", selection: $asrDraft.mode) {
+                            ForEach(LocalSpeechSettings.ASRMode.allCases, id: \.self) { Text($0.label).tag($0) }
+                        }
+                        .labelsHidden()
+                        .frame(width: 170)
+                        Button("测试") { probeASR() }.controlSize(.mini)
+                    }
+                    if asrDraft.mode == .externalOpenAICompatible {
+                        HStack(spacing: 6) {
+                            TextField("识别服务地址", text: Binding(get: { asrDraft.address }, set: { asrDraft.updateAddress($0) }))
+                            TextField("模型", text: $asrDraft.model).frame(width: 110)
+                        }
+                        .textFieldStyle(.roundedBorder)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("语音播报").font(.caption.weight(.semibold))
+                        Spacer()
+                        Picker("", selection: $ttsDraft.mode) {
+                            ForEach(LocalSpeechSettings.TTSMode.allCases, id: \.self) { Text($0.label).tag($0) }
+                        }
+                        .labelsHidden()
+                        .frame(width: 170)
+                        Button("测试") { probeTTS() }.controlSize(.mini)
+                    }
+                    if ttsDraft.mode == .externalOpenAICompatible {
+                        HStack(spacing: 6) {
+                            TextField("播报服务地址", text: Binding(get: { ttsDraft.address }, set: { ttsDraft.updateAddress($0) }))
+                            TextField("音色", text: $ttsDraft.voice).frame(width: 110)
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        HStack(spacing: 8) {
+                            Text("语速 \(String(format: "%.1fx", ttsDraft.speed))").font(.caption)
+                            Slider(value: $ttsDraft.speed, in: 0.5...1.8, step: 0.1)
+                        }
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("唤醒词词表（逗号分隔）").font(.caption.weight(.semibold))
+                    HStack(spacing: 6) {
+                        TextField("贾维斯, 嘿贾维斯", text: $wakeWordsText)
+                            .textFieldStyle(.roundedBorder)
+                        Button("应用") { saveWakeWordSettingsOnly() }.controlSize(.small)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("补充性格说明（可选）").font(.caption.weight(.semibold))
+                    HStack(spacing: 6) {
+                        TextField("例如：少客套，直接报结果", text: $personaCustomTrait)
+                            .textFieldStyle(.roundedBorder)
+                        Button("应用") { savePersonaOnly() }.controlSize(.small)
+                    }
+                }
+
+                if localVisionEnabled {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("本地视觉模型").font(.caption.weight(.semibold))
+                        HStack(spacing: 6) {
+                            TextField("视觉服务地址", text: $localVisionAddress)
+                            TextField("模型名", text: $localVisionModel).frame(width: 130)
+                            Button("应用") { saveVisionSettingsOnly() }.controlSize(.small)
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        Toggle("拍照优先走本地视觉", isOn: $localVisionPreferLocal)
+                            .controlSize(.small)
+                            .onChange(of: localVisionPreferLocal) { saveVisionSettingsOnly(silent: true) }
+                    }
+                }
+            }
+            .padding(.top, 8)
+        }
+        .font(.callout)
+    }
+
+    private var householdDataDisclosure: some View {
+        DisclosureGroup("记忆、家庭成员与情景（\(memories.count) 记忆 · \(familyMembers.count) 成员 · \(familyScenes.count) 情景）") {
+            VStack(alignment: .leading, spacing: 12) {
+                // Memory quick governance
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("长期记忆").font(.caption.weight(.semibold))
+                        Spacer()
+                        if !memories.isEmpty {
+                            Button("清空", role: .destructive) { showClearMemoryConfirm = true }
+                                .controlSize(.mini)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        TextField(editingMemoryID == nil ? "新增一条偏好或家庭事实…" : "编辑选中记忆…", text: $draftMemoryFact)
+                            .textFieldStyle(.roundedBorder)
+                        Button(editingMemoryID == nil ? "添加" : "保存") { submitMemoryDraft() }
+                            .controlSize(.small)
+                    }
+                    HStack(spacing: 6) {
+                        TextField("筛选记忆…", text: $memoryFilterQuery).textFieldStyle(.roundedBorder)
+                        Picker("", selection: $memoryScopeFilter) {
+                            Text("全部").tag("all")
+                            Text("家庭").tag("shared")
+                            Text("个人").tag("personal")
+                        }
+                        .labelsHidden()
+                        .frame(width: 78)
+                    }
+                    ForEach(filteredMemories.prefix(12)) { item in
+                        HStack(spacing: 6) {
+                            Text(item.scope.label)
+                                .font(.caption2)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                            Text(item.displayFact).font(.caption).lineLimit(2)
+                            Spacer()
+                            Button("编辑") {
+                                editingMemoryID = item.id
+                                draftMemoryFact = item.fact
+                                draftMemoryScope = item.scope.shortLabel
+                                draftMemoryTags = item.tags.joined(separator: ", ")
+                            }.controlSize(.mini)
+                            Button("删", role: .destructive) {
+                                Task {
+                                    _ = try? await controller.memoryStore.forgetByID(item.id)
+                                    await controller.realtimeHub.reloadExtensionContext()
+                                    await reloadMemories()
+                                }
+                            }.controlSize(.mini)
+                        }
+                    }
+                }
+
+                Divider()
+
+                // Family members
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("家庭成员").font(.caption.weight(.semibold))
+                    ForEach(familyMembers) { member in
+                        HStack(spacing: 6) {
+                            Text(member.name).font(.caption.weight(.medium))
+                            if controller.activeMember?.id == member.id {
+                                Text("当前").font(.caption2).foregroundStyle(.green)
+                            }
+                            Picker("", selection: Binding(
+                                get: { member.role },
+                                set: { nextRole in
+                                    Task {
+                                        if let updated = try? await controller.familyMemberStore.updateRole(id: member.id, role: nextRole) {
+                                            if controller.activeMember?.id == updated.id {
+                                                controller.setActiveMember(updated)
+                                            }
+                                            await reloadFamilyMembers()
+                                        }
+                                    }
+                                }
+                            )) {
+                                ForEach(FamilyRole.allCases, id: \.self) { Text($0.label).tag($0) }
+                            }
+                            .labelsHidden()
+                            .frame(width: 100)
+                            Spacer()
+                            if controller.activeMember?.id != member.id {
+                                Button("切换") {
+                                    controller.setActiveMember(member)
+                                    memberName = member.name
+                                }.controlSize(.mini)
+                            }
+                            Button("删", role: .destructive) {
+                                Task {
+                                    _ = try? await controller.familyMemberStore.remove(id: member.id)
+                                    if controller.activeMember?.id == member.id {
+                                        controller.setActiveMember(nil)
+                                    }
+                                    await reloadFamilyMembers()
+                                }
+                            }.controlSize(.mini)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        TextField("成员名", text: $newFamilyMemberName).textFieldStyle(.roundedBorder)
+                        Picker("", selection: $newFamilyMemberRole) {
+                            ForEach(FamilyRole.allCases, id: \.self) { Text($0.label).tag($0) }
+                        }.labelsHidden().frame(width: 100)
+                        Button("添加") { addFamilyMember() }
+                            .controlSize(.small)
+                            .disabled(newFamilyMemberName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                Divider()
+
+                // Compound scenes
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("复合情景").font(.caption.weight(.semibold))
+                    ForEach(familyScenes) { scene in
+                        HStack {
+                            Text(scene.name).font(.caption.weight(.medium))
+                            Text("\(scene.actions.count) 步").font(.caption2).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("删", role: .destructive) {
+                                Task {
+                                    _ = try? await controller.familySceneStore.remove(idOrName: scene.id)
+                                    await reloadFamilyUtilities()
+                                }
+                            }.controlSize(.mini)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        TextField("情景名（如 晚安）", text: $newSceneName).textFieldStyle(.roundedBorder)
+                        TextField("触发词（逗号分隔）", text: $newSceneTriggers).textFieldStyle(.roundedBorder)
+                    }
+                    HStack(spacing: 6) {
+                        Picker("", selection: $newSceneActionKind) {
+                            Text("关灯").tag("home_off")
+                            Text("开灯").tag("home_on")
+                            Text("调亮度").tag("home_brightness")
+                            Text("暂停媒体").tag("media_pause")
+                            Text("调音量").tag("media_volume")
+                        }.labelsHidden().frame(width: 90)
+                        TextField("设备或参数", text: $newSceneActionTarget).textFieldStyle(.roundedBorder)
+                        Button("+ 动作") { addDraftSceneAction() }.controlSize(.mini)
+                        Button("保存情景") { saveNewFamilyScene() }
+                            .controlSize(.mini)
+                            .disabled(newSceneName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftSceneActions.isEmpty)
+                    }
+                    if !draftSceneActions.isEmpty {
+                        Text("已添 \(draftSceneActions.count) 步：\(draftSceneActions.map(\.displaySummary).joined(separator: " → "))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.top, 8)
+        }
+        .font(.callout)
+    }
+
+    private var extensionsDisclosure: some View {
+        DisclosureGroup("本机目录与外部扩展（\(libraryRoots.count) 目录 · \(mcpServers.filter(\.enabled).count) 扩展）") {
+            VStack(alignment: .leading, spacing: 10) {
+                // Local/NAS read-only library roots
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("只读文件检索目录").font(.caption.weight(.semibold))
+                    ForEach(libraryRoots, id: \.self) { path in
+                        HStack {
+                            Text(path).font(.caption).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Button("移除", role: .destructive) { removeLibraryRoot(path) }.controlSize(.mini)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        TextField("目录路径", text: $newLibraryRootPath).textFieldStyle(.roundedBorder)
+                        Button("添加") { addLibraryRoot(newLibraryRootPath) }
+                            .controlSize(.small)
+                            .disabled(newLibraryRootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("选择…") { chooseLibraryFolder() }.controlSize(.small)
+                    }
+                }
+
+                Divider()
+
+                // Local Markdown / Obsidian Vault
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("启用本机笔记知识库", isOn: $vaultEnabled).controlSize(.small)
+                    if vaultEnabled {
+                        HStack(spacing: 6) {
+                            TextField("知识库根目录", text: $vaultRootPath).textFieldStyle(.roundedBorder)
+                            Button("选择…") { chooseVaultFolder() }.controlSize(.small)
+                        }
+                        HStack(spacing: 6) {
+                            TextField("只读子目录（逗号分隔）", text: $vaultReadSubdirs).textFieldStyle(.roundedBorder)
+                            TextField("速记收件箱（可选）", text: $vaultInboxSubdir).textFieldStyle(.roundedBorder)
+                        }
+                        Button("保存知识库配置") { saveExtensions(); summary = "已保存知识库配置" }
+                            .controlSize(.mini)
+                    }
+                }
+
+                Divider()
+
+                // External MCP
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("外部工具服务").font(.caption.weight(.semibold))
+                    ForEach($mcpServers) { $srv in
+                        HStack(spacing: 6) {
+                            Toggle("", isOn: $srv.enabled).labelsHidden()
+                            Text(srv.name).font(.caption.weight(.medium))
+                            Spacer()
+                            Toggle("仅只读", isOn: $srv.readOnlyOnly).toggleStyle(.checkbox).controlSize(.mini)
+                            Button(role: .destructive) {
+                                mcpServers.removeAll { $0.id == srv.id }
+                                saveExtensions()
+                            } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        TextField("名称", text: $newMCPName).textFieldStyle(.roundedBorder).frame(width: 84)
+                        Picker("", selection: $newMCPMode) {
+                            Text("HTTP").tag(0)
+                            Text("命令").tag(1)
+                        }.labelsHidden().frame(width: 72)
+                        TextField(newMCPMode == 0 ? "https://..." : "命令与参数", text: $newMCPEndpoint)
+                            .textFieldStyle(.roundedBorder)
+                        Button("添加") { addMCPServer() }.controlSize(.mini)
+                    }
+                }
+            }
+            .padding(.top, 8)
+        }
+        .font(.callout)
+    }
+
+    private var auditLogDisclosure: some View {
+        DisclosureGroup("安全审计日志（\(auditStats.total) 条）") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(auditStats.headline).font(.caption.weight(.medium))
+                    Spacer()
+                    Button("刷新") { Task { await reloadAuditLogs() } }.controlSize(.mini)
+                    if auditStats.total > 0 {
+                        Button("清空", role: .destructive) { showClearAuditConfirm = true }.controlSize(.mini)
+                    }
+                }
+                Picker("", selection: $auditFilter) {
+                    ForEach(AuditFilter.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .onChange(of: auditFilter) { Task { await reloadAuditLogs() } }
+
+                if auditEntries.isEmpty {
+                    Text("暂无记录").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(auditEntries.prefix(15)) { item in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(item.timestamp.formatted(date: .omitted, time: .standard))
+                                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                Text(item.memberName).font(.caption2.bold())
+                                Text(item.route.label).font(.caption2).foregroundStyle(.secondary)
+                                Spacer()
+                                Text(item.outbound.label)
+                                    .font(.caption2)
+                                    .foregroundStyle(item.outbound == .cloud ? Color.orange : Color.green)
+                            }
+                            Text(item.summary).font(.caption).lineLimit(2)
+                        }
+                        if item.id != auditEntries.prefix(15).last?.id { Divider() }
+                    }
+                }
+            }
+            .padding(.top, 8)
+        }
+        .font(.callout)
+    }
+
+    // MARK: - Footer
+
+    private var footerBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !summary.isEmpty {
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+            }
+            HStack(spacing: 10) {
+                Button("测试连接") {
+                    if mode == .compatible { probeCompatible() }
+                    else { probeCloud() }
+                }
+                .disabled(mode == .cloud && !dataPolicy.allowsCloudModels)
+
+                Button("纯本地模式") { useLocalMode() }
+                    .disabled(controller.busy)
+
+                Spacer()
+
+                Button("取消") { dismiss() }
+                Button("保存并启用") {
+                    if mode == .compatible { applyCompatible() }
+                    else { applyCloud() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(controller.busy)
+            }
+        }
+    }
+
+    private func settingsCard<Content: View>(
+        title: String,
+        symbol: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(title, systemImage: symbol)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.8)
+        )
+    }
+
+    // MARK: - Filtering, Persistence & Probes
 
     private var filteredMemories: [MemoryItem] {
         let q = memoryFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -405,6 +1461,36 @@ struct BrainPanel: View {
                 || item.scope.label.lowercased().contains(q)
                 || item.tags.joined(separator: " ").lowercased().contains(q)
         }
+    }
+
+    private var setupGuideReport: SetupGuide.Report {
+        let activeRole = familyMembers.first?.role ?? .owner
+        let haAddress = defaults.string(forKey: "jarvis.home.address")
+            ?? defaults.string(forKey: "home.address")
+            ?? ""
+        let haDevices = controller.catalog?.devices.count ?? 0
+        let snapshot = SetupGuide.Snapshot(
+            dataPolicy: dataPolicy,
+            allowLAN: allowLAN,
+            compatibleEnabled: mode == .compatible,
+            compatibleAddress: compatible.address,
+            compatibleModel: compatible.model,
+            cloudModelLabel: mode == .cloud ? model.label : nil,
+            localASREnabled: asrDraft.mode == .externalOpenAICompatible,
+            localASRAddress: asrDraft.address,
+            localTTSEnabled: ttsDraft.mode == .externalOpenAICompatible,
+            localTTSAddress: ttsDraft.address,
+            realtimeEnabled: realtimeEnabled,
+            homeAssistantAddress: haAddress,
+            homeDeviceCount: haDevices,
+            assistantName: personaAssistantName,
+            memberCount: familyMembers.count,
+            activeMemberRole: activeRole,
+            libraryRootCount: libraryRoots.count,
+            localVisionEnabled: localVisionEnabled,
+            wakeWordEnabled: wakeWordEnabled
+        )
+        return SetupGuide.evaluate(snapshot)
     }
 
     private func reloadMemories() async {
@@ -435,10 +1521,7 @@ struct BrainPanel: View {
 
     private func addFamilyMember() {
         let name = newFamilyMemberName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else {
-            summary = "请填写成员名称"
-            return
-        }
+        guard !name.isEmpty else { return }
         let role = newFamilyMemberRole
         let device = newFamilyMemberDevice.trimmingCharacters(in: .whitespacesAndNewlines)
         let scope = newFamilyMemberScope.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -454,7 +1537,7 @@ struct BrainPanel: View {
                 newFamilyMemberDevice = ""
                 newFamilyMemberScope = ""
                 await reloadFamilyMembers()
-                summary = "已添加家庭成员「\(name)」"
+                summary = "已添加成员「\(name)」"
             } catch {
                 summary = error.localizedDescription
             }
@@ -478,16 +1561,11 @@ struct BrainPanel: View {
         case "media_volume":
             let level = (0...100).contains(intVal) ? intVal : 40
             action = .media(action: "set_volume", value: level)
-        case "timer":
-            let seconds = max(1, intVal > 0 ? intVal : 600)
-            action = .timer(label: target.isEmpty ? "倒计时" : target, durationSeconds: seconds)
-        case "mac_open_app":
-            action = target.isEmpty ? nil : .macOpenApp(app: target)
         default:
             action = nil
         }
         guard let action else {
-            summary = "请填写该动作所需的目标设备、应用或参数"
+            summary = "请填写目标设备"
             return
         }
         draftSceneActions.append(action)
@@ -497,109 +1575,89 @@ struct BrainPanel: View {
 
     private func saveNewFamilyScene() {
         let name = newSceneName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else {
-            summary = "请填写情景名称"
-            return
-        }
+        guard !name.isEmpty, !draftSceneActions.isEmpty else { return }
         let triggers = newSceneTriggers
-            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "、" })
+            .split(whereSeparator: { $0 == "," || $0 == "，" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let actionsToSave = draftSceneActions
+        let scene = FamilyScene(
+            name: name,
+            triggers: triggers.isEmpty ? [name] : triggers,
+            actions: draftSceneActions,
+            isPresetSkeleton: false
+        )
         Task {
             do {
-                let scene = FamilyScene(
-                    name: name,
-                    triggers: triggers.isEmpty ? [name] : triggers,
-                    actions: actionsToSave,
-                    isPresetSkeleton: false
-                )
                 _ = try await controller.familySceneStore.upsert(scene)
                 newSceneName = ""
                 newSceneTriggers = ""
                 draftSceneActions = []
                 await reloadFamilyUtilities()
-                summary = "已保存自定义情景「\(name)」"
+                summary = "已保存情景「\(name)」"
             } catch {
                 summary = error.localizedDescription
             }
         }
     }
 
-    private func savePersonaOnly() {
-        let next = draftPersona.normalized()
-        personaAssistantName = next.assistantName
-        personaUserTitle = next.userTitle
-        personaCustomTrait = next.customTrait
-        controller.updatePersona(next, defaults: defaults)
-        summary = "已保存人设与称呼设置"
+    private func savePersonaOnly(silent: Bool = false) {
+        let normalized = draftPersona.normalized()
+        personaAssistantName = normalized.assistantName
+        personaUserTitle = normalized.userTitle
+        personaCustomTrait = normalized.customTrait
+        controller.updatePersona(normalized, defaults: defaults)
+        if !silent { summary = "已更新助手人设" }
     }
 
     private func saveVisionSettingsOnly(silent: Bool = false) {
-        let trimmedAddress = localVisionAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedModel = localVisionModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if localVisionEnabled {
-            do {
-                let endpoint = try CompatibleEndpoint(trimmedAddress.isEmpty ? LocalVisionSettings.defaultAddress : trimmedAddress)
-                try dataPolicy.validateEndpoint(endpoint, allowLAN: allowLAN)
-            } catch {
-                if !silent { summary = error.localizedDescription }
-                return
-            }
-        }
         let next = LocalVisionSettings(
             enabled: localVisionEnabled,
-            address: trimmedAddress.isEmpty ? LocalVisionSettings.defaultAddress : trimmedAddress,
-            model: trimmedModel.isEmpty ? LocalVisionSettings.defaultModel : trimmedModel,
+            address: localVisionAddress,
+            model: localVisionModel,
             preferLocal: localVisionPreferLocal
         )
-        localVisionAddress = next.address
-        localVisionModel = next.model
         controller.updateVisionSettings(next, defaults: defaults)
-        if !silent { summary = "已保存视觉模型与数据去向设置" }
+        if !silent { summary = "已更新本地视觉设置" }
     }
 
     private func saveWakeWordSettingsOnly(silent: Bool = false) {
-        let words = WakeWordConfig.parseWakeWordsInput(wakeWordsText)
+        let words = wakeWordsText
+            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         let next = WakeWordConfig(
             enabled: wakeWordEnabled,
-            wakeWords: words,
-            commandTimeoutSeconds: controller.wakeWordConfig.commandTimeoutSeconds,
-            playbackCooldownMs: controller.wakeWordConfig.playbackCooldownMs
+            wakeWords: words.isEmpty ? WakeWordConfig.defaultWakeWords : words
         )
         wakeWordsText = next.wakeWords.joined(separator: ", ")
         controller.updateWakeWordConfig(next, defaults: defaults)
-        if !silent { summary = wakeWordEnabled ? "已保存并开启客厅离线唤醒配置" : "已保存唤醒词配置（远场监听保持关闭）" }
+        if !silent { summary = wakeWordEnabled ? "已开启离线唤醒词" : "已关闭离线唤醒词" }
     }
 
     private func submitMemoryDraft() {
         let fact = draftMemoryFact.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !fact.isEmpty else {
-            summary = "请填写要记住的内容"
-            return
-        }
+        guard !fact.isEmpty else { return }
+        let scope = MemoryScope.parse(draftMemoryScope, member: memberName.isEmpty ? nil : memberName)
         let tags = draftMemoryTags
-            .split(whereSeparator: { $0 == "," || $0 == "，" || $0 == " " })
+            .split(whereSeparator: { $0 == "," || $0 == "，" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let fallbackMember = memberName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let scope = MemoryScope.parse(draftMemoryScope, member: fallbackMember.isEmpty ? nil : fallbackMember)
         let editID = editingMemoryID
         Task {
             do {
                 if let editID {
                     _ = try await controller.memoryStore.update(id: editID, fact: fact, scope: scope, tags: tags)
-                    summary = "已更新本机记忆"
+                    summary = "已更新记忆"
                 } else {
                     _ = try await controller.memoryStore.rememberFact(fact, scope: scope, tags: tags)
-                    summary = "已保存到本机长期记忆"
+                    summary = "已添加记忆"
                 }
-                await controller.realtimeHub.reloadExtensionContext()
-                await reloadMemories()
                 editingMemoryID = nil
                 draftMemoryFact = ""
                 draftMemoryTags = ""
                 draftMemoryScope = "家庭"
+                await controller.realtimeHub.reloadExtensionContext()
+                await reloadMemories()
             } catch {
                 summary = error.localizedDescription
             }
@@ -616,12 +1674,12 @@ struct BrainPanel: View {
         let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
         let value = entered.isEmpty ? BrainSettings.load(model) ?? "" : entered
         guard !value.isEmpty, !value.contains(where: { $0.isWhitespace }) else {
-            throw Problem.message("请粘贴该服务的 API Key")
+            throw Problem.message("请先填写密钥")
         }
         if vision, model.isGoogle != visualModel.isGoogle, BrainSettings.load(visualModel) == nil {
-            throw Problem.message("请先将 " + visualModel.label + " 选为日常模型并保存该服务的密钥")
+            throw Problem.message("请先为 \(visualModel.label) 保存对应密钥")
         }
-        return BrainSettings.brain(model:model,visual:visualModel,key:value)
+        return BrainSettings.brain(model: model, visual: visualModel, key: value)
     }
 
     private func saveLocalSpeech(policy: DataPolicy, allowLAN: Bool) throws {
@@ -699,16 +1757,14 @@ struct BrainPanel: View {
                         policy: dataPolicy,
                         allowLAN: allowLAN
                     )
-                    summary = "正在发送 0.5 秒静音测试本地 ASR 连接…"
+                    summary = "测试语音识别中…"
                     summary = try await prepared.provider.probe()
                 } else {
                     let ready = await Mandarin.ready
-                    summary = ready
-                        ? "Apple 设备端普通话听写已就绪"
-                        : "未检测到设备端普通话模型，请在首次设置或系统语音设置中安装"
+                    summary = ready ? "系统普通话听写已就绪" : "尚未安装系统普通话模型"
                 }
             } catch {
-                summary = "听写测试失败 · " + error.localizedDescription
+                summary = "语音识别测试失败 · \(error.localizedDescription)"
             }
         }
     }
@@ -732,14 +1788,35 @@ struct BrainPanel: View {
                         policy: dataPolicy,
                         allowLAN: allowLAN
                     )
-                    summary = "正在测试本地 TTS 合成「已就绪」…"
+                    summary = "测试语音播报中…"
                     summary = try await prepared.provider.probe()
                 } else {
-                    summary = "正在测试 Apple 系统语音合成…"
+                    summary = "测试系统播报中…"
                     summary = try await AppleSystemTTSProvider().probe()
                 }
             } catch {
-                summary = "播报测试失败 · " + error.localizedDescription
+                summary = "播报测试失败 · \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func probeCloud() {
+        testing = true
+        Task {
+            defer { testing = false }
+            do {
+                guard dataPolicy.allowsCloudModels else {
+                    throw Problem.message("当前为仅本地模式，无法试连云端模型")
+                }
+                let brain = try load()
+                summary = "正在测试云端模型…"
+                summary = try await brain.checkTools()
+                if vision {
+                    do { summary += "\n" + (try await BrainSettings.checkVision(brain)) }
+                    catch { summary += "\n视觉测试失败 · " + error.localizedDescription }
+                }
+            } catch {
+                summary = error.localizedDescription
             }
         }
     }
@@ -748,10 +1825,10 @@ struct BrainPanel: View {
         do {
             guard !controller.busy else { throw Problem.message("请等上一条请求完成") }
             guard dataPolicy.allowsCloudModels else {
-                throw Problem.message("当前为本地数据策略（Local），禁止启用云端模型；请切换至混合/原生实时策略，或改用本机兼容模型/本地模式")
+                throw Problem.message("当前为仅本地模式，请切换至混合或实时语音后再启用云端模型")
             }
             if realtimeEnabled && !dataPolicy.allowsRealtimeCloud {
-                throw Problem.message("仅「原生实时 Realtime」数据策略允许启用云端实时语音，请切换数据策略或关闭实时语音")
+                throw Problem.message("仅实时语音模式允许开启云端实时语音")
             }
             let brain = try load()
             try saveLocalSpeech(policy: dataPolicy, allowLAN: allowLAN)
@@ -837,10 +1914,10 @@ struct BrainPanel: View {
                     policy: dataPolicy,
                     allowLAN: allowLAN
                 )
-                summary = "正在发送合成对话试连兼容服务，不执行动作，也不发送家庭清单或截图…"
+                summary = "正在连接本地模型…"
                 summary = try await prepared.brain.probe()
             } catch {
-                summary = "兼容服务试连失败 · " + error.localizedDescription
+                summary = "连接失败 · \(error.localizedDescription)"
             }
         }
     }
@@ -851,17 +1928,13 @@ struct BrainPanel: View {
             defer { testing = false }
             do {
                 let endpoint = try CompatibleEndpoint(compatible.address)
-                summary = "正在查询本机 Ollama 模型清单…"
+                summary = "正在查询本机模型…"
                 let names = try await endpoint.ollamaModels()
                 compatible.applyDiscoveredModels(names)
-                if names.isEmpty {
-                    summary = "未发现本机 Ollama 模型，请先拉取模型或手动填写模型名"
-                } else {
-                    summary = "已发现 \(names.count) 个本机模型，可从下拉菜单选择或手动修改"
-                }
+                summary = names.isEmpty ? "未发现本机模型，请手动填写" : "已发现 \(names.count) 个本机模型"
             } catch {
                 compatible.discoveredModels = []
-                summary = "模型发现失败 · " + error.localizedDescription
+                summary = "模型发现失败 · \(error.localizedDescription)"
             }
         }
     }
@@ -891,7 +1964,7 @@ struct BrainPanel: View {
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        panel.prompt = "选择知识库根目录"
+        panel.prompt = "选择目录"
         if panel.runModal() == .OK, let url = panel.url {
             vaultRootPath = url.path
         }
@@ -915,23 +1988,20 @@ struct BrainPanel: View {
         libraryRoots = updated
         controller.updateLibrarySearchRoots(updated, defaults: defaults)
         newLibraryRootPath = ""
-        summary = "已添加只读检索目录"
+        summary = "已添加只读目录"
     }
 
     private func removeLibraryRoot(_ path: String) {
         let updated = libraryRoots.filter { $0 != path }
         libraryRoots = updated
         controller.updateLibrarySearchRoots(updated, defaults: defaults)
-        summary = "已移除只读检索目录"
+        summary = "已移除只读目录"
     }
 
     private func addMCPServer() {
         let name = newMCPName.trimmingCharacters(in: .whitespacesAndNewlines)
         let endpoint = newMCPEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !endpoint.isEmpty else {
-            summary = "请填写 MCP 服务名称与地址/命令"
-            return
-        }
+        guard !name.isEmpty, !endpoint.isEmpty else { return }
         let allow = newMCPAllowTools
             .split(whereSeparator: { $0 == "," || $0 == "，" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -978,1314 +2048,5 @@ struct BrainPanel: View {
             get: { compatible.key },
             set: { compatible.updateKey($0) }
         )
-    }
-
-    private var compatibleSection: some View {
-        let hasSavedForCurrent = CompatibleSettings.hasSavedKey(for: compatible.address, in: defaults)
-        let reusingSavedKey = hasSavedForCurrent && !compatible.clearSavedKey
-        return GroupBox("兼容文字模式（OpenAI 兼容 / Ollama）") {
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("服务基础地址").font(.callout.bold())
-                    TextField(CompatibleSettings.defaultAddress, text: compatibleAddressBinding)
-                        .textFieldStyle(.roundedBorder)
-                    Text("默认 \(CompatibleSettings.defaultAddress)。填写 API 基础地址，不要包含 /chat/completions；仅本机回环地址允许 HTTP，其他服务须用 HTTPS。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("模型名称").font(.callout.bold())
-                    HStack(spacing: 8) {
-                        TextField("手动填写模型名，例如 qwen2.5:7b", text: $compatible.model)
-                            .textFieldStyle(.roundedBorder)
-                        Button("发现本机模型") { discoverCompatibleModels() }
-                        if !compatible.discoveredModels.isEmpty {
-                            Menu("已发现 \(compatible.discoveredModels.count) 个") {
-                                ForEach(compatible.discoveredModels, id: \.self) { name in
-                                    Button(name) { compatible.model = name }
-                                }
-                            }.fixedSize()
-                        }
-                    }
-                    Text("支持手动填写任意兼容模型名；本机 Ollama 的 /v1 地址可自动读取模型清单（不发送密钥）。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("API Key（可选）").font(.callout.bold())
-                    SecureField(
-                        reusingSavedKey ? "留空沿用此地址已保存的独立密钥" : "可选 · 本机服务通常留空",
-                        text: compatibleKeyBinding
-                    ).textFieldStyle(.roundedBorder)
-                    Text("仅按当前服务地址独立存取本机钥匙串，不回退 OpenAI / Gemini 密钥或环境变量；更换地址会自动清空输入。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if reusingSavedKey {
-                        HStack {
-                            Text("此地址已在钥匙串保存独立密钥，留空将沿用。")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            Button("清除此地址密钥", role: .destructive) {
-                                compatible.markClearSavedKey()
-                                summary = "已标记清除此地址密钥，点击「保存并启用」生效"
-                            }.controlSize(.small)
-                        }
-                    } else if hasSavedForCurrent && compatible.clearSavedKey && compatible.key.isEmpty {
-                        HStack {
-                            Text("保存时将从此地址钥匙串移除已保存密钥，改用无密钥访问。")
-                                .font(.caption).foregroundStyle(.orange)
-                            Spacer()
-                            Button("撤销") {
-                                compatible.undoClearSavedKey()
-                                summary = ""
-                            }.controlSize(.small)
-                        }
-                    }
-                }
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("能力范围与数据边界").font(.callout.bold())
-                    ForEach(CompatibleSettings.disclosures, id: \.self) { line in
-                        Text("• " + line).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Text("• 切换为兼容模式会保留旧版云端模型选择与厂商密钥，切回云端或本地模式时自动停用兼容服务。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var localSpeechSection: some View {
-        let hasSavedASRKey = LocalSpeechSettings.hasSavedASRKey(for: asrDraft.address, in: defaults)
-        let reusingASRKey = hasSavedASRKey && !asrDraft.clearSavedKey
-        let hasSavedTTSKey = LocalSpeechSettings.hasSavedTTSKey(for: ttsDraft.address, in: defaults)
-        let reusingTTSKey = hasSavedTTSKey && !ttsDraft.clearSavedKey
-
-        return GroupBox("本地语音服务（ASR / TTS）") {
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Picker("语音识别（ASR）", selection: $asrDraft.mode) {
-                        Text("开源外部服务 (Whisper 等)").tag(LocalSpeechSettings.ASRMode.externalOpenAICompatible)
-                        Text("Apple 设备端听写").tag(LocalSpeechSettings.ASRMode.appleOnDevice)
-                    }
-                    if asrDraft.mode == .externalOpenAICompatible {
-                        HStack(spacing: 8) {
-                            TextField(LocalSpeechSettings.defaultASRAddress, text: Binding(
-                                get: { asrDraft.address },
-                                set: { asrDraft.updateAddress($0) }
-                            )).textFieldStyle(.roundedBorder)
-                            TextField(LocalSpeechSettings.defaultASRModel, text: $asrDraft.model)
-                                .textFieldStyle(.roundedBorder).frame(width: 140)
-                        }
-                        HStack(spacing: 8) {
-                            SecureField(
-                                reusingASRKey ? "留空沿用此 ASR 地址已保存密钥" : "ASR API Key（可选，本机通常留空）",
-                                text: Binding(get: { asrDraft.key }, set: { asrDraft.updateKey($0) })
-                            ).textFieldStyle(.roundedBorder)
-                            Button("测试听写") { probeASR() }.fixedSize()
-                        }
-                        if reusingASRKey {
-                            HStack {
-                                Text("已为当前 ASR 地址保存独立密钥").font(.caption2).foregroundStyle(.secondary)
-                                Spacer()
-                                Button("清除 ASR 密钥", role: .destructive) { asrDraft.markClearSavedKey() }.controlSize(.mini)
-                            }
-                        } else if hasSavedASRKey && asrDraft.clearSavedKey && asrDraft.key.isEmpty {
-                            HStack {
-                                Text("保存时将移除当前 ASR 地址密钥").font(.caption2).foregroundStyle(.orange)
-                                Spacer()
-                                Button("撤销") { asrDraft.undoClearSavedKey() }.controlSize(.mini)
-                            }
-                        }
-                    } else {
-                        HStack {
-                            Text("使用 macOS 设备端普通话模型，无需额外服务。").font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            Button("测试听写") { probeASR() }.controlSize(.small)
-                        }
-                    }
-                }
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Picker("语音播报（TTS）", selection: $ttsDraft.mode) {
-                            Text("开源外部服务 (Kokoro 等)").tag(LocalSpeechSettings.TTSMode.externalOpenAICompatible)
-                            Text("Apple 系统语音").tag(LocalSpeechSettings.TTSMode.appleSystem)
-                        }
-                        Menu("中文 TTS 预设") {
-                            ForEach(LocalTTSPreset.all) { preset in
-                                Button(preset.title) {
-                                    ttsDraft.applyPreset(preset)
-                                    summary = preset.note
-                                }
-                            }
-                        }
-                        .fixedSize()
-                    }
-                    if ttsDraft.mode == .externalOpenAICompatible {
-                        HStack(spacing: 8) {
-                            TextField(LocalSpeechSettings.defaultTTSAddress, text: Binding(
-                                get: { ttsDraft.address },
-                                set: { ttsDraft.updateAddress($0) }
-                            )).textFieldStyle(.roundedBorder)
-                            TextField(LocalSpeechSettings.defaultTTSModel, text: $ttsDraft.model)
-                                .textFieldStyle(.roundedBorder).frame(width: 96)
-                            TextField(LocalSpeechSettings.defaultTTSVoice, text: $ttsDraft.voice)
-                                .textFieldStyle(.roundedBorder).frame(width: 108)
-                        }
-                        HStack(spacing: 8) {
-                            SecureField(
-                                reusingTTSKey ? "留空沿用此 TTS 地址已保存密钥" : "TTS API Key（可选，本机通常留空）",
-                                text: Binding(get: { ttsDraft.key }, set: { ttsDraft.updateKey($0) })
-                            ).textFieldStyle(.roundedBorder)
-                            Button("测试播报") { probeTTS() }.fixedSize()
-                        }
-                        if reusingTTSKey {
-                            HStack {
-                                Text("已为当前 TTS 地址保存独立密钥").font(.caption2).foregroundStyle(.secondary)
-                                Spacer()
-                                Button("清除 TTS 密钥", role: .destructive) { ttsDraft.markClearSavedKey() }.controlSize(.mini)
-                            }
-                        } else if hasSavedTTSKey && ttsDraft.clearSavedKey && ttsDraft.key.isEmpty {
-                            HStack {
-                                Text("保存时将移除当前 TTS 地址密钥").font(.caption2).foregroundStyle(.orange)
-                                Spacer()
-                                Button("撤销") { ttsDraft.undoClearSavedKey() }.controlSize(.mini)
-                            }
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("使用 macOS 原生系统语音合成 24 kHz 音频流回传 iPhone。").font(.caption).foregroundStyle(.secondary)
-                                Spacer()
-                                Button("测试播报") { probeTTS() }.controlSize(.small)
-                            }
-                            Text(LocalTTSPreset.appleSystem.note)
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                Text("当未启用云端原生实时语音时，iPhone 按住说话将通过本地 ASR → 规划 → 本地 TTS 流式播报。")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var dataPolicySection: some View {
-        GroupBox("数据边界与网络策略") {
-            VStack(alignment: .leading, spacing: 8) {
-                Picker("数据策略", selection: $dataPolicy) {
-                    ForEach(DataPolicy.allCases, id: \.self) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: dataPolicy) {
-                    if !dataPolicy.allowsRealtimeCloud {
-                        realtimeEnabled = false
-                    }
-                    if !dataPolicy.allowsCloudModels {
-                        vision = false
-                    }
-                    summary = ""
-                }
-
-                Text(dataPolicy.boundaryDescription)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(dataPolicy.disclosures, id: \.self) { line in
-                        Text("• " + line).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-
-                if dataPolicy == .local {
-                    Toggle("允许访问已明确配置的局域网端点（RFC1918 / .local）", isOn: $allowLAN)
-                        .font(.caption)
-                    if mode == .cloud {
-                        Text("当前为本地策略，保存云端模型将被阻止；请切换到「兼容文字模式」配置本机模型，或点击下方「使用本地模式」。")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var cloudSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            GroupBox("实时语音大脑（OpenAI Realtime GA）") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle("启用原生 24kHz 实时语音对话", isOn: $realtimeEnabled)
-                        .disabled(!dataPolicy.allowsRealtimeCloud)
-                    if !dataPolicy.allowsRealtimeCloud {
-                        Text("当前数据策略为「\(dataPolicy.label)」，如需开启云端实时语音请先切换至「原生实时 Realtime」。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Picker("实时语音模型", selection: $realtimeModel) {
-                        ForEach(RealtimeModel.allCases, id: \.self) { Text($0.label).tag($0) }
-                    }.disabled(!realtimeEnabled || !dataPolicy.allowsRealtimeCloud)
-                    Picker("语音音色", selection: $realtimeVoice) {
-                        ForEach(RealtimeVoice.allCases, id: \.self) { Text($0.label).tag($0) }
-                    }.disabled(!realtimeEnabled || !dataPolicy.allowsRealtimeCloud)
-                    HStack {
-                        Button("试连实时语音") {
-                            testing = true
-                            Task {
-                                defer { testing = false }
-                                do {
-                                    guard dataPolicy.allowsRealtimeCloud else {
-                                        throw Problem.message("当前数据策略禁止连接云端实时语音服务，请先切换至「原生实时 Realtime」")
-                                    }
-                                    let apiKey = resolvedOpenAIKey()
-                                    guard !apiKey.isEmpty else {
-                                        throw Problem.message("请先配置 OpenAI API Key")
-                                    }
-                                    summary = "正在测试 OpenAI Realtime GA WebSocket 握手…"
-                                    let elapsed = try await RealtimeSession.probe(
-                                        model: realtimeModel,
-                                        voice: realtimeVoice,
-                                        apiKey: apiKey
-                                    )
-                                    let comps = elapsed.components
-                                    let ms = comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000
-                                    summary = "通过 · \(ms) ms · \(realtimeModel.label) (\(realtimeVoice.rawValue)) GA 握手成功"
-                                } catch {
-                                    summary = "实时语音试连失败 · " + error.localizedDescription
-                                }
-                            }
-                        }.disabled(!dataPolicy.allowsRealtimeCloud)
-                        Text("复用 OpenAI 密钥，闲置 105 秒自动休眠").font(.caption).foregroundStyle(.secondary)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-            }
-
-            Picker("文字兜底与工具规划", selection: Binding(get: { model }, set: { next in
-                if next.isGoogle != model.isGoogle { key = "" }
-                if visualModel == model.visualDefault { visualModel = next.visualDefault }
-                model = next
-                summary = ""
-            })) {
-                ForEach(CloudModel.allCases, id: \.self) { Text($0.label).tag($0) }
-            }
-            Picker("视觉桌面", selection: $visualModel) {
-                ForEach(model.visualOptions, id: \.self) { Text($0.label).tag($0) }
-            }.onChange(of: visualModel) { summary = "" }
-            Text("密钥框对应所选模型厂商。实时语音与 OpenAI 模型共用本机钥匙串密钥。").font(.caption)
-            SecureField("API Key · 留空使用已保存的密钥", text: $key).textFieldStyle(.roundedBorder)
-            Link("打开官方密钥管理页", destination: URL(string: model.isGoogle ?
-                "https://aistudio.google.com/apikey" : "https://platform.openai.com/api-keys")!)
-            Toggle("允许云端识别所选应用窗口", isOn: $vision)
-            Text("还需开启桌面控制。仅在看屏、定位控件时上传窗口截图。请避开敏感内容。此选择将保存在本机。").font(.caption)
-        }
-    }
-
-    private var personaSection: some View {
-        GroupBox("人设与称呼（本地 / 云端 / 实时语音统一）") {
-            VStack(alignment: .leading, spacing: 8) {
-                Picker("说话风格", selection: $personaStyle) {
-                    ForEach(PersonaStyle.allCases, id: \.self) { Text($0.label).tag($0) }
-                }
-                Text(personaStyle.summary)
-                    .font(.caption).foregroundStyle(.secondary)
-
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("助手名称").font(.caption.bold())
-                        TextField(AssistantPersona.defaultAssistantName, text: $personaAssistantName)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("对你的称呼（可选）").font(.caption.bold())
-                        TextField("例如：主人、爸妈或自定义名字", text: $personaUserTitle)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("自定义性格补充（一句以内，可选）").font(.caption.bold())
-                    TextField("例如：说话温柔幽默，关心家人作息", text: $personaCustomTrait)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("口吻预览：").font(.caption.bold()).foregroundStyle(.secondary)
-                    Text("「\(draftPersona.previewLine())」")
-                        .font(.caption)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.vertical, 2)
-
-                HStack {
-                    Text("切换本地 7B、云端规划或 Realtime 实时语音时，共用同一套人设与称呼。")
-                        .font(.caption2).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("保存人设") { savePersonaOnly() }.controlSize(.small)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var memoryGovernanceSection: some View {
-        GroupBox("本机长期记忆治理（跨模型共享）") {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("仅存本机，切换本地/云端模型共享，不会未经授权外传。")
-                    .font(.caption).foregroundStyle(.secondary)
-
-                HStack {
-                    Text("当前成员名称")
-                    TextField("留空表示仅使用家庭共享记忆", text: $memberName).textFieldStyle(.roundedBorder)
-                }
-
-                Divider()
-
-                // Add or edit a single memory item
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(editingMemoryID == nil ? "手工新增记忆" : "正在编辑选中记忆")
-                        .font(.caption.bold())
-                    TextField("例如：看电影时喜欢把客厅灯调到 20%", text: $draftMemoryFact)
-                        .textFieldStyle(.roundedBorder)
-                    HStack(spacing: 8) {
-                        TextField("作用域（默认 家庭，或成员名）", text: $draftMemoryScope)
-                            .textFieldStyle(.roundedBorder)
-                        TextField("标签（可选，逗号分隔）", text: $draftMemoryTags)
-                            .textFieldStyle(.roundedBorder)
-                        if editingMemoryID != nil {
-                            Button("取消") {
-                                editingMemoryID = nil
-                                draftMemoryFact = ""
-                                draftMemoryTags = ""
-                                draftMemoryScope = "家庭"
-                            }.controlSize(.small)
-                        }
-                        Button(editingMemoryID == nil ? "添加记忆" : "保存修改") {
-                            submitMemoryDraft()
-                        }.controlSize(.small)
-                    }
-                }
-
-                Divider()
-
-                // Filter bar
-                HStack(spacing: 8) {
-                    TextField("按关键字或成员筛选记忆…", text: $memoryFilterQuery)
-                        .textFieldStyle(.roundedBorder)
-                    Picker("作用域筛选", selection: $memoryScopeFilter) {
-                        Text("全部").tag("all")
-                        Text("家庭共享").tag("shared")
-                        Text("个人").tag("personal")
-                    }
-                    .labelsHidden()
-                    .frame(width: 96)
-                }
-
-                if filteredMemories.isEmpty {
-                    Text(memories.isEmpty ? "本机还没有保存长期记忆。" : "当前筛选条件下没有匹配的记忆。")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .padding(.vertical, 4)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(filteredMemories.prefix(30)) { item in
-                            HStack(alignment: .top, spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(item.scope.label)
-                                            .font(.caption2.bold())
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(Color.accentColor.opacity(0.12))
-                                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                                        if !item.tags.isEmpty {
-                                            Text(item.tags.joined(separator: " · "))
-                                                .font(.caption2).foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Text(item.displayFact)
-                                        .font(.caption)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer()
-                                Button("编辑") {
-                                    editingMemoryID = item.id
-                                    draftMemoryFact = item.fact
-                                    draftMemoryScope = item.scope.shortLabel
-                                    draftMemoryTags = item.tags.joined(separator: ", ")
-                                }.controlSize(.mini)
-                                Button("遗忘", role: .destructive) {
-                                    Task {
-                                        _ = try? await controller.memoryStore.forgetByID(item.id)
-                                        await controller.realtimeHub.reloadExtensionContext()
-                                        await reloadMemories()
-                                    }
-                                }.controlSize(.mini)
-                            }
-                            .padding(.vertical, 2)
-                            if item.id != filteredMemories.prefix(30).last?.id {
-                                Divider()
-                            }
-                        }
-                    }
-                }
-
-                HStack {
-                    Text("本机共 \(memories.count) 条记忆（Application Support/HomeJarvis/memory.json）")
-                        .font(.caption2).foregroundStyle(.secondary)
-                    Spacer()
-                    if !memories.isEmpty {
-                        Button("清空全部记忆", role: .destructive) {
-                            showClearMemoryConfirm = true
-                        }.controlSize(.small)
-                    }
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var librarySearchSection: some View {
-        let statuses = LibrarySearchSettings.rootStatuses(for: libraryRoots)
-        return GroupBox("Mac 与 NAS 只读目录") {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("添加已挂载的 NAS 影音库或家庭文档目录，语音可直接搜索文件名与轻量文档片段。")
-                    .font(.caption).foregroundStyle(.secondary)
-
-                if statuses.isEmpty {
-                    Text("尚未添加目录。未添加时语音搜文件会自动提示先在此处配置。")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .padding(.vertical, 2)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(statuses) { item in
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(item.accessible ? Color.green : Color.orange)
-                                    .frame(width: 7, height: 7)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(item.displayName).font(.callout.weight(.medium))
-                                        Text(item.accessible ? "已挂载 / 可访问" : "未挂载 / 不可访问")
-                                            .font(.caption2)
-                                            .foregroundStyle(item.accessible ? Color.green : Color.orange)
-                                    }
-                                    Text(item.path)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
-                                Spacer()
-                                Button(role: .destructive) {
-                                    removeLibraryRoot(item.path)
-                                } label: {
-                                    Image(systemName: "trash")
-                                }.buttonStyle(.borderless)
-                                    .help("移除目录")
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-                }
-
-                HStack(spacing: 6) {
-                    TextField("输入目录路径或点右侧选择…", text: $newLibraryRootPath)
-                        .textFieldStyle(.roundedBorder)
-                    Button("添加") { addLibraryRoot(newLibraryRootPath) }
-                        .controlSize(.small)
-                        .disabled(newLibraryRootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Button("选择目录…") { chooseLibraryFolder() }
-                        .controlSize(.small)
-                }
-
-                Text("安全约束：仅只读检索、自动屏蔽密钥与越界链接（拦截 .. 路径穿越、目录外符号链接、.ssh/.git/.env/*.pem/*.key 等敏感文件）。")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var familyUtilitySection: some View {
-        GroupBox("家庭工具与情景（100% 本机存储）") {
-            VStack(alignment: .leading, spacing: 10) {
-                // 1. Active Timers
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("进行中的计时器与提醒（\(activeTimers.count)）").font(.callout.bold())
-                        Spacer()
-                        if !activeTimers.isEmpty {
-                            Button("全部取消", role: .destructive) {
-                                Task {
-                                    _ = try? await controller.familyTimerStore.cancel(labelOrID: nil)
-                                    await reloadFamilyUtilities()
-                                    summary = "已取消全部提醒"
-                                }
-                            }.controlSize(.mini)
-                        }
-                    }
-                    if activeTimers.isEmpty {
-                        Text("当前没有进行中的计时器或提醒。语音说「15 分钟后提醒我关火」即可创建。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        ForEach(activeTimers) { timer in
-                            HStack(spacing: 8) {
-                                Text("「\(timer.label)」").font(.caption.bold())
-                                Text("还剩 \(FamilyTimerStore.formatDuration(timer.remainingSeconds(at: Date())))")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                Spacer()
-                                Button("取消", role: .destructive) {
-                                    Task {
-                                        _ = try? await controller.familyTimerStore.cancel(labelOrID: timer.id)
-                                        await reloadFamilyUtilities()
-                                    }
-                                }.controlSize(.mini)
-                            }
-                        }
-                    }
-                }
-
-                Divider()
-
-                // 2. Shopping List & Memos
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Text("家庭清单与备忘录").font(.callout.bold())
-                        Picker("列表", selection: $selectedFamilyList) {
-                            ForEach(familyLists.isEmpty ? FamilyListStore.builtinListNames : familyLists, id: \.self) { name in
-                                Text(name).tag(name)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 110)
-                        .onChange(of: selectedFamilyList) {
-                            Task { await reloadFamilyUtilities() }
-                        }
-                        Spacer()
-                        if familyListItems.contains(where: \.completed) {
-                            Button("清理已完成") {
-                                Task {
-                                    _ = try? await controller.familyListStore.clearCompleted(listName: selectedFamilyList)
-                                    await reloadFamilyUtilities()
-                                }
-                            }.controlSize(.mini)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        TextField("添加条目（支持顿号/逗号/和分隔，如 牛奶、鸡蛋和纸巾）", text: $newListItemText)
-                            .textFieldStyle(.roundedBorder)
-                        Button("添加") {
-                            let text = newListItemText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !text.isEmpty else { return }
-                            Task {
-                                _ = try? await controller.familyListStore.addItems(text, listName: selectedFamilyList)
-                                newListItemText = ""
-                                await reloadFamilyUtilities()
-                            }
-                        }.controlSize(.small)
-                            .disabled(newListItemText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-
-                    if familyListItems.isEmpty {
-                        Text("「\(selectedFamilyList)」目前是空的。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        ForEach(familyListItems.prefix(25)) { item in
-                            HStack(spacing: 8) {
-                                Button {
-                                    Task {
-                                        _ = try? await controller.familyListStore.toggleCompleted(id: item.id)
-                                        await reloadFamilyUtilities()
-                                    }
-                                } label: {
-                                    Image(systemName: item.completed ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(item.completed ? Color.green : Color.secondary)
-                                }.buttonStyle(.borderless)
-                                Text(item.title)
-                                    .font(.caption)
-                                    .strikethrough(item.completed)
-                                    .foregroundStyle(item.completed ? Color.secondary : Color.primary)
-                                Spacer()
-                                Button(role: .destructive) {
-                                    Task {
-                                        _ = try? await controller.familyListStore.remove(itemNameOrID: item.id, listName: item.listName)
-                                        await reloadFamilyUtilities()
-                                    }
-                                } label: {
-                                    Image(systemName: "trash")
-                                }.buttonStyle(.borderless)
-                            }
-                        }
-                    }
-                }
-
-                Divider()
-
-                // 3. Configurable Compound Scenes
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("复合情景预设（\(familyScenes.count)）").font(.callout.bold())
-                    Text("所有情景动作均经过统一执行策略与设备核验，高危步骤自动要求二次确认。")
-                        .font(.caption2).foregroundStyle(.secondary)
-
-                    ForEach(familyScenes) { scene in
-                        HStack(alignment: .top, spacing: 8) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("「\(scene.name)」")
-                                    .font(.caption.bold())
-                                Text(scene.actions.isEmpty
-                                     ? "骨架模板（待配置动作）· 触发词：\(scene.triggers.joined(separator: " / "))"
-                                     : scene.actions.map(\.displaySummary).joined(separator: " → "))
-                                    .font(.caption2).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer()
-                            Button("删除", role: .destructive) {
-                                Task {
-                                    _ = try? await controller.familySceneStore.remove(idOrName: scene.id)
-                                    await reloadFamilyUtilities()
-                                }
-                            }.controlSize(.mini)
-                        }
-                    }
-
-                    Divider()
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("新增 / 覆盖情景").font(.caption.bold())
-                        HStack(spacing: 6) {
-                            TextField("情景名（如 看电影、晚安）", text: $newSceneName)
-                                .textFieldStyle(.roundedBorder)
-                            TextField("语音触发词（逗号分隔，可选）", text: $newSceneTriggers)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                        HStack(spacing: 6) {
-                            Picker("动作", selection: $newSceneActionKind) {
-                                Text("关灯/开关").tag("home_off")
-                                Text("开灯/开关").tag("home_on")
-                                Text("调亮度").tag("home_brightness")
-                                Text("暂停播放").tag("media_pause")
-                                Text("设音量").tag("media_volume")
-                                Text("设提醒(秒)").tag("timer")
-                                Text("打开应用").tag("mac_open_app")
-                            }.labelsHidden().frame(width: 108)
-                            TextField("设备名 / 提醒标签 / 应用名", text: $newSceneActionTarget)
-                                .textFieldStyle(.roundedBorder)
-                            TextField("数值", text: $newSceneActionValue)
-                                .textFieldStyle(.roundedBorder).frame(width: 58)
-                            Button("加一步") { addDraftSceneAction() }.controlSize(.small)
-                        }
-                        if !draftSceneActions.isEmpty {
-                            Text("已编排步骤：\(draftSceneActions.map(\.displaySummary).joined(separator: " → "))")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            if !draftSceneActions.isEmpty {
-                                Button("清空步骤") { draftSceneActions = [] }.controlSize(.mini)
-                            }
-                            Spacer()
-                            Button("保存情景") { saveNewFamilyScene() }
-                                .controlSize(.small)
-                                .disabled(newSceneName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                    }
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var visionSettingsSection: some View {
-        GroupBox("视觉模型与数据去向（拍照识图 / 屏幕排障）") {
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("启用本地视觉模型（OpenAI 兼容多模态）", isOn: $localVisionEnabled)
-                HStack(spacing: 8) {
-                    TextField(LocalVisionSettings.defaultAddress, text: $localVisionAddress)
-                        .textFieldStyle(.roundedBorder)
-                    TextField(LocalVisionSettings.defaultModel, text: $localVisionModel)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 170)
-                }
-                .disabled(!localVisionEnabled)
-
-                if dataPolicy != .local {
-                    Toggle("混合 / 实时模式下优先使用本地视觉（避免图片上云）", isOn: $localVisionPreferLocal)
-                        .font(.caption)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("• 推荐本机 Ollama 地址 \(LocalVisionSettings.defaultAddress)，模型 \(LocalVisionSettings.defaultModel)。")
-                    Text("• 本地 Local 策略下严禁向任何公网地址发送图片；若未开启本地视觉，会返回温和中文提示。")
-                    Text("• 混合 / 实时策略下，若已开启上方「允许云端识别所选应用窗口」，可按偏好在本地视觉与云端视觉之间路由。")
-                    Text("• 每次识图仅记录路由与去向到审计台账，严禁将图片 base64 原文写入日志；儿童 / 访客禁止触发 Mac 截屏。")
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-
-                HStack {
-                    Spacer()
-                    Button("保存视觉设置") { saveVisionSettingsOnly() }.controlSize(.small)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var wakeWordSection: some View {
-        let engineState = controller.wakeWordEngine.state()
-        let statusLabel = wakeWordEnabled ? engineState.badgeLabel : "已关闭（默认不开启麦克风）"
-        let statusColor: Color = !wakeWordEnabled ? .secondary : (engineState == .suppressed ? .orange : .green)
-        return GroupBox("客厅离线唤醒与卫星麦") {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Toggle("启用客厅远场离线唤醒词", isOn: $wakeWordEnabled)
-                    Spacer()
-                    Text(statusLabel)
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(statusColor.opacity(0.14), in: Capsule())
-                        .foregroundStyle(statusColor)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("自定义唤醒词（逗号或顿号分隔）").font(.caption.bold())
-                    TextField("嘿 Jarvis, 你好 Jarvis, 小贾, 贾维斯", text: $wakeWordsText)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("• 100% 本机离线检测，零云端上传。")
-                    Text("• 默认关闭远场监听，启动时绝不私自开启麦克风；内置 16kHz 能量 VAD 与同音容错。")
-                    Text("• 助手播报语音期间及播报结束后冷却窗口内自动丢弃麦克风输入，杜绝自唤醒。")
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-
-                HStack {
-                    Spacer()
-                    Button("保存唤醒词设置") { saveWakeWordSettingsOnly() }.controlSize(.small)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var localServicesOpsSection: some View {
-        GroupBox("7×24 本地三服务运维（LLM / ASR / TTS）") {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(controller.servicesSnapshot?.summaryLabel ?? "尚未检查本地三服务状态")
-                        .font(.callout.bold())
-                    Spacer()
-                    Button("一键重检") {
-                        Task { await controller.inspectLocalServices() }
-                    }
-                    .controlSize(.small)
-                    .disabled(controller.inspectingServices)
-                }
-                if let snap = controller.servicesSnapshot {
-                    Text("最近巡检：\(snap.checkedAt.formatted(date: .omitted, time: .standard))")
-                        .font(.caption2).foregroundStyle(.secondary)
-                    ForEach(snap.records) { rec in
-                        HStack(alignment: .top, spacing: 8) {
-                            Text(rec.service.shortName)
-                                .font(.caption2.bold())
-                                .frame(width: 34, alignment: .leading)
-                            Text(rec.state.label)
-                                .font(.caption2.bold())
-                                .foregroundStyle(rec.state == .healthy ? Color.green : (rec.state == .disabled ? Color.secondary : Color.orange))
-                                .frame(width: 42, alignment: .leading)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(rec.detail).font(.caption).foregroundStyle(.secondary)
-                                if let hint = rec.recoveryHint {
-                                    Text(hint).font(.caption2).foregroundStyle(.orange)
-                                }
-                            }
-                        }
-                    }
-                    if let guidance = snap.degradedGuidance {
-                        Text(guidance).font(.caption).foregroundStyle(.orange)
-                    }
-                } else {
-                    Text("支持将本机 llama-server、whisper-server 与 Kokoro-FastAPI 通过 launchd 注册为开机自启与崩溃自拉起服务（强制绑定 127.0.0.1）。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var familyMembersSection: some View {
-        GroupBox("家庭成员与权限（多台 iPhone 共享中枢）") {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("为家里不同成员设置角色与记忆作用域。儿童 / 访客默认仅允许只读状态查询、问答、基础媒体、普通计时器与查看清单；敏感写操作、Mac 控制与清空记忆会被温和拦截。")
-                    .font(.caption).foregroundStyle(.secondary)
-
-                if familyMembers.isEmpty {
-                    Text("尚未添加成员，默认以家长 / 主人身份运行。")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(familyMembers) { member in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 8) {
-                                    Text(member.name).font(.callout.bold())
-                                    if controller.activeMember?.id == member.id {
-                                        Text("当前使用中")
-                                            .font(.caption2.bold())
-                                            .padding(.horizontal, 6).padding(.vertical, 1)
-                                            .background(Color.green.opacity(0.15), in: Capsule())
-                                            .foregroundStyle(.green)
-                                    }
-                                    Picker("角色", selection: Binding(
-                                        get: { member.role },
-                                        set: { nextRole in
-                                            Task {
-                                                if let updated = try? await controller.familyMemberStore.updateRole(id: member.id, role: nextRole) {
-                                                    if controller.activeMember?.id == updated.id {
-                                                        controller.setActiveMember(updated)
-                                                    }
-                                                    await reloadFamilyMembers()
-                                                }
-                                            }
-                                        }
-                                    )) {
-                                        ForEach(FamilyRole.allCases, id: \.self) { role in
-                                            Text(role.label).tag(role)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .frame(width: 112)
-                                    Spacer()
-                                    if controller.activeMember?.id != member.id {
-                                        Button("设为当前") {
-                                            controller.setActiveMember(member)
-                                            memberName = member.name
-                                            summary = "已切换当前成员为「\(member.name)」（\(member.role.shortLabel)）"
-                                        }.controlSize(.mini)
-                                    }
-                                    Button("删除", role: .destructive) {
-                                        Task {
-                                            _ = try? await controller.familyMemberStore.remove(id: member.id)
-                                            if controller.activeMember?.id == member.id {
-                                                controller.setActiveMember(nil)
-                                            }
-                                            await reloadFamilyMembers()
-                                        }
-                                    }.controlSize(.mini)
-                                }
-                                HStack(spacing: 8) {
-                                    Text("记忆作用域：\(member.effectiveMemoryScope().label)")
-                                        .font(.caption2).foregroundStyle(.secondary)
-                                    if let dev = member.deviceIdentifier {
-                                        Text("设备：\(dev)")
-                                            .font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                }
-                                if let pairing = controller.pairing {
-                                    let payload = FamilyPairingPayload.make(pairing: pairing, member: member)
-                                    Text("扫码配对载荷：\(payload.summaryLine)")
-                                        .font(.caption2).foregroundStyle(.secondary)
-                                }
-                            }
-                            if member.id != familyMembers.last?.id {
-                                Divider()
-                            }
-                        }
-                    }
-                }
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("新增家庭成员").font(.caption.bold())
-                    HStack(spacing: 6) {
-                        TextField("成员名称（如 爸爸、小朋友）", text: $newFamilyMemberName)
-                            .textFieldStyle(.roundedBorder)
-                        Picker("角色", selection: $newFamilyMemberRole) {
-                            ForEach(FamilyRole.allCases, id: \.self) { role in
-                                Text(role.label).tag(role)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 112)
-                    }
-                    HStack(spacing: 6) {
-                        TextField("关联 iPhone 标识（可选）", text: $newFamilyMemberDevice)
-                            .textFieldStyle(.roundedBorder)
-                        TextField("记忆作用域（默认成员名，或 家庭）", text: $newFamilyMemberScope)
-                            .textFieldStyle(.roundedBorder)
-                        Button("添加") { addFamilyMember() }
-                            .controlSize(.small)
-                            .disabled(newFamilyMemberName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    Text("安全承诺：成员扫码配对载荷仅含局域网/Tailnet 中枢地址与成员身份，严禁携带任何云端 API Key。")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var auditLogSection: some View {
-        GroupBox("数据与动作审计台账（本地有界 · 自动脱敏）") {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label(auditStats.headline, systemImage: auditStats.cloudOutboundCount == 0 ? "checkmark.shield.fill" : "exclamationmark.shield")
-                        .font(.callout.bold())
-                        .foregroundStyle(auditStats.cloudOutboundCount == 0 ? Color.green : Color.orange)
-                    Spacer()
-                    Button("刷新") {
-                        Task { await reloadAuditLogs() }
-                    }.controlSize(.mini)
-                    if auditStats.total > 0 {
-                        Button("清空日志", role: .destructive) {
-                            showClearAuditConfirm = true
-                        }.controlSize(.mini)
-                    }
-                }
-
-                Picker("筛选", selection: $auditFilter) {
-                    ForEach(AuditFilter.allCases, id: \.self) { f in
-                        Text(f.label).tag(f)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: auditFilter) {
-                    Task { await reloadAuditLogs() }
-                }
-
-                if auditEntries.isEmpty {
-                    Text("当前筛选条件下暂无交互审计记录。")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .padding(.vertical, 4)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(auditEntries.prefix(25)) { item in
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(item.timestamp.formatted(date: .omitted, time: .standard))
-                                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                                    Text("\(item.memberName) · \(item.source.label)")
-                                        .font(.caption2.bold())
-                                    Text(item.route.label)
-                                        .font(.caption2)
-                                        .padding(.horizontal, 5).padding(.vertical, 1)
-                                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                                    Text(item.outbound.label)
-                                        .font(.caption2)
-                                        .foregroundStyle(item.outbound == .cloud ? Color.orange : Color.green)
-                                    Spacer()
-                                    Text("\(item.latencyMs) ms")
-                                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                                }
-                                Text(item.summary)
-                                    .font(.caption)
-                                    .lineLimit(2)
-                                if !item.actionsExecuted.isEmpty {
-                                    Text("执行：\(item.actionsExecuted.joined(separator: " / ")) · \(item.verified ? "已核验" : "告警")")
-                                        .font(.caption2).foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
-                            }
-                            if item.id != auditEntries.prefix(25).last?.id {
-                                Divider()
-                            }
-                        }
-                    }
-                }
-
-                Text("最多保留最近 \(AuditLogStore.defaultMaxEntries) 条交互记录，自动抹除 sk-/Bearer/token 等敏感凭证，零公网外传。")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-        }
-    }
-
-    private var setupGuideReport: SetupGuide.Report {
-        let activeRole = familyMembers.first?.role ?? .owner
-        let haAddress = defaults.string(forKey: "jarvis.home.address")
-            ?? defaults.string(forKey: "home.address")
-            ?? ""
-        let haDevices = controller.catalog?.devices.count ?? 0
-        let snapshot = SetupGuide.Snapshot(
-            dataPolicy: dataPolicy,
-            allowLAN: allowLAN,
-            compatibleEnabled: mode == .compatible,
-            compatibleAddress: compatible.address,
-            compatibleModel: compatible.model,
-            cloudModelLabel: mode == .cloud ? model.label : nil,
-            localASREnabled: asrDraft.mode == .externalOpenAICompatible,
-            localASRAddress: asrDraft.address,
-            localTTSEnabled: ttsDraft.mode == .externalOpenAICompatible,
-            localTTSAddress: ttsDraft.address,
-            realtimeEnabled: realtimeEnabled,
-            homeAssistantAddress: haAddress,
-            homeDeviceCount: haDevices,
-            assistantName: personaAssistantName,
-            memberCount: familyMembers.count,
-            activeMemberRole: activeRole,
-            libraryRootCount: libraryRoots.count,
-            localVisionEnabled: localVisionEnabled,
-            wakeWordEnabled: wakeWordEnabled
-        )
-        return SetupGuide.evaluate(snapshot)
-    }
-
-    private var setupGuideSection: some View {
-        let report = setupGuideReport
-        return GroupBox("首次上手向导 / 环境体检") {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(report.summaryText)
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text("只读配置评估")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("下一步建议：\(report.nextStepTitle)")
-                        .font(.caption.weight(.semibold))
-                    Text(report.nextStepDetail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-
-                ForEach(report.checks) { item in
-                    HStack(alignment: .top, spacing: 8) {
-                        Text(item.status.badge)
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                item.status == .ready
-                                    ? Color.green.opacity(0.16)
-                                    : (item.status == .attention ? Color.orange.opacity(0.18) : Color.secondary.opacity(0.14)),
-                                in: Capsule()
-                            )
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(item.title)：\(item.summary)")
-                                .font(.caption)
-                            if let hint = item.actionHint {
-                                Text(hint)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-
-                Text("提示：如需检查本机端口（11434/11435/8080/8880）与应用签名状态，可在终端运行 Scripts/doctor.sh（纯只读、零副作用）。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(4)
-        }
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("家庭助手 · 大脑设置").font(.title2.bold())
-
-                setupGuideSection
-
-                dataPolicySection
-
-                Picker("大脑模式", selection: $mode) {
-                    ForEach(Mode.allCases, id: \.self) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: mode) {
-                    key = ""
-                    compatible.key = ""
-                    summary = ""
-                }
-
-                if mode == .compatible {
-                    compatibleSection
-                } else {
-                    cloudSection
-                }
-
-                localSpeechSection
-
-                visionSettingsSection
-
-                wakeWordSection
-
-                localServicesOpsSection
-
-                personaSection
-
-                familyMembersSection
-
-                memoryGovernanceSection
-
-                familyUtilitySection
-
-                librarySearchSection
-
-                auditLogSection
-
-                DisclosureGroup("本机知识库安全挂载（Markdown / Obsidian，默认关闭）") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Toggle("启用本机知识库工具（vault_notes）", isOn: $vaultEnabled)
-                        HStack {
-                            TextField("本地知识库根目录（如 Obsidian Vault 路径）", text: $vaultRootPath)
-                                .textFieldStyle(.roundedBorder)
-                            Button("选择目录…") { chooseVaultFolder() }
-                        }.disabled(!vaultEnabled)
-                        TextField("允许只读检索的相对子目录（逗号分隔，留空=拒绝全部读取）", text: $vaultReadSubdirs)
-                            .textFieldStyle(.roundedBorder).disabled(!vaultEnabled)
-                        TextField("允许追加速记的收件箱子目录（可选，留空=只读）", text: $vaultInboxSubdir)
-                            .textFieldStyle(.roundedBorder).disabled(!vaultEnabled)
-                        Text("安全约束：严格校验白名单与路径穿越，自动硬拦截 .git/.obsidian/密钥文件及标记 encrypted-body 或 jarvis_ignore: true 的笔记。")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Button("立即应用知识库配置") { saveExtensions(); summary = "已保存本机知识库配置" }
-                            .controlSize(.small)
-                    }.padding(.top, 6)
-                }
-
-                DisclosureGroup("外部 MCP 工具服务（可选，\(mcpServers.filter(\.enabled).count) 个已启用）") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach($mcpServers) { $srv in
-                            HStack(spacing: 8) {
-                                Toggle("", isOn: $srv.enabled).labelsHidden()
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(srv.name).font(.callout.bold())
-                                    Text(srv.readOnlyOnly ? "仅只读工具" : "允许写操作")
-                                        .font(.caption2).foregroundStyle(srv.readOnlyOnly ? Color.secondary : Color.orange)
-                                }
-                                Spacer()
-                                Toggle("只读保护", isOn: $srv.readOnlyOnly).toggleStyle(.checkbox).controlSize(.small)
-                                Button(role: .destructive) {
-                                    mcpServers.removeAll { $0.id == srv.id }
-                                    saveExtensions()
-                                } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
-                            }
-                        }
-                        Divider()
-                        HStack(spacing: 6) {
-                            TextField("服务名", text: $newMCPName).textFieldStyle(.roundedBorder).frame(width: 96)
-                            Picker("", selection: $newMCPMode) {
-                                Text("HTTP").tag(0)
-                                Text("stdio").tag(1)
-                            }.labelsHidden().frame(width: 74)
-                            TextField(newMCPMode == 0 ? "https://..." : "命令与参数", text: $newMCPEndpoint)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                        HStack(spacing: 8) {
-                            TextField("工具白名单（逗号分隔，留空=全部）", text: $newMCPAllowTools)
-                                .textFieldStyle(.roundedBorder)
-                            Toggle("仅只读", isOn: $newMCPReadOnly).toggleStyle(.checkbox).controlSize(.small)
-                            Button("添加") { addMCPServer() }.controlSize(.small)
-                        }
-                        Button("保存 MCP 更改") { saveExtensions(); summary = "已保存 MCP 服务配置" }
-                            .controlSize(.small)
-                    }.padding(.top, 6)
-                }
-
-                if mode == .cloud {
-                    GroupBox("本机今日用量 · 按标准价估算") {
-                        VStack(alignment:.leading,spacing:5) {
-                            ForEach(RealtimeModel.allCases, id: \.self) { item in
-                                Text(item.label + "   " + UsageMeter.shared.usage(item).summary)
-                            }
-                            ForEach(CloudModel.allCases,id: \.self) { item in
-                                Text(item.label + "   " + UsageMeter.shared.usage(item).summary)
-                            }
-                            if !UsageMeter.shared.last.isEmpty {
-                                Text(UsageMeter.shared.last).foregroundStyle(.secondary)
-                            }
-                            HStack {
-                                Text("每日 Token 上限")
-                                TextField("Gemini",value:$geminiLimit,format:.number).labelsHidden().frame(width:84).accessibilityLabel("Gemini")
-                                Text("Gemini")
-                                TextField("OpenAI",value:$openAILimit,format:.number).labelsHidden().frame(width:84).accessibilityLabel("OpenAI")
-                                Text("OpenAI")
-                            }
-                            Text("0 不限。OpenAI 限额统一覆盖文字、视觉与 Realtime 实时语音。").foregroundStyle(.secondary)
-                        }.font(.caption).frame(maxWidth:.infinity,alignment:.leading)
-                    }
-                }
-                if !summary.isEmpty { Text(summary).textSelection(.enabled) }
-                HStack {
-                    Button("使用本地模式") { useLocalMode() }.disabled(controller.busy)
-                    if mode == .compatible {
-                        Button("试连兼容服务") { probeCompatible() }
-                    } else {
-                        Button("试连文字与视觉") {
-                            testing = true
-                            Task {
-                                defer { testing = false }
-                                do {
-                                    guard dataPolicy.allowsCloudModels else {
-                                        throw Problem.message("当前为本地数据策略（Local），禁止向云端模型发起试连请求")
-                                    }
-                                    let brain = try load()
-                                    summary = "正在测试三条模拟口令，不执行动作…"
-                                    summary = try await brain.checkTools()
-                                    if vision {
-                                        do { summary += "\n" + (try await BrainSettings.checkVision(brain)) }
-                                        catch { summary += "\n视觉试连失败 · " + error.localizedDescription }
-                                    }
-                                } catch { summary = error.localizedDescription }
-                            }
-                        }.disabled(!dataPolicy.allowsCloudModels)
-                    }
-                    Spacer()
-                    Button("取消") { dismiss() }
-                    Button("保存并启用") {
-                        if mode == .compatible { applyCompatible() }
-                        else { applyCloud() }
-                    }.buttonStyle(.borderedProminent).disabled(controller.busy)
-                }
-            }.padding(24)
-        }.frame(width: 580, height: 640).disabled(testing)
-        .interactiveDismissDisabled(testing)
-        .onAppear {
-            libraryRoots = controller.librarySearchRoots
-            guard defaults === UserDefaults.standard else { return }
-            memberName = controller.memberName
-            let vaultCfg = KnowledgeVaultConfig.load()
-            vaultEnabled = vaultCfg.enabled
-            vaultRootPath = vaultCfg.rootPath
-            vaultReadSubdirs = vaultCfg.allowedReadSubdirs.joined(separator: ", ")
-            vaultInboxSubdir = vaultCfg.inboxSubdir
-            mcpServers = MCPServerConfig.loadAll()
-            Task {
-                await reloadMemories()
-                await reloadFamilyUtilities()
-                await reloadFamilyMembers()
-                await reloadAuditLogs()
-            }
-        }
-        .alert("确认清空全部记忆？", isPresented: $showClearMemoryConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("清空全部", role: .destructive) {
-                Task {
-                    try? await controller.memoryStore.clearAll()
-                    await controller.realtimeHub.reloadExtensionContext()
-                    await reloadMemories()
-                    editingMemoryID = nil
-                    summary = "已清空本机全部长期记忆"
-                }
-            }
-        } message: {
-            Text("此操作会删除本机保存的所有家庭与个人长期记忆，且无法恢复。")
-        }
-        .alert("确认清空审计日志？", isPresented: $showClearAuditConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("清空日志", role: .destructive) {
-                Task {
-                    try? await controller.auditLogStore.clearAll()
-                    await reloadAuditLogs()
-                    summary = "已清空本机审计台账"
-                }
-            }
-        } message: {
-            Text("此操作会清除本机保存的交互与动作审计记录，且无法恢复。")
-        }
     }
 }

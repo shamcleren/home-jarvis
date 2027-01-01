@@ -627,18 +627,21 @@ public enum ExecutionPolicy {
         }
 
         // 3c. Conversational assistant configuration (`assistant_config`):
-        //     Strictly enforce role-based guardrails: `child` and `guest` are always denied;
-        //     `set_policy` and `manage_member` require `.owner`.
+        //     Strictly enforce role-based guardrails: `get_summary` is read-only & sanitized;
+        //     all mutations deny `child` and `guest`; `set_policy` and `manage_member` require `.owner`.
         if steps.allSatisfy({ $0.action.isAssistantConfig }) {
             guard steps.count == 1, let only = steps.first,
                   let payload = try? AssistantConfigPayload.decode(from: only.text) else {
                 return .deny(message: "修改助手配置请一次说清楚一项。")
             }
+            if payload.action.isReadOnly {
+                return .allow(risk: .readOnly, resolvedHome: [])
+            }
             if memberRole.isRestricted {
                 return .deny(message: FamilyRole.restrictedActionPrompt)
             }
             if payload.action.requiresOwnerRole && memberRole != .owner {
-                return .deny(message: "安全策略、唤醒配置和成员权限只有家长主人可以修改哦。")
+                return .deny(message: "运行模式、安全策略、唤醒配置和成员权限只有家长主人可以修改哦。")
             }
             return .allow(risk: .lowRisk, resolvedHome: [])
         }

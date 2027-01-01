@@ -46,6 +46,104 @@ enum PalettePlacement {
             y: min(max(savedOrigin.y, display.minY + 8), max(display.minY + 8, display.maxY - size.height - 8))
         )
     }
+
+    /// Snaps a dragged mini dock to the nearest horizontal screen edge while preserving vertical position within safe bounds.
+    static func snapToEdge(
+        origin: CGPoint,
+        size: CGSize,
+        in visibleFrame: CGRect,
+        inset: CGFloat = 12
+    ) -> CGPoint {
+        let minX = visibleFrame.minX + inset
+        let maxX = max(minX, visibleFrame.maxX - size.width - inset)
+        let minY = visibleFrame.minY + inset
+        let maxY = max(minY, visibleFrame.maxY - size.height - inset)
+        let midX = origin.x + size.width / 2
+        let snappedX = (midX - visibleFrame.minX) < (visibleFrame.maxX - midX) ? minX : maxX
+        let clampedY = min(max(origin.y, minY), maxY)
+        return CGPoint(x: snappedX, y: clampedY)
+    }
+
+    static let miniDockOriginXKey = "jarvis.miniDock.originX"
+    static let miniDockOriginYKey = "jarvis.miniDock.originY"
+
+    static func savedMiniDockOrigin(in defaults: UserDefaults = .standard) -> CGPoint? {
+        guard defaults.object(forKey: miniDockOriginXKey) != nil,
+              defaults.object(forKey: miniDockOriginYKey) != nil else {
+            return nil
+        }
+        let x = defaults.double(forKey: miniDockOriginXKey)
+        let y = defaults.double(forKey: miniDockOriginYKey)
+        guard x.isFinite, y.isFinite else { return nil }
+        return CGPoint(x: x, y: y)
+    }
+
+    static func saveMiniDockOrigin(_ origin: CGPoint?, to defaults: UserDefaults = .standard) {
+        guard let origin, origin.x.isFinite, origin.y.isFinite else {
+            defaults.removeObject(forKey: miniDockOriginXKey)
+            defaults.removeObject(forKey: miniDockOriginYKey)
+            return
+        }
+        defaults.set(Double(origin.x), forKey: miniDockOriginXKey)
+        defaults.set(Double(origin.y), forKey: miniDockOriginYKey)
+    }
+}
+
+/// Visual state model for the compact icon-only floating Mini Dock.
+enum MiniDockVisualState: Equatable, Sendable {
+    enum AttentionReason: Equatable, Sendable {
+        case pendingConfirmation
+        case offlineOrIssue
+    }
+
+    case ready
+    case listening
+    case thinking
+    case speaking
+    case attention(AttentionReason)
+
+    /// Compact icon core diameter (pt), strictly within 32-38 pt with zero truncated text.
+    static let iconDiameter: CGFloat = 36
+    /// Outer transparent panel canvas to preserve soft halo and hover scale without clipping.
+    static let panelSize = CGSize(width: 48, height: 48)
+
+    static func resolve(
+        isListening: Bool,
+        isThinking: Bool,
+        isSpeaking: Bool,
+        hasPendingConfirmation: Bool,
+        hasServiceIssue: Bool,
+        isOnline: Bool
+    ) -> MiniDockVisualState {
+        if hasPendingConfirmation { return .attention(.pendingConfirmation) }
+        if isListening { return .listening }
+        if isSpeaking { return .speaking }
+        if isThinking { return .thinking }
+        if hasServiceIssue || !isOnline { return .attention(.offlineOrIssue) }
+        return .ready
+    }
+
+    var statusTitle: String {
+        switch self {
+        case .ready: "Jarvis · 就绪"
+        case .listening: "Jarvis · 聆听中"
+        case .thinking: "Jarvis · 思考执行中"
+        case .speaking: "Jarvis · 播报中"
+        case .attention(.pendingConfirmation): "Jarvis · 待确认操作"
+        case .attention(.offlineOrIssue): "Jarvis · 服务待检查"
+        }
+    }
+
+    var tooltip: String {
+        "\(statusTitle)\n点击展开 · 右键菜单 · 拖拽停靠"
+    }
+
+    var showsAnimatedMotion: Bool {
+        switch self {
+        case .listening, .thinking, .speaking: true
+        case .ready, .attention: false
+        }
+    }
 }
 
 struct PaletteNotice: Identifiable, Equatable {
@@ -192,7 +290,7 @@ final class PalettePanel: NSPanel {
 /// - Optional "Pin" mode docks as a tiny top-right status pill that auto-hides during fullscreen or screen inspection.
 @MainActor final class Companion: NSObject, NSWindowDelegate {
     private static let expandedSize = NSSize(width: 520, height: 64)
-    private static let pillSize = NSSize(width: 108, height: 34)
+    private static let dockSize = MiniDockVisualState.panelSize
     private static let toastWidth: CGFloat = 340
 
     private let vm: QuickPaletteModel
@@ -203,6 +301,7 @@ final class PalettePanel: NSPanel {
     private var movieTask: Task<Void, Never>?
     private var observationTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
+    private var isDraggingDock = false
 
     init(_ controller: Controller) {
         vm = QuickPaletteModel(controller)
@@ -319,11 +418,62 @@ final class PalettePanel: NSPanel {
         }
     }
 
-    private func showPill() {
+    private func showPill(forceReposition: Bool = false) {
+        guard let pill = pillPanel, !isDraggingDock else { return }
+        if forceReposition || !pill.isVisible {
+            let origin = resolvedDockOrigin()
+            pill.setFrame(NSRect(origin: origin, size: Self.dockSize), display: true)
+            pill.orderFrontRegardless()
+        }
+    }
+
+    private func resolvedDockOrigin() -> CGPoint {
+        let visible = activeVisibleFrame()
+        let displays = NSScreen.screens.map(\.visibleFrame)
+        let saved = PalettePlacement.savedMiniDockOrigin()
+        return PalettePlacement.clampedOrigin(
+            for: saved,
+            size: Self.dockSize,
+            primary: visible,
+            displays: displays.isEmpty ? [visible] : displays
+        )
+    }
+
+    private func moveDock(to origin: CGPoint) {
+        isDraggingDock = true
+        pillPanel?.setFrameOrigin(origin)
+    }
+
+    private func finishDockDrag() {
+        defer { isDraggingDock = false }
         guard let pill = pillPanel else { return }
-        let frame = NSRect(origin: PalettePlacement.topRightOrigin(size: Self.pillSize, in: activeVisibleFrame()), size: Self.pillSize)
-        pill.setFrame(frame, display: true)
-        pill.orderFrontRegardless()
+        let center = CGPoint(x: pill.frame.midX, y: pill.frame.midY)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? activeVisibleFrame()
+        let snapped = PalettePlacement.snapToEdge(origin: pill.frame.origin, size: pill.frame.size, in: visible)
+        PalettePlacement.saveMiniDockOrigin(snapped)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            pill.animator().setFrameOrigin(snapped)
+        }
+    }
+
+    private func resetDockOrigin() {
+        PalettePlacement.saveMiniDockOrigin(nil)
+        showPill(forceReposition: true)
+    }
+
+    private func switchDataPolicyFromDock(_ policy: DataPolicy) {
+        let phrase: String = switch policy {
+        case .local: "切到仅本地模式"
+        case .hybrid: "切到混合模式"
+        case .realtime: "切到实时语音模式"
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.vm.controller.applyConversationalConfig(phrase, source: .mac)
+        }
     }
 
     private func updateToast(_ notice: PaletteNotice?) {
@@ -333,7 +483,7 @@ final class PalettePanel: NSPanel {
         }
         guard let panel = toastPanel else { return }
         let visible = activeVisibleFrame()
-        let topOffset: CGFloat = vm.pinned ? 56 : 16
+        let topOffset: CGFloat = vm.pinned ? 68 : 16
         let view = NonBlockingToastView(notice: notice)
         let host = NSHostingView(rootView: view)
         host.wantsLayer = true
@@ -390,11 +540,23 @@ final class PalettePanel: NSPanel {
         input.contentView = inputHost
         inputPanel = input
 
-        // 2. Optional tiny top-right status pill (only visible when user pins it)
-        let pillRect = NSRect(origin: PalettePlacement.topRightOrigin(size: Self.pillSize, in: visible), size: Self.pillSize)
-        let pill = PalettePanel(contentRect: pillRect, ignoresMouse: false)
-        let pillHost = NSHostingView(rootView: CornerStatusPillView(vm: vm, expand: { [weak self] in self?.expandInput() }))
-        pillHost.frame = NSRect(origin: .zero, size: pillRect.size)
+        // 2. Compact icon-only floating Mini Dock (only visible when user pins it)
+        let dockRect = NSRect(origin: resolvedDockOrigin(), size: Self.dockSize)
+        let pill = PalettePanel(contentRect: dockRect, ignoresMouse: false)
+        let dockView = MiniDockOrbView(
+            vm: vm,
+            currentOrigin: { [weak pill] in pill?.frame.origin ?? .zero },
+            onDrag: { [weak self] origin in self?.moveDock(to: origin) },
+            onDragEnd: { [weak self] in self?.finishDockDrag() },
+            expand: { [weak self] in self?.expandInput() },
+            openConsole: { [weak self] in self?.vm.controller.showConsole?() },
+            openSettings: { [weak self] in self?.vm.controller.openSettings() },
+            switchPolicy: { [weak self] policy in self?.switchDataPolicyFromDock(policy) },
+            resetPosition: { [weak self] in self?.resetDockOrigin() },
+            unpin: { [weak self] in self?.setPinned(false) }
+        )
+        let pillHost = NSHostingView(rootView: dockView)
+        pillHost.frame = NSRect(origin: .zero, size: dockRect.size)
         pillHost.autoresizingMask = [.width, .height]
         pillHost.wantsLayer = true
         pillHost.layer?.backgroundColor = NSColor.clear.cgColor
@@ -411,8 +573,8 @@ final class PalettePanel: NSPanel {
         if let input = inputPanel, input.isVisible {
             input.setFrameOrigin(PalettePlacement.topCenterOrigin(size: input.frame.size, in: visible))
         }
-        if let pill = pillPanel, pill.isVisible {
-            pill.setFrameOrigin(PalettePlacement.topRightOrigin(size: pill.frame.size, in: visible))
+        if let pill = pillPanel, pill.isVisible, !isDraggingDock {
+            pill.setFrameOrigin(resolvedDockOrigin())
         }
     }
 
@@ -521,35 +683,246 @@ private struct QuickCommandBarView: View {
     }
 }
 
-private struct CornerStatusPillView: View {
+/// Compact icon-only smart floating orb (36x36 pt core inside a 48x48 pt transparent halo canvas).
+/// Communicates readiness, listening, thinking, speaking, and attention via refined vector motion—zero text truncation.
+struct MiniDockOrbView: View {
     @ObservedObject var vm: QuickPaletteModel
+    var currentOrigin: () -> CGPoint
+    var onDrag: (CGPoint) -> Void
+    var onDragEnd: () -> Void
     var expand: () -> Void
-    @State private var hovering = false
+    var openConsole: () -> Void
+    var openSettings: () -> Void
+    var switchPolicy: (DataPolicy) -> Void
+    var resetPosition: () -> Void
+    var unpin: () -> Void
 
-    private var dotColor: Color {
-        if vm.controller.realtimePhoneTurn { return .cyan }
-        if vm.controller.busy { return .blue }
-        return vm.liveEnabled ? .green : .orange
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+    @State private var dragStartMouse: CGPoint?
+    @State private var dragStartOrigin: CGPoint?
+    @State private var didDrag = false
+
+    private var visualState: MiniDockVisualState {
+        MiniDockVisualState.resolve(
+            isListening: vm.controller.microphone.recording || vm.controller.talk.listening || vm.controller.realtimePhoneTurn,
+            isThinking: vm.controller.busy,
+            isSpeaking: vm.isSpeaking || vm.controller.talk.speaking,
+            hasPendingConfirmation: vm.controller.pending != nil,
+            hasServiceIssue: vm.controller.servicesSnapshot?.hasIssue == true,
+            isOnline: vm.liveEnabled || vm.controller.compatibleBrain != nil || vm.controller.brain != nil
+        )
+    }
+
+    private var accentColor: Color {
+        switch visualState {
+        case .ready: Color(red: 0.36, green: 0.88, blue: 0.96)
+        case .listening: Color(red: 0.20, green: 0.92, blue: 0.88)
+        case .thinking: Color(red: 0.44, green: 0.64, blue: 1.00)
+        case .speaking: Color(red: 0.30, green: 0.94, blue: 0.72)
+        case .attention(.pendingConfirmation): Color(red: 0.98, green: 0.72, blue: 0.28)
+        case .attention(.offlineOrIssue): Color(red: 0.95, green: 0.48, blue: 0.38)
+        }
     }
 
     var body: some View {
-        Button(action: expand) {
-            HStack(spacing: 6) {
-                Circle().fill(dotColor).frame(width: 7, height: 7)
-                Text(vm.controller.busy ? "执行中" : "Jarvis")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.primary)
+        let state = visualState
+        let diameter = MiniDockVisualState.iconDiameter
+        let animate = !reduceMotion && state.showsAnimatedMotion
+
+        ZStack {
+            TimelineView(.animation(minimumInterval: 1 / 30, paused: !animate)) { frame in
+                let t = animate ? frame.date.timeIntervalSinceReferenceDate : 0.0
+                ZStack {
+                    // Ambient outer aura / pulse ring
+                    if state == .listening {
+                        let phase = t.truncatingRemainder(dividingBy: 1.35) / 1.35
+                        Circle()
+                            .stroke(accentColor.opacity((1 - phase) * 0.58), lineWidth: 1.6)
+                            .frame(width: diameter + phase * 11, height: diameter + phase * 11)
+                    } else if hovering || state != .ready {
+                        Circle()
+                            .fill(accentColor.opacity(hovering ? 0.22 : 0.16))
+                            .frame(width: diameter + 7, height: diameter + 7)
+                            .blur(radius: 3.5)
+                    }
+
+                    // Frosted dark glass orb body (36x36 pt)
+                    ZStack {
+                        Circle()
+                            .fill(.ultraThinMaterial)
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color(red: 0.11, green: 0.15, blue: 0.22).opacity(0.76),
+                                        Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.86)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        Circle()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(hovering ? 0.48 : 0.26),
+                                        accentColor.opacity(hovering ? 0.62 : 0.34)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: hovering ? 1.1 : 0.85
+                            )
+
+                        // Thinking orbital light arc
+                        if state == .thinking {
+                            Circle()
+                                .trim(from: 0.04, to: 0.42)
+                                .stroke(
+                                    AngularGradient(
+                                        colors: [.clear, accentColor.opacity(0.95), .white.opacity(0.85)],
+                                        center: .center
+                                    ),
+                                    style: StrokeStyle(lineWidth: 1.8, lineCap: .round)
+                                )
+                                .padding(2.2)
+                                .rotationEffect(.radians(t * 3.1))
+                        }
+
+                        // Central AI harmonic glyph (no text, razor sharp on Retina)
+                        glyphView(state: state, time: t)
+                    }
+                    .frame(width: diameter, height: diameter)
+                    .shadow(color: Color.black.opacity(hovering ? 0.34 : 0.22), radius: hovering ? 9 : 6, y: 3)
+
+                    // Subtle corner indicator badge only for pending confirmation / issue
+                    if case .attention(let reason) = state {
+                        Circle()
+                            .fill(reason == .pendingConfirmation ? Color.orange : Color(red: 0.95, green: 0.36, blue: 0.32))
+                            .frame(width: 7.5, height: 7.5)
+                            .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1.1))
+                            .offset(x: diameter * 0.34, y: -diameter * 0.34)
+                    }
+                }
             }
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(Capsule().fill(.ultraThinMaterial))
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8))
-            .opacity(hovering || vm.controller.busy ? 0.96 : 0.62)
         }
-        .buttonStyle(.plain)
+        .frame(width: MiniDockVisualState.panelSize.width, height: MiniDockVisualState.panelSize.height)
+        .scaleEffect(hovering ? 1.07 : 1.0)
+        .opacity(hovering || state != .ready ? 0.98 : 0.86)
+        .animation(.spring(response: 0.24, dampingFraction: 0.78), value: hovering)
+        .contentShape(Circle().inset(by: 4))
         .onHover { hovering = $0 }
-        .help("点击或按 ⌥ 空格 呼出 Jarvis 命令条")
-        .padding(4)
+        .help(state.tooltip)
+        .accessibilityLabel(state.statusTitle)
+        .accessibilityHint("点击展开快捷指令，右键打开菜单，拖拽可停靠屏幕边缘")
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    let mouse = NSEvent.mouseLocation
+                    if dragStartMouse == nil {
+                        dragStartMouse = mouse
+                        dragStartOrigin = currentOrigin()
+                        didDrag = false
+                    }
+                    guard let startMouse = dragStartMouse, let startOrigin = dragStartOrigin else { return }
+                    let dx = mouse.x - startMouse.x
+                    let dy = mouse.y - startMouse.y
+                    if !didDrag && hypot(dx, dy) >= 4 {
+                        didDrag = true
+                    }
+                    if didDrag {
+                        onDrag(CGPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+                    }
+                }
+                .onEnded { _ in
+                    let dragged = didDrag
+                    dragStartMouse = nil
+                    dragStartOrigin = nil
+                    didDrag = false
+                    if dragged {
+                        onDragEnd()
+                    } else {
+                        expand()
+                    }
+                }
+        )
+        .contextMenu {
+            Button("展开对话指令    ⌥ 空格", action: expand)
+            Button("打开主控制台", action: openConsole)
+            Button("打开设置", action: openSettings)
+            Divider()
+            Menu("运行模式") {
+                ForEach(DataPolicy.allCases, id: \.self) { policy in
+                    Button {
+                        switchPolicy(policy)
+                    } label: {
+                        let selected = vm.controller.dataPolicy == policy
+                        let label: String = switch policy {
+                        case .local: "仅本地"
+                        case .hybrid: "混合模式"
+                        case .realtime: "实时语音"
+                        }
+                        Text(selected ? "✓ \(label)" : label)
+                    }
+                }
+            }
+            Toggle("本机语音朗读", isOn: Binding(get: { vm.ttsEnabled }, set: { _ in vm.toggleTTS() }))
+            Toggle("底部字幕", isOn: Binding(get: { vm.captionsEnabled }, set: { _ in vm.toggleCaptions() }))
+            Divider()
+            Button("复位到右上角", action: resetPosition)
+            Button("隐藏微缩停靠", action: unpin)
+        }
+    }
+
+    @ViewBuilder
+    private func glyphView(state: MiniDockVisualState, time t: TimeInterval) -> some View {
+        switch state {
+        case .ready:
+            HStack(spacing: 2.6) {
+                Capsule().fill(accentColor.opacity(0.88)).frame(width: 2.3, height: 7.5)
+                Capsule().fill(Color.white.opacity(0.95)).frame(width: 2.5, height: 13.5)
+                Capsule().fill(accentColor.opacity(0.88)).frame(width: 2.3, height: 7.5)
+            }
+        case .listening:
+            HStack(spacing: 2.6) {
+                ForEach(0..<3, id: \.self) { idx in
+                    let phase = Double(idx) * 1.1
+                    let h = 7.0 + abs(sin(t * 6.5 + phase)) * (idx == 1 ? 10.5 : 6.5)
+                    Capsule()
+                        .fill(idx == 1 ? Color.white : accentColor)
+                        .frame(width: 2.5, height: h)
+                }
+            }
+        case .thinking:
+            let pulse = 0.75 + 0.25 * sin(t * 4.2)
+            ZStack {
+                Circle()
+                    .fill(accentColor.opacity(0.28 * pulse))
+                    .frame(width: 14, height: 14)
+                Image(systemName: "sparkle")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.95))
+                    .scaleEffect(0.92 + 0.12 * pulse)
+            }
+        case .speaking:
+            HStack(spacing: 2.1) {
+                ForEach(0..<5, id: \.self) { idx in
+                    let weight: [Double] = [0.55, 0.85, 1.0, 0.85, 0.55]
+                    let wave = 0.35 + 0.65 * abs(sin(t * 7.2 + Double(idx) * 0.9))
+                    let h = 4.5 + wave * 12.0 * weight[idx]
+                    Capsule()
+                        .fill(idx.isMultiple(of: 2) ? Color.white.opacity(0.95) : accentColor)
+                        .frame(width: 2.0, height: h)
+                }
+            }
+        case .attention:
+            HStack(spacing: 2.6) {
+                Capsule().fill(Color.white.opacity(0.55)).frame(width: 2.3, height: 6.5)
+                Capsule().fill(Color.white.opacity(0.75)).frame(width: 2.5, height: 11.5)
+                Capsule().fill(Color.white.opacity(0.55)).frame(width: 2.3, height: 6.5)
+            }
+        }
     }
 }
 

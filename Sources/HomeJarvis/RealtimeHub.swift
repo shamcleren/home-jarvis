@@ -553,6 +553,39 @@ final class RealtimeHub {
             list.append(mcp)
         }
 
+        if let configTool = try? RealtimeTool(
+            name: CompatibleBrain.assistantConfigToolName,
+            description: "查询当前助手配置摘要（不含密钥），或修改人设称呼/风格、运行模式（local/hybrid/realtime）、安全确认策略、语音音色、唤醒词、房间设备归属、家庭成员或情景。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": AssistantConfigAction.allCases.map(\.rawValue)
+                    ],
+                    "user_title": ["type": "string", "description": "对用户的称呼"],
+                    "assistant_name": ["type": "string", "description": "助手名字"],
+                    "style": ["type": "string", "description": "说话风格：warmFamily/butler/concise"],
+                    "data_policy": ["type": "string", "description": "运行模式：local/hybrid/realtime"],
+                    "allow_lan": ["type": "boolean", "description": "是否允许局域网服务"],
+                    "confirmation_mode": ["type": "string", "description": "确认模式：autonomous/high_risk_only/strict"],
+                    "wake_word_enabled": ["type": "boolean", "description": "离线唤醒词开关"],
+                    "wake_words": ["type": "array", "items": ["type": "string"]],
+                    "voice_preset": ["type": "string", "description": "语音音色预设（如晓晓、云希、系统语音）"],
+                    "tts_enabled": ["type": "boolean", "description": "本机朗读开关"],
+                    "room": ["type": "string", "description": "房间名"],
+                    "device_name": ["type": "string", "description": "设备别名"],
+                    "member_name": ["type": "string", "description": "家庭成员名称"],
+                    "role": ["type": "string", "description": "成员角色：owner/member/child/guest"],
+                    "routine_name": ["type": "string", "description": "情景名称"],
+                    "description": ["type": "string", "description": "情景动作描述"]
+                ] as [String: Any],
+                "required": ["action"]
+            ]
+        ) {
+            list.append(configTool)
+        }
+
         return list
     }
 
@@ -1093,6 +1126,8 @@ final class RealtimeHub {
             return startSlowDesktopTool(args: args, turnID: turnID)
         case "memory_manage":
             return await executeMemoryTool(args: args, turnID: turnID)
+        case CompatibleBrain.assistantConfigToolName:
+            return await executeAssistantConfigTool(args: args, turnID: turnID)
         case "vault_notes":
             return await executeVaultTool(args: args, turnID: turnID)
         case "mcp_tool":
@@ -1155,6 +1190,54 @@ final class RealtimeHub {
             }
         default:
             return Self.json(["ok": false, "error": "这个记忆操作暂时不支持"])
+        }
+    }
+
+    private func executeAssistantConfigTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢还没准备好"]) }
+        let rawAction = (args["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let action = AssistantConfigAction(rawValue: rawAction) else {
+            return Self.json(["ok": false, "error": "不支持的配置操作：\(rawAction)"])
+        }
+        let payload = AssistantConfigPayload(
+            action: action,
+            userTitle: args["user_title"] as? String,
+            assistantName: args["assistant_name"] as? String,
+            style: args["style"] as? String,
+            customTrait: args["custom_trait"] as? String,
+            memberName: args["member_name"] as? String,
+            role: args["role"] as? String,
+            bindCurrentDevice: args["bind_current_device"] as? Bool,
+            room: args["room"] as? String,
+            deviceName: args["device_name"] as? String,
+            deviceNames: args["device_names"] as? [String],
+            aliasMode: args["alias_mode"] as? String,
+            dataPolicy: args["data_policy"] as? String,
+            allowLAN: args["allow_lan"] as? Bool,
+            confirmationMode: args["confirmation_mode"] as? String,
+            wakeWordEnabled: args["wake_word_enabled"] as? Bool,
+            wakeWords: args["wake_words"] as? [String],
+            voicePreset: args["voice_preset"] as? String,
+            ttsEnabled: args["tts_enabled"] as? Bool,
+            routineName: args["routine_name"] as? String,
+            triggers: args["triggers"] as? [String],
+            description: args["description"] as? String
+        )
+        let utterance = turnUserTranscript[turnID] ?? action.label
+        do {
+            let result = try await controller.performAssistantConfig(
+                payload,
+                entry: .realtime,
+                sentence: utterance,
+                source: .iphone
+            )
+            emitToolStatus(turnID: turnID, label: result.auditAction, activity: .acting, completed: true)
+            return Self.json([
+                "ok": !result.denied,
+                "spoken": result.spoken
+            ])
+        } catch {
+            return Self.json(["ok": false, "error": error.localizedDescription])
         }
     }
 
