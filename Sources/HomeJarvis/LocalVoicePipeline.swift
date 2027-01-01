@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import JarvisCore
 import JarvisLink
+import OSLog
 
 /// Native Apple system TTS fallback that synthesizes text into 24 kHz mono signed 16-bit LE PCM chunks
 /// using `AVSpeechSynthesizer.write(_:toBufferCallback:)` without playing locally on the Mac speakers.
@@ -270,6 +271,20 @@ final class LocalVoicePipeline {
     /// Maximum inbound audio buffer: 30 s @ 24 kHz mono Int16 LE (48,000 bytes/s).
     static let maxInboundPCM24kBytes = 30 * 48_000
 
+    private static let latencyLogger = Logger(subsystem: "local.homejarvis", category: "voice-latency")
+
+    struct TurnMetrics: Equatable, Sendable {
+        let path: String
+        let asrMs: Int
+        let planMs: Int
+        let ttsTTFBMs: Int
+        let ttsTotalMs: Int
+        let e2eMs: Int
+        let canceled: Bool
+    }
+
+    private(set) var lastTurnMetrics: TurnMetrics?
+
     private weak var controller: Controller?
 
     private(set) var asrMode: LocalSpeechSettings.ASRMode = .appleOnDevice
@@ -492,7 +507,32 @@ final class LocalVoicePipeline {
         appleStreamingTask: Task<Utterance, Error>?,
         link: RealtimeLink
     ) async {
+        let turnStart = ContinuousClock.now
+        var path = "llm"
+        var asrMs = 0
+        var planMs = 0
+        var ttsTTFBMs = -1
+        var ttsTotalMs = 0
+        var canceled = false
         var recognizedTranscript: String?
+
+        func emitMetrics() {
+            let e2eMs = Self.elapsedMs(since: turnStart)
+            let metrics = TurnMetrics(
+                path: path,
+                asrMs: asrMs,
+                planMs: planMs,
+                ttsTTFBMs: ttsTTFBMs,
+                ttsTotalMs: ttsTotalMs,
+                e2eMs: e2eMs,
+                canceled: canceled
+            )
+            lastTurnMetrics = metrics
+            Self.latencyLogger.info(
+                "voice_turn path=\(metrics.path, privacy: .public) asr_ms=\(metrics.asrMs) plan_ms=\(metrics.planMs) tts_ttfb_ms=\(metrics.ttsTTFBMs) tts_total_ms=\(metrics.ttsTotalMs) e2e_ms=\(metrics.e2eMs) canceled=\(metrics.canceled)"
+            )
+        }
+
         do {
             try checkActive(token: token)
             guard let controller else { return }
@@ -501,11 +541,13 @@ final class LocalVoicePipeline {
             controller.recordRealtimeStatus(id: turnID, label: "正在识别语音…", activity: .listening, completed: false)
             link.send(.toolStatus(turnID: turnID, label: "正在识别语音…", activity: .listening, completed: false, observing: nil))
 
+            let asrStart = ContinuousClock.now
             let rawTranscript = try await transcribeAudio(
                 pcm24k: pcm24k,
                 appleStreamingTask: appleStreamingTask,
                 controller: controller
             )
+            asrMs = Self.elapsedMs(since: asrStart)
             try checkActive(token: token)
 
             let transcript = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -521,6 +563,7 @@ final class LocalVoicePipeline {
             controller.recordRealtimeStatus(id: turnID, label: "我想想…", activity: .thinking, completed: false)
             link.send(.toolStatus(turnID: turnID, label: "我想想…", activity: .thinking, completed: false, observing: nil))
 
+            let planStart = ContinuousClock.now
             let reply = await controller.handle(.text(transcript), turnID: turnID, progress: { [weak self] update in
                 guard let self, self.turnGeneration == token else { return }
                 link.send(.toolStatus(
@@ -531,6 +574,8 @@ final class LocalVoicePipeline {
                     observing: update.observing
                 ))
             })
+            planMs = Self.elapsedMs(since: planStart)
+            path = controller.lastTurnUsedFastPath ? "fast" : "llm"
             try checkActive(token: token)
 
             if let pendingID = reply.pending {
@@ -550,19 +595,28 @@ final class LocalVoicePipeline {
                 let ttsProvider = try resolveAndValidateTTS(controller: controller)
                 try checkActive(token: token)
 
-                for try await chunk in ttsProvider.synthesize(answerText) {
+                let ttsStart = ContinuousClock.now
+                let segments = Self.splitTTSSentences(answerText)
+                for segment in segments {
                     try checkActive(token: token)
-                    guard !chunk.isEmpty else { continue }
-                    if chunk.count <= LocalAudioCodec.defaultTTSFrameBytes && chunk.count.isMultiple(of: 2) {
-                        link.sendAudioDown(chunk)
-                    } else {
-                        let slices = LocalAudioCodec.chunkPCM24k(chunk, frameBytes: LocalAudioCodec.defaultTTSFrameBytes)
-                        for slice in slices {
-                            try checkActive(token: token)
-                            link.sendAudioDown(slice)
+                    for try await chunk in ttsProvider.synthesize(segment) {
+                        try checkActive(token: token)
+                        guard !chunk.isEmpty else { continue }
+                        if ttsTTFBMs < 0 {
+                            ttsTTFBMs = Self.elapsedMs(since: ttsStart)
+                        }
+                        if chunk.count <= LocalAudioCodec.defaultTTSFrameBytes && chunk.count.isMultiple(of: 2) {
+                            link.sendAudioDown(chunk)
+                        } else {
+                            let slices = LocalAudioCodec.chunkPCM24k(chunk, frameBytes: LocalAudioCodec.defaultTTSFrameBytes)
+                            for slice in slices {
+                                try checkActive(token: token)
+                                link.sendAudioDown(slice)
+                            }
                         }
                     }
                 }
+                ttsTotalMs = Self.elapsedMs(since: ttsStart)
                 try checkActive(token: token)
                 link.send(.assistantAudioDone(turnID: turnID))
             }
@@ -583,11 +637,19 @@ final class LocalVoicePipeline {
             )
             controller.finishRealtimeTurn(id: turnID, feedback: finalFeedback, fromPhone: true)
             link.send(.turnDone(turnID: turnID, feedback: finalFeedback))
+            emitMetrics()
             clearTurnIfMatching(token: token)
         } catch is CancellationError {
+            canceled = true
+            emitMetrics()
             clearTurnIfMatching(token: token)
         } catch {
-            guard turnGeneration == token, !Task.isCancelled else { return }
+            guard turnGeneration == token, !Task.isCancelled else {
+                canceled = true
+                emitMetrics()
+                return
+            }
+            emitMetrics()
             finishTurnWithError(
                 turnID: turnID,
                 token: token,
@@ -596,6 +658,68 @@ final class LocalVoicePipeline {
                 link: link
             )
         }
+    }
+
+    /// Splits long multi-sentence replies into natural sentence chunks for lower TTS TTFB.
+    /// Short single-sentence replies (<= 30 chars or single sentence) stay unsplit to avoid extra HTTP overhead.
+    nonisolated static func splitTTSSentences(_ text: String) -> [String] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        guard trimmed.count > 30 else { return [trimmed] }
+
+        let terminalPunctuation: Set<Character> = ["。", "！", "？", "!", "?"]
+        let trailingClosers: Set<Character> = ["”", "」", "』", "’", "\"", "'", "）", ")"]
+
+        var rawSegments = [String]()
+        var current = ""
+        let chars = Array(trimmed)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            current.append(ch)
+            if terminalPunctuation.contains(ch) {
+                while i + 1 < chars.count,
+                      terminalPunctuation.contains(chars[i + 1]) || trailingClosers.contains(chars[i + 1]) {
+                    i += 1
+                    current.append(chars[i])
+                }
+                let piece = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !piece.isEmpty {
+                    rawSegments.append(piece)
+                }
+                current = ""
+            }
+            i += 1
+        }
+        let remainder = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remainder.isEmpty {
+            rawSegments.append(remainder)
+        }
+
+        guard rawSegments.count >= 2 else { return [trimmed] }
+
+        // Merge an overly short opening sentence (< 8 chars) into the next sentence so the first TTS call is worthwhile.
+        var merged = [String]()
+        for segment in rawSegments {
+            if let last = merged.last, merged.count == 1, last.count < 8 {
+                merged[0] = last + segment
+            } else {
+                merged.append(segment)
+            }
+        }
+        // Merge a tiny trailing fragment (< 6 chars) into the preceding sentence.
+        if merged.count >= 2, let last = merged.last, last.count < 6 {
+            merged[merged.count - 2] += last
+            merged.removeLast()
+        }
+
+        guard merged.count >= 2, merged[0].count >= 8 else { return [trimmed] }
+        return merged
+    }
+
+    private static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
+        let comps = start.duration(to: .now).components
+        return Int(max(0, comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000))
     }
 
     // MARK: - ASR / TTS Resolution & DataPolicy Gates

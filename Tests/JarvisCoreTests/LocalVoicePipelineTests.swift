@@ -935,4 +935,210 @@ struct LocalVoicePipelineTests {
         #expect(!switcher.realtimeHub.isRealtimeReady)
         #expect(switcher.realtimeHub.isLocalVoiceReady)
     }
+
+    @Test func splitTTSSentencesPreservesShortRepliesAndSplitsLongMultiSentenceReplies() {
+        // Short single or multi-sentence replies (<= 30 chars) stay unsplit to avoid extra HTTP round-trips.
+        #expect(LocalVoicePipeline.splitTTSSentences("客厅灯开着呢。") == ["客厅灯开着呢。"])
+        #expect(LocalVoicePipeline.splitTTSSentences("客厅灯开着呢。厨房灯关着。") == ["客厅灯开着呢。厨房灯关着。"])
+
+        // Long single sentence without terminal split stays unsplit.
+        let singleLong = "这是一段超过三十个字符但是没有中间句号问号感叹号的长单句回复内容"
+        #expect(LocalVoicePipeline.splitTTSSentences(singleLong) == [singleLong])
+
+        // Long multi-sentence reply splits cleanly into natural chunks with first sentence >= 8 chars.
+        let multiLong = "客厅灯现在是开着的，你可以放心。厨房灯目前处于关闭状态，需要我再帮你确认其他房间吗？"
+        let parts = LocalVoicePipeline.splitTTSSentences(multiLong)
+        #expect(parts == [
+            "客厅灯现在是开着的，你可以放心。",
+            "厨房灯目前处于关闭状态，需要我再帮你确认其他房间吗？"
+        ])
+
+        // Very short opening sentence (< 8 chars) merges into the second sentence.
+        let shortLead = "好的！客厅灯现在已经查清楚是开着的。厨房灯和过道灯目前都是关闭状态。"
+        let mergedParts = LocalVoicePipeline.splitTTSSentences(shortLead)
+        #expect(mergedParts == [
+            "好的！客厅灯现在已经查清楚是开着的。",
+            "厨房灯和过道灯目前都是关闭状态。"
+        ])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    @MainActor func longMultiSentenceTTSStreamsBySentenceAndInterruptAfterFirstLeavesZeroResidual() async throws {
+        let asrCalls = Counter()
+        let ttsCalls = Counter()
+        let ttsTexts = Recorder<String>()
+        let slowChunks = (0..<6).map { i in Data(repeating: UInt8(0x60 + i), count: 1920) }
+
+        let controller = Controller(hub: nil)
+        controller.applyDataPolicy(.local, allowLAN: false)
+        let longReply = "客厅灯现在是开着的，你可以放心。厨房灯目前处于关闭状态，需要我再帮你确认其他房间吗？"
+        let brain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen2.5:7b",
+            policy: .local
+        ) { _ in
+            let payload: JSONDict = [
+                "choices": [[
+                    "finish_reason": "stop",
+                    "message": ["role": "assistant", "content": longReply]
+                ]]
+            ]
+            return (try JSONSerialization.data(withJSONObject: payload), 200)
+        }
+        controller.configureCompatible(brain)
+        controller.configureLocalSpeech(
+            asrMode: .externalOpenAICompatible,
+            externalASR: ScriptedASR(
+                reply: "给我详细介绍一下情况",
+                calls: asrCalls,
+                receivedPrompts: Recorder(),
+                receivedPCMBytes: Recorder()
+            ),
+            asrEndpoint: try SpeechServiceEndpoint("http://127.0.0.1:8080/v1"),
+            ttsMode: .externalOpenAICompatible,
+            externalTTS: ScriptedTTS(
+                chunks: slowChunks,
+                chunkDelay: .milliseconds(35),
+                calls: ttsCalls,
+                receivedTexts: ttsTexts
+            ),
+            ttsEndpoint: try SpeechServiceEndpoint("http://127.0.0.1:8880/v1")
+        )
+
+        controller.start("127.0.0.1")
+        defer { controller.stop() }
+        for _ in 0..<60 where controller.pairing == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let pair = try #require(controller.pairing)
+
+        let phone = PersistentClient()
+        defer { phone.disconnect() }
+        var events = [StreamEvent]()
+        var audioChunks = 0
+        var interrupted = false
+        var staleAfterInterrupt = 0
+        phone.onEvent = { ev in
+            events.append(ev)
+            if case .interrupted = ev { interrupted = true }
+        }
+        phone.onAudioDown = { pcm in
+            audioChunks += 1
+            if interrupted { staleAfterInterrupt += pcm.count }
+        }
+        phone.connect(to: pair)
+        for _ in 0..<80 where !events.contains(where: { if case .ready = $0 { return true }; return false }) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        // 1. Full turn streams both sentences sequentially and records structured latency metrics.
+        let turnFull = UUID()
+        phone.sendControl(.startTalk(turnID: turnFull))
+        phone.sendAudioUp(makeSyntheticPCM24k(seconds: 0.2))
+        phone.sendControl(.commitTalk(turnID: turnFull))
+        for _ in 0..<160 where !events.contains(where: { if case .turnDone(let id, _) = $0 { return id == turnFull }; return false }) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(await ttsCalls.count == 2)
+        #expect(await ttsTexts.items == [
+            "客厅灯现在是开着的，你可以放心。",
+            "厨房灯目前处于关闭状态，需要我再帮你确认其他房间吗？"
+        ])
+        #expect(audioChunks == slowChunks.count * 2)
+        let fullMetrics = try #require(controller.realtimeHub.localVoicePipeline.lastTurnMetrics)
+        #expect(fullMetrics.path == "llm")
+        #expect(!fullMetrics.canceled)
+        #expect(fullMetrics.asrMs >= 0 && fullMetrics.planMs >= 0 && fullMetrics.ttsTTFBMs >= 0 && fullMetrics.ttsTotalMs >= 0 && fullMetrics.e2eMs >= 0)
+
+        // 2. Interrupt right after first sentence chunks start: second sentence is never synthesized and 0 stale bytes leak.
+        let callsBeforeInterrupt = await ttsCalls.count
+        let chunksBeforeInterrupt = audioChunks
+        interrupted = false
+        staleAfterInterrupt = 0
+        let turnCut = UUID()
+        phone.sendControl(.startTalk(turnID: turnCut))
+        phone.sendAudioUp(makeSyntheticPCM24k(seconds: 0.2))
+        phone.sendControl(.commitTalk(turnID: turnCut))
+        for _ in 0..<120 where audioChunks < chunksBeforeInterrupt + 2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        phone.sendControl(.interrupt)
+        for _ in 0..<80 where !interrupted {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await Task.sleep(for: .milliseconds(260))
+        #expect(staleAfterInterrupt == 0)
+        #expect(await ttsCalls.count == callsBeforeInterrupt + 1)
+        let canceledMetrics = try #require(controller.realtimeHub.localVoicePipeline.lastTurnMetrics)
+        #expect(canceledMetrics.canceled)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    @MainActor func fastPathVoiceTurnRecordsFastMetricsWithZeroLLMCalls() async throws {
+        let ha = MockHAMeter(["light.living": "on"])
+        let llmCalls = Counter()
+        let controller = Controller(hub: nil)
+        controller.applyDataPolicy(.local, allowLAN: false)
+        controller.bindings = try HomeBinding.parse("客厅灯=light.living")
+        controller.hub = try HomeHub(address: "http://127.0.0.1:8123", key: "fixture") {
+            try await ha.send($0)
+        }
+        let brain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen2.5:7b",
+            policy: .local
+        ) { _ in
+            await llmCalls.increment()
+            return try makeChatToolResponse(name: CompatibleBrain.statusToolName, arguments: #"{"names":["客厅灯"]}"#)
+        }
+        controller.configureCompatible(brain)
+        controller.configureLocalSpeech(
+            asrMode: .externalOpenAICompatible,
+            externalASR: ScriptedASR(
+                reply: "客厅灯开着吗",
+                calls: Counter(),
+                receivedPrompts: Recorder(),
+                receivedPCMBytes: Recorder()
+            ),
+            asrEndpoint: try SpeechServiceEndpoint("http://127.0.0.1:8080/v1"),
+            ttsMode: .externalOpenAICompatible,
+            externalTTS: ScriptedTTS(
+                chunks: [Data(repeating: 0x12, count: 1920)],
+                chunkDelay: nil,
+                calls: Counter(),
+                receivedTexts: Recorder()
+            ),
+            ttsEndpoint: try SpeechServiceEndpoint("http://127.0.0.1:8880/v1")
+        )
+
+        controller.start("127.0.0.1")
+        defer { controller.stop() }
+        for _ in 0..<60 where controller.pairing == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let pair = try #require(controller.pairing)
+        let phone = PersistentClient()
+        defer { phone.disconnect() }
+        var events = [StreamEvent]()
+        phone.onEvent = { events.append($0) }
+        phone.connect(to: pair)
+        for _ in 0..<80 where !events.contains(where: { if case .ready = $0 { return true }; return false }) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        let turnID = UUID()
+        phone.sendControl(.startTalk(turnID: turnID))
+        phone.sendAudioUp(makeSyntheticPCM24k(seconds: 0.2))
+        phone.sendControl(.commitTalk(turnID: turnID))
+        for _ in 0..<120 where !events.contains(where: { if case .turnDone(let id, _) = $0 { return id == turnID }; return false }) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        #expect(await llmCalls.count == 0)
+        #expect(ha.writeCount == 0)
+        let metrics = try #require(controller.realtimeHub.localVoicePipeline.lastTurnMetrics)
+        #expect(metrics.path == "fast")
+        #expect(!metrics.canceled)
+        #expect(metrics.ttsTTFBMs >= 0)
+    }
 }

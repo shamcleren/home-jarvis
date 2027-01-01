@@ -168,30 +168,33 @@ extension CompatibleBrain: TextPlanner {
 
     // MARK: - Request Construction
 
+    /// Byte-stable system prompt prefix shared across turns to maximize llama-server / Ollama prompt KV cache reuse.
+    private static let probeSystemPrompt = """
+    你是中文家庭助手，当前仅做连接测试与普通对话，无可用工具。直接用1句简短中文回答（≤25字），勿声称已执行操作。
+    """
+
+    private static let toolSystemBasePrefix = """
+    你是中文家庭助手，仅支持中文对话与低风险本地媒体/音量控制（\(mediaToolName)），严禁修改家居或控制电脑桌面。
+    回复简短口语化，尽量1句中文（≤25字）。
+    调用工具必须用标准 tool_calls，严禁在纯文本输出工具名、参数或伪代码。
+    若用户否定家居操作但同时要求媒体控制（如不关灯但暂停电影或调音量），忽略被否定的家居部分，只用 tool_calls 调用 \(mediaToolName)。
+    控制家居、切换场景、控制电脑、纯否定、取消（算了/别动）或转述时，不调用工具，直接简短回复。
+    """
+
+    private static let statusToolSystemSuffix = """
+    已开放只读查询工具 \(statusToolName)（最多\(maxQueryTargets)项不重复）：仅在明确询问状态（如开着吗、亮着吗、关着吗）时调用。
+    要求控制家居（打开、关闭、调暗、调亮）或切换场景时，禁止调用 \(statusToolName) 或任何其他工具，只回复「兼容模式仅支持只读状态查询。」
+    """
+
     private func buildRequestBody(text: String, context: [String], fixtures: [String]?, allowTools: Bool) throws -> Data {
         let systemPrompt: String
         if !allowTools {
-            systemPrompt = """
-            你是中文家庭助手，当前仅用于连接测试与普通中文对话，没有可用工具，不能控制设备、媒体或电脑。
-            请直接用简短、清晰、单行的中文自然回答，不要声称已执行任何操作。
-            """
+            systemPrompt = Self.probeSystemPrompt
         } else if let fixtures {
             let list = fixtures.map { "「\($0)」" }.joined(separator: "、")
-            systemPrompt = """
-            你是中文家庭助手，仅支持中文对话、只读查询已列家居设备状态（\(Self.statusToolName)）和低风险本地媒体/音量控制（\(Self.mediaToolName)）；严禁修改任何家居设备或控制电脑桌面。
-            需要调用工具时，必须通过标准 tool_calls 工具调用接口发起，绝对不要在纯文本回复中输出工具名、参数或伪代码。
-            仅在用户明确查询设备当前状态（如开着吗、亮着吗、关着吗、是否在线）时调用 \(Self.statusToolName)，仅限以下设备，最多 \(Self.maxQueryTargets) 项且不可重复：\(list)。
-            用户要求控制家居设备（如打开、关闭、调暗、调亮）或切换场景时，禁止调用 \(Self.statusToolName) 或任何其他工具，只回复「兼容模式仅支持只读状态查询。」
-            若用户否定触碰家居设备但同时要求控制媒体（例如不关灯但暂停电影或调音量），请忽略被否定的家居部分，只通过 tool_calls 调用 \(Self.mediaToolName) 执行媒体指令。
-            若用户要求控制电脑、纯否定、取消（如算了/别动）、转述或提到列表外设备，不要调用任何工具，直接用简短中文回复或澄清。
-            """
+            systemPrompt = Self.toolSystemBasePrefix + "\n" + Self.statusToolSystemSuffix + "\n可查询设备：\(list)。"
         } else {
-            systemPrompt = """
-            你是中文家庭助手，仅支持中文对话和低风险本地媒体/音量控制（\(Self.mediaToolName)）；没有家居设备查询、家居写操作或电脑桌面控制工具。
-            需要调用工具时，必须通过标准 tool_calls 工具调用接口发起，绝对不要在纯文本回复中输出工具名、参数或伪代码。
-            若用户否定触碰家居设备但同时要求控制媒体（例如不关灯但暂停电影或调音量），请忽略被否定的家居部分，只通过 tool_calls 调用 \(Self.mediaToolName) 执行媒体指令。
-            若用户要求控制家居设备、运行场景、控制电脑、纯否定、取消（如算了/别动）或转述，不要调用任何工具，直接用简短中文回复或澄清。
-            """
+            systemPrompt = Self.toolSystemBasePrefix
         }
 
         let cleanedContext = context
@@ -211,6 +214,7 @@ extension CompatibleBrain: TextPlanner {
         var payload: [String: Any] = [
             "model": model,
             "stream": false,
+            "max_tokens": allowTools ? maxTokens : min(maxTokens, 64),
             "messages": [
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": userContent]
@@ -240,7 +244,7 @@ extension CompatibleBrain: TextPlanner {
                     "type": "function",
                     "function": [
                         "name": Self.statusToolName,
-                        "description": "只读查询指定家庭设备的当前状态，不会修改任何设备。",
+                        "description": "只读查询指定家庭设备当前状态，不修改设备。",
                         "parameters": statusParameters
                     ]
                 ])
@@ -253,11 +257,11 @@ extension CompatibleBrain: TextPlanner {
                     "action": [
                         "type": "string",
                         "enum": Self.mediaActionNames,
-                        "description": "媒体控制动作：pause=暂停播放/暂停电影，play=继续播放/播放，next=下一首/下一集，previous=上一首/上一集，seek=快进或后退（配合 value 秒数），set_volume=设置音量（0-100），adjust_volume=相对调高或调低音量，mute=静音，unmute=取消静音。"
+                        "description": "pause=暂停播放/暂停电影，play=继续播放/播放，next=下一首/下一集，previous=上一首/上一集，seek=快进/后退，set_volume=设音量(0-100)，adjust_volume=调音量，mute=静音，unmute=取消静音。"
                     ],
                     "value": [
                         "type": "integer",
-                        "description": "seek 时必填（-3600 到 3600 的非零秒数，正数快进、负数后退）；set_volume 时必填（0 到 100）；adjust_volume 时必填（-100 到 100 的非零变化量）；其他动作省略或填 0。"
+                        "description": "seek必填(-3600..3600非0)；set_volume必填(0..100)；adjust_volume必填(-100..100非0)；其余省略或0。"
                     ]
                 ]
             ]
@@ -265,7 +269,7 @@ extension CompatibleBrain: TextPlanner {
                 "type": "function",
                 "function": [
                     "name": Self.mediaToolName,
-                    "description": "控制本机媒体播放与系统音量（暂停电影 pause、继续播放 play、切歌 next/previous、快进/后退 seek、音量 set_volume/adjust_volume、静音 mute/unmute）；不控制任何家居设备或桌面应用。",
+                    "description": "控制本机媒体播放与系统音量，不控制家居或桌面应用。",
                     "parameters": mediaParameters
                 ]
             ])
@@ -274,7 +278,7 @@ extension CompatibleBrain: TextPlanner {
         }
 
         do {
-            return try JSONSerialization.data(withJSONObject: payload)
+            return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         } catch {
             throw Problem.message("无法构造兼容模型请求")
         }
@@ -512,6 +516,7 @@ extension CompatibleBrain: TextPlanner {
                 result.append(item)
             }
         }
+        result.sort()
         return result.isEmpty ? nil : result
     }
 

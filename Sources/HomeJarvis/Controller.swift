@@ -141,6 +141,7 @@ final class Controller {
     private(set) var cloudVision = false
     private(set) var dataPolicy: DataPolicy = .realtime
     private(set) var allowLAN = false
+    @ObservationIgnored private(set) var lastTurnUsedFastPath = false
 
     var activeModelLabel: String {
         compatibleBrain?.model ?? brain?.model.label ?? "本地模式"
@@ -722,6 +723,7 @@ final class Controller {
         }
         let historyTurnID = history.turns.last?.id
         busy = true
+        lastTurnUsedFastPath = false
         defer {
             if history.turns.last?.id == historyTurnID, history.turns.last?.stage != nil {
                 history.update(Feedback("已停止",warning:true))
@@ -934,6 +936,7 @@ final class Controller {
                 }
                 if !shortcut, let compatibleBrain {
                     guard !Self.veto(sentence) else {
+                        lastTurnUsedFastPath = true
                         conversations[channel] = nil
                         if channel == .native { lastWasHomeQuery = false }
                         return reply("好的，保持不变。")
@@ -942,6 +945,39 @@ final class Controller {
                     let readOnlyBindings = bindings.filter { !$0.isScene && $0.phoneName == nil }
                     let targets = try HomeTargets(sentence, bindings: readOnlyBindings, rooms: rooms,
                         afterQuery: lastWasHomeQuery && !previous.isEmpty)
+                    if let fastMatch = CompatibleFastPath.match(sentence, targets: targets, bindings: bindings) {
+                        lastTurnUsedFastPath = true
+                        switch fastMatch {
+                        case .homeStatus(let statusSteps):
+                            if case .homeStatus(let items) = try verifyCompatibleExecution(
+                                statusSteps,
+                                sentence: sentence,
+                                session: session,
+                                readOnlyBindings: readOnlyBindings,
+                                allowedFixtures: statusSteps.map(\.text)
+                            ) {
+                                return try await readHomeStatuses(items, targets: targets, sentence: sentence)
+                            }
+                        case .media(let mediaStep):
+                            if case .media(let mediaSteps) = try verifyCompatibleExecution(
+                                [mediaStep],
+                                sentence: sentence,
+                                session: session,
+                                readOnlyBindings: readOnlyBindings,
+                                allowedFixtures: nil
+                            ) {
+                                let outputs = try await executeCompatibleMedia(mediaSteps, sentence: sentence, session: session)
+                                guard generation == session else { return Feedback("已停止", warning: true) }
+                                let fallback = "好的。"
+                                let memory = sentence + " → " + (outputs.isEmpty ? fallback : outputs.joined(separator: "，"))
+                                remember(memory, channel: channel)
+                                if let observed = outputs.last, !observed.isEmpty {
+                                    return reply(observed)
+                                }
+                                return reply(fallback)
+                            }
+                        }
+                    }
                     let thought: String
                     if targets.statusFollowUp, let name = targets.allowedNames?.first {
                         thought = "好，我也看看" + name + "…"

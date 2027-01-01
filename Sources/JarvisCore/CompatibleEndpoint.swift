@@ -61,8 +61,13 @@ public struct CompatibleEndpoint: Equatable, Sendable {
 }
 
 public struct CompatibleBrain: Sendable {
+    /// Default output token cap: comfortably fits 1–2 tool_calls JSON or a concise 1–2 sentence Chinese reply
+    /// while preventing runaway multi-sentence refusals that inflate LLM + TTS latency.
+    public static let defaultMaxTokens = 160
+
     public let endpoint: CompatibleEndpoint
     public let model: String
+    public let maxTokens: Int
     private let key: String
     private let policy: DataPolicy?
     private let allowLAN: Bool
@@ -70,6 +75,7 @@ public struct CompatibleBrain: Sendable {
 
     public init(endpoint: CompatibleEndpoint, model: String, key: String = "",
                 policy: DataPolicy? = nil, allowLAN: Bool = false,
+                maxTokens: Int = CompatibleBrain.defaultMaxTokens,
                 transport: CloudBrain.Transport? = nil) throws {
         let name = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let token = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -85,6 +91,7 @@ public struct CompatibleBrain: Sendable {
         }
         self.endpoint = endpoint
         self.model = name
+        self.maxTokens = max(32, min(1024, maxTokens))
         self.key = token
         self.policy = policy
         self.allowLAN = allowLAN

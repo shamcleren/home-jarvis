@@ -234,7 +234,7 @@ private actor Signal {
             let namesProp = try #require(props["names"] as? JSONObject)
             #expect(namesProp["type"] as? String == "array")
             let items = try #require(namesProp["items"] as? JSONObject)
-            #expect(items["enum"] as? [String] == ["客厅灯", "厨房灯"])
+            #expect(items["enum"] as? [String] == ["厨房灯", "客厅灯"])
 
             let mediaFn = try #require(tools[1]["function"] as? JSONObject)
             #expect(mediaFn["name"] as? String == CompatibleBrain.mediaToolName)
@@ -758,5 +758,59 @@ private actor Signal {
         #expect(!CompatibleBrain.isConnectivityError(URLError(.cancelled)))
         #expect(!CompatibleBrain.isConnectivityError(Problem.message("兼容模型尝试调用未授权工具，已拒绝")))
         #expect(!CompatibleBrain.isConnectivityError(Problem.message("兼容服务请求失败（HTTP 500），请检查地址、模型名和访问权限")))
+    }
+
+    @Test func kvCacheStableSystemPrefixDeterministicFixtureOrderAndMaxTokensSerialization() async throws {
+        actor BodyCapture {
+            var bodies = [Data]()
+            func append(_ data: Data) { bodies.append(data) }
+            func all() -> [Data] { bodies }
+        }
+
+        let capture = BodyCapture()
+        let brain = try makeBrain(model: "qwen2.5:7b") { request in
+            await capture.append(try #require(request.httpBody))
+            return (try chatResponse(content: "好的。"), 200)
+        }
+
+        _ = try await brain.plan("第一个问题", context: [], state: "", mediaOnly: false, fixtures: ["客厅灯", "厨房灯"])
+        _ = try await brain.plan("第二个完全不同的问题", context: ["上一轮 → 回复"], state: "", mediaOnly: false, fixtures: ["厨房灯", "客厅灯", "客厅灯"])
+        _ = try await brain.plan("纯聊天问题", context: [], state: "", mediaOnly: false, fixtures: nil)
+
+        let rawBodies = await capture.all()
+        let bodies = try rawBodies.map { try #require(JSONSerialization.jsonObject(with: $0) as? JSONObject) }
+        #expect(bodies.count == 3)
+
+        let sys0 = try #require(((bodies[0]["messages"] as? [JSONObject])?.first)?["content"] as? String)
+        let sys1 = try #require(((bodies[1]["messages"] as? [JSONObject])?.first)?["content"] as? String)
+        let sys2 = try #require(((bodies[2]["messages"] as? [JSONObject])?.first)?["content"] as? String)
+
+        // Identical fixture set in different input orders produces byte-identical system message and sorted enum.
+        #expect(sys0 == sys1)
+        #expect(sys0.hasPrefix(sys2))
+        #expect(sys2.contains("≤25字"))
+
+        // Default max_tokens is serialized on every request.
+        for body in bodies {
+            #expect(body["max_tokens"] as? Int == CompatibleBrain.defaultMaxTokens)
+        }
+
+        // Custom maxTokens is respected and serialized cleanly.
+        let customCapture = BodyCapture()
+        let customBrain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen2.5:7b",
+            maxTokens: 128
+        ) { request in
+            await customCapture.append(try #require(request.httpBody))
+            return (try chatResponse(content: "已就绪"), 200)
+        }
+        _ = try await customBrain.plan("你好", context: [], state: "", mediaOnly: false)
+        _ = try await customBrain.probe()
+        let customRaw = await customCapture.all()
+        let customBodies = try customRaw.map { try #require(JSONSerialization.jsonObject(with: $0) as? JSONObject) }
+        #expect(customBodies.count == 2)
+        #expect(customBodies[0]["max_tokens"] as? Int == 128)
+        #expect(customBodies[1]["max_tokens"] as? Int == 64)
     }
 }

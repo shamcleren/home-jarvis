@@ -472,31 +472,35 @@ private actor RoutingSignal {
             #expect(!chatDump.contains(forbidden))
         }
 
-        // 2. Explicit room fixture status query exposes ONLY the matched alias and performs read-only GET.
+        // 2. Explicit room fixture status query hits deterministic fast path (0 LLM calls) and performs read-only GET.
+        let callsBeforeFast = await recorder.count()
         let query1 = await controller.handle(.text("卧室灯开着吗"))
         #expect(query1.warning != true)
         #expect(query1.answer == "卧室灯现在是关着的。")
         #expect(query1.provider == "qwen3:4b")
         #expect(query1.pending == nil && query1.phoneScene == nil)
-        let query1Raw = try #require(await recorder.last())
-        let query1Dump = String(decoding: query1Raw, as: UTF8.self)
-        #expect(query1Dump.contains("卧室灯"))
-        for forbidden in ["客厅灯", "厨房灯", "观影模式", "关掉所有灯", "switch.left", "light.living", "目标应用"] {
-            #expect(!query1Dump.contains(forbidden))
-        }
+        #expect(await recorder.count() == callsBeforeFast)
 
-        // 3. Follow-up status question reuses HomeTargets + conversation memory.
+        // 3. Follow-up status question reuses HomeTargets + conversation memory via fast path.
         let query2 = await controller.handle(.conversation("那小房间呢？"))
         #expect(query2.warning != true)
         #expect(query2.answer == "衣帽间主灯开着呢。")
         #expect(query2.provider == "qwen3:4b")
-        let query2Raw = try #require(await recorder.last())
-        let query2Dump = String(decoding: query2Raw, as: UTF8.self)
-        #expect(query2Dump.contains("衣帽间主灯"))
-        #expect(query2Dump.contains("已查询房间开关左路"))
-        #expect(!query2Dump.contains("已关") && !query2Dump.contains("switch."))
+        #expect(await recorder.count() == callsBeforeFast)
 
-        #expect(await ha.gets == ["/api/states/switch.left", "/api/states/switch.main"])
+        // 3b. Complex read-only question falls back to LLM with minimal context (only matched fixture + memory).
+        let query3 = await controller.handle(.text("帮我确认一下卧室灯现在是什么情况"))
+        #expect(query3.warning != true)
+        #expect(query3.answer == "卧室灯现在是关着的。")
+        let query3Raw = try #require(await recorder.last())
+        let query3Dump = String(decoding: query3Raw, as: UTF8.self)
+        #expect(query3Dump.contains("卧室灯"))
+        #expect(query3Dump.contains("已查询衣帽间主灯"))
+        for forbidden in ["客厅灯", "厨房灯", "观影模式", "关掉所有灯", "switch.left", "light.living", "目标应用", "已关", "switch."] {
+            #expect(!query3Dump.contains(forbidden))
+        }
+
+        #expect(await ha.gets == ["/api/states/switch.left", "/api/states/switch.main", "/api/states/switch.left"])
         #expect(await ha.posts.isEmpty)
 
         // 4. Unambiguous veto avoids network completely and clears context.
@@ -529,10 +533,10 @@ private actor RoutingSignal {
         let illegalCases: [(String, String, String)] = [
             ("打开客厅灯", "home_on", #"{"names":["客厅灯"]}"#),
             ("关闭客厅灯", "home_off", #"{"names":["客厅灯"]}"#),
-            ("客厅灯开着吗", CompatibleBrain.statusToolName, #"{"names":["厨房灯"]}"#),
+            ("帮我确认一下客厅灯现在是什么情况", CompatibleBrain.statusToolName, #"{"names":["厨房灯"]}"#),
             ("观影模式", "home_scene", #"{"names":["观影模式"]}"#),
             ("关掉所有灯", CompatibleBrain.statusToolName, #"{"names":["关掉所有灯"]}"#),
-            ("帮我暂停电影", "pause", #"{}"#),
+            ("先别关，帮我暂停电影", "pause", #"{}"#),
             ("打开计算器", "open_app", #"{"app":"计算器"}"#)
         ]
 
@@ -859,7 +863,7 @@ private actor RoutingSignal {
         controller.configureCompatible(slowBrain)
 
         let turnTask = Task { @MainActor in
-            await controller.handle(.text("暂停电影"))
+            await controller.handle(.text("先别关，暂停电影"))
         }
         await requestEntered.wait()
         controller.interrupt()
@@ -883,7 +887,7 @@ private actor RoutingSignal {
         controller.configureCompatible(audioBrain)
 
         let cancelTask = Task { @MainActor in
-            await controller.handle(.text("静音"))
+            await controller.handle(.text("先别动灯光，帮我静音"))
         }
         await entered2.wait()
         cancelTask.cancel()
@@ -917,32 +921,32 @@ private actor RoutingSignal {
         #expect(controller.brain == nil)
         #expect(!controller.realtimeEnabled)
 
-        // 1. Standalone deterministic media commands fall back safely to Command.parse with offline notice.
-        let pauseFallback = await controller.handle(.text("暂停"))
-        #expect(pauseFallback.warning != true)
-        #expect(pauseFallback.answer?.contains("离线") == true)
-        #expect(pauseFallback.answer?.contains("规则模式") == true)
+        // 1. Standalone deterministic media & read-only queries work via fast path even while local LLM is offline.
+        let pauseFast = await controller.handle(.text("暂停"))
+        #expect(pauseFast.warning != true)
         #expect(mediaCalls == [.init(.pause)])
 
-        let seekFallback = await controller.handle(.text("快进三十秒"))
-        #expect(seekFallback.warning != true)
-        #expect(seekFallback.answer?.contains("离线") == true)
-        #expect(seekFallback.answer?.contains("规则模式") == true)
+        let seekFast = await controller.handle(.text("快进三十秒"))
+        #expect(seekFast.warning != true)
         #expect(mediaCalls == [.init(.pause), .init(.seek, value: 30)])
 
-        // 2. Non-rule queries fail clearly with offline error and 0 cloud calls / 0 actions.
-        for nonRule in ["客厅灯开着吗？", "先别关，暂停电影", "今天天气怎么样", "打开客厅灯"] {
+        let statusFast = await controller.handle(.text("客厅灯开着吗？"))
+        #expect(statusFast.warning != true)
+        #expect(statusFast.answer == "客厅灯开着呢。")
+
+        // 2. Non-fast-path queries fail clearly with offline error and 0 cloud calls / 0 actions.
+        for nonRule in ["先别关，暂停电影", "今天天气怎么样", "打开客厅灯"] {
             let result = await controller.handle(.text(nonRule))
-            #expect(result.warning == true, "非规则指令「\(nonRule)」在离线时必须报错且不执行")
+            #expect(result.warning == true, "非快路径指令「\(nonRule)」在离线时必须报错且不执行")
             #expect(result.message.contains("离线"))
             #expect(result.message.contains("未回落云端"))
         }
         #expect(mediaCalls.count == 2)
-        #expect(await ha.gets.isEmpty)
+        #expect(await ha.gets == ["/api/states/light.living"])
         #expect(await ha.posts.isEmpty)
         #expect(controller.brain == nil)
 
-        // 3. Respects automatic = false even on offline rule fallback.
+        // 3. Respects automatic = false even on fast-path media commands.
         controller.automatic = false
         let blockedFallback = await controller.handle(.text("暂停"))
         #expect(blockedFallback.warning == true)
@@ -950,7 +954,7 @@ private actor RoutingSignal {
         #expect(mediaCalls.count == 2)
         controller.automatic = true
 
-        // 4. HTTP 500 (non-connectivity error) must NOT silently trigger rule fallback.
+        // 4. HTTP 500 (non-connectivity error) on LLM path must NOT silently trigger rule fallback.
         let serverErrBrain = try CompatibleBrain(
             endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
             model: "qwen3:8b"
@@ -958,12 +962,12 @@ private actor RoutingSignal {
             (Data("internal error".utf8), 500)
         }
         controller.configureCompatible(serverErrBrain)
-        let http500 = await controller.handle(.text("暂停"))
+        let http500 = await controller.handle(.text("先别关，暂停电影"))
         #expect(http500.warning == true)
         #expect(http500.message.contains("500"))
         #expect(mediaCalls.count == 2)
 
-        // 5. CancellationError must NEVER trigger rule fallback even for "暂停".
+        // 5. CancellationError must NEVER trigger rule fallback.
         let enteredCancel = RoutingSignal()
         let releaseCancel = RoutingSignal()
         let cancelBrain = try CompatibleBrain(
@@ -976,7 +980,7 @@ private actor RoutingSignal {
         }
         controller.configureCompatible(cancelBrain)
         let cancelTask = Task { @MainActor in
-            await controller.handle(.text("暂停"))
+            await controller.handle(.text("先别关，暂停电影"))
         }
         await enteredCancel.wait()
         controller.interrupt()
