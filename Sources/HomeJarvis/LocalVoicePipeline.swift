@@ -14,82 +14,115 @@ struct AppleSystemTTSProvider: LocalTTSProvider, Sendable {
         self.rate = rate
     }
 
-    private final class SynthesisState: @unchecked Sendable {
-        let lock = NSLock()
-        let synthesizer = AVSpeechSynthesizer()
-        var residual = Data()
-        var emittedBytes = 0
-        var finished = false
+    /// AVFoundation holds its delegate weakly. The stream retains this bridge
+    /// until termination; the writer and timer must not retain it in turn.
+    final class SynthesisState: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+        private let queue = DispatchQueue(label: "local.homejarvis.apple-tts")
+        private let synthesizer: AVSpeechSynthesizer
+        private let timer: DispatchSourceTimer
+        private let idleTimeout: DispatchTimeInterval
+        private var continuation: AsyncThrowingStream<Data, Error>.Continuation?
+        private var residual = Data()
+        private var receivedPCM = false
+        private var draining = false
+
+        init(_ synthesizer: AVSpeechSynthesizer, continuation: AsyncThrowingStream<Data, Error>.Continuation,
+             idleTimeout: DispatchTimeInterval = .seconds(15)) {
+            self.synthesizer = synthesizer
+            self.continuation = continuation
+            self.idleTimeout = idleTimeout
+            timer = DispatchSource.makeTimerSource(queue: queue)
+            super.init()
+            synthesizer.delegate = self
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.finish(self.draining ? nil : Problem.message("Apple 系统语音合成超时"))
+            }
+            timer.schedule(deadline: .now() + idleTimeout)
+            timer.activate()
+            continuation.onTermination = { [self] _ in
+                // finish() can invoke this inline, and stopSpeaking may itself
+                // invoke callbacks. Never synchronously re-enter the PCM queue.
+                queue.async { [self] in
+                    self.continuation = nil
+                    timer.cancel()
+                    DispatchQueue.main.async { [self] in
+                        self.synthesizer.delegate = nil
+                        self.synthesizer.stopSpeaking(at: .immediate)
+                    }
+                }
+            }
+        }
+
+        func receive(_ buffer: AVAudioBuffer) {
+            guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+            // Consume the borrowed buffer before returning. Conversion, yield
+            // and finish all share this queue, including an in-flight tail.
+            queue.sync {
+                guard let continuation else { return }
+                if pcm.frameLength == 0 { finish(); return }
+                guard let data = AppleSystemTTSProvider.convertToPCM24kMonoInt16(pcm), !data.isEmpty else { return }
+                receivedPCM = true
+                residual.append(data)
+                let target = LocalAudioCodec.defaultTTSFrameBytes
+                if (LocalAudioCodec.minimumTTSFrameBytes..<target).contains(residual.count) {
+                    continuation.yield(Data(residual))
+                    residual = Data()
+                }
+                while residual.count >= target {
+                    continuation.yield(Data(residual.prefix(target)))
+                    residual.removeFirst(target)
+                }
+                armTimer()
+            }
+        }
+
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+            queue.async { [self] in
+                guard continuation != nil, !draining else { return }
+                draining = true
+                armTimer()
+            }
+        }
+
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+            queue.async { [self] in finish(CancellationError()) }
+        }
+
+        private func armTimer() {
+            // Siri voices can omit the zero frame. Allow two 40 ms frames
+            // of quiet after didFinish, extending the drain on late PCM.
+            timer.schedule(deadline: .now() + (draining ? .milliseconds(80) : idleTimeout))
+        }
+
+        private func finish(_ error: Error? = nil) {
+            guard let continuation else { return }
+            self.continuation = nil
+            timer.cancel()
+            if let error {
+                continuation.finish(throwing: error)
+            } else if !receivedPCM {
+                continuation.finish(throwing: Problem.message("Apple 系统语音未生成有效音频数据"))
+            } else {
+                if !residual.isEmpty { continuation.yield(Data(residual)) }
+                continuation.finish()
+            }
+        }
     }
 
     func synthesize(_ text: String) -> AsyncThrowingStream<Data, Error> {
-        let language = self.language
-        let rate = self.rate
-        return AsyncThrowingStream { continuation in
+        AsyncThrowingStream { continuation in
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 continuation.finish(throwing: Problem.message("待播报文本为空"))
                 return
             }
-
-            let state = SynthesisState()
+            let synthesizer = AVSpeechSynthesizer()
+            let state = SynthesisState(synthesizer, continuation: continuation)
             let utterance = AVSpeechUtterance(string: trimmed)
             utterance.voice = Self.preferredVoice(for: language)
             utterance.rate = rate
-
-            continuation.onTermination = { _ in
-                state.lock.withLock {
-                    state.finished = true
-                    state.residual.removeAll(keepingCapacity: false)
-                }
-                state.synthesizer.stopSpeaking(at: .immediate)
-            }
-
-            state.synthesizer.write(utterance) { buffer in
-                guard let pcmBuffer = buffer as? AVAudioPCMBuffer else { return }
-
-                if pcmBuffer.frameLength == 0 {
-                    let tail: Data? = state.lock.withLock {
-                        guard !state.finished else { return nil }
-                        state.finished = true
-                        let remainder = state.residual
-                        state.residual.removeAll(keepingCapacity: false)
-                        return remainder
-                    }
-                    guard let tail else { return }
-                    let evenCount = tail.count - (tail.count % 2)
-                    if evenCount >= 2 {
-                        continuation.yield(Data(tail.prefix(evenCount)))
-                    }
-                    continuation.finish()
-                    return
-                }
-
-                guard let pcm24k = Self.convertToPCM24kMonoInt16(pcmBuffer), !pcm24k.isEmpty else { return }
-
-                let chunks: [Data] = state.lock.withLock {
-                    guard !state.finished else { return [] }
-                    state.residual.append(pcm24k)
-                    var out = [Data]()
-                    let target = LocalAudioCodec.defaultTTSFrameBytes
-                    let minimum = LocalAudioCodec.minimumTTSFrameBytes
-                    while state.residual.count >= target {
-                        out.append(Data(state.residual.prefix(target)))
-                        state.residual.removeFirst(target)
-                    }
-                    if out.isEmpty, state.residual.count >= minimum {
-                        let even = state.residual.count - (state.residual.count % 2)
-                        out.append(Data(state.residual.prefix(even)))
-                        state.residual.removeFirst(even)
-                    }
-                    for c in out { state.emittedBytes += c.count }
-                    return out
-                }
-
-                for chunk in chunks {
-                    continuation.yield(chunk)
-                }
-            }
+            synthesizer.write(utterance) { [weak state] buffer in state?.receive(buffer) }
         }
     }
 

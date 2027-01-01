@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import HomeJarvis
@@ -162,6 +163,92 @@ private func makeIsolatedDefaults() throws -> (defaults: UserDefaults, cleanup: 
 
 @Suite("LocalVoicePipeline & Wave 2 Integration Tests")
 struct LocalVoicePipelineTests {
+
+    private func speechBuffer(_ frames: Int, sample: Int16 = 1) throws -> AVAudioPCMBuffer {
+        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000,
+                                                channels: 1, interleaved: false))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(max(1, frames))))
+        buffer.frameLength = AVAudioFrameCount(frames)
+        for i in 0..<frames { buffer.int16ChannelData?[0][i] = sample }
+        return buffer
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    @MainActor func appleTTSDelegateOnlyDrainsLastPCM(earlyFinish: Bool) async throws {
+        let synth = AVSpeechSynthesizer()
+        let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        _ = AppleSystemTTSProvider.SynthesisState(synth, continuation: continuation, idleTimeout: .seconds(2))
+        // As in production the writer and synthesizer hold only weak references.
+        let bridge = try #require(synth.delegate as? AppleSystemTTSProvider.SynthesisState)
+        bridge.receive(try speechBuffer(960))
+        let utterance = AVSpeechUtterance(string: "尾音")
+        if earlyFinish { bridge.speechSynthesizer(synth, didFinish: utterance) }
+        bridge.receive(try speechBuffer(2, sample: 42))
+        if !earlyFinish { bridge.speechSynthesizer(synth, didFinish: utterance) }
+        var chunks = [Data]()
+        for try await chunk in stream { chunks.append(chunk) }
+        #expect(chunks.map(\.count) == [1920, 4])
+        #expect(chunks.last == Data([42, 0, 42, 0]))
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    @MainActor func appleTTSZeroAndDelegateFinishOnce(zeroFirst: Bool) async throws {
+        let synth = AVSpeechSynthesizer()
+        let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        let bridge = AppleSystemTTSProvider.SynthesisState(synth, continuation: continuation)
+        let utterance = AVSpeechUtterance(string: "测试")
+        bridge.receive(try speechBuffer(1))
+        if zeroFirst { bridge.receive(try speechBuffer(0)) }
+        bridge.speechSynthesizer(synth, didFinish: utterance)
+        if !zeroFirst { bridge.receive(try speechBuffer(0)) }
+        bridge.receive(try speechBuffer(1, sample: 99))
+        bridge.speechSynthesizer(synth, didCancel: utterance)
+        var chunks = [Data]()
+        for try await chunk in stream { chunks.append(chunk) }
+        #expect(chunks == [Data([1, 0])])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    @MainActor func appleTTSCancelDiscardsTailAndReleasesDelegate() async throws {
+        let synth = AVSpeechSynthesizer()
+        let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        let bridge = AppleSystemTTSProvider.SynthesisState(synth, continuation: continuation)
+        bridge.receive(try speechBuffer(3))
+        bridge.speechSynthesizer(synth, didCancel: AVSpeechUtterance(string: "取消"))
+        await #expect(throws: CancellationError.self) {
+            for try await _ in stream { Issue.record("取消后不得发送尾音") }
+        }
+        for _ in 0..<100 where synth.delegate != nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(synth.delegate == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    @MainActor func appleTTSConsumerCancellationReleasesBridgeWithoutCallbacks() async throws {
+        let synth = AVSpeechSynthesizer()
+        let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        _ = AppleSystemTTSProvider.SynthesisState(synth, continuation: continuation)
+        let released = { [weak bridge = synth.delegate] in bridge == nil }
+        try #require(!released())
+        let consumer = Task {
+            for try await _ in stream { Issue.record("取消后不得收到音频") }
+        }
+        await Task.yield()
+        consumer.cancel()
+        try await consumer.value
+        for _ in 0..<100 where !released() { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(released())
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    @MainActor func appleTTSEmptyOrSilentWriterFails(didFinish: Bool) async {
+        let synth = AVSpeechSynthesizer()
+        let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        let bridge = AppleSystemTTSProvider.SynthesisState(synth, continuation: continuation, idleTimeout: .milliseconds(250))
+        if didFinish { bridge.speechSynthesizer(synth, didFinish: AVSpeechUtterance(string: "空")) }
+        await #expect(throws: Problem.self) {
+            for try await _ in stream { Issue.record("无有效 PCM") }
+        }
+    }
 
     @Test func streamEventReadyBackwardCompatibleCodableAndAllCases() throws {
         // Legacy wire payload without `localVoiceEnabled` must decode cleanly with default `false`.
