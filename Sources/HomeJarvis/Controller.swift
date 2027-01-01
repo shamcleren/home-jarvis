@@ -920,7 +920,8 @@ final class Controller {
         progress: Remote.Progress? = nil,
         input: Remote.Voice? = nil,
         recordAudit: Bool = true,
-        auditSource: AuditSource = .mac
+        auditSource: AuditSource = .mac,
+        onAssistantDelta: (@Sendable (String) async -> Void)? = nil
     ) async -> Feedback {
         if case .interrupt(let id) = request {
             guard activeTurn == id else { return Feedback("原任务已结束",warning:true) }
@@ -938,7 +939,15 @@ final class Controller {
         let auditStart = ContinuousClock.now
         let task = Task { @MainActor in
             guard !Task.isCancelled else { return Feedback("已停止",warning:true) }
-            return await self.process(request,text:text,shortcut:shortcut,turnID:turnID,progress:progress,input:input)
+            return await self.process(
+                request,
+                text:text,
+                shortcut:shortcut,
+                turnID:turnID,
+                progress:progress,
+                input:input,
+                onAssistantDelta: onAssistantDelta
+            )
         }
         job = task
         defer { job = nil; activeTurn = nil }
@@ -997,7 +1006,15 @@ final class Controller {
         return usedHomeAssistant ? .lanHomeAssistant : .none
     }
 
-    private func process(_ request: Request?,text: String,shortcut: Bool,turnID: UUID?,progress: Remote.Progress?,input:Remote.Voice?) async -> Feedback {
+    private func process(
+        _ request: Request?,
+        text: String,
+        shortcut: Bool,
+        turnID: UUID?,
+        progress: Remote.Progress?,
+        input: Remote.Voice?,
+        onAssistantDelta: (@Sendable (String) async -> Void)? = nil
+    ) async -> Feedback {
         guard !busy, !shortcut || pending == nil else {
             return Feedback((shortcut ? Self.received(text) : "") + "正在处理上一条指令")
         }
@@ -1769,7 +1786,8 @@ final class Controller {
                             mediaOnly: false,
                             fixtures: fixtures,
                             persona: persona,
-                            memoryContext: memoryContext
+                            memoryContext: memoryContext,
+                            onContentDelta: onAssistantDelta
                         )
                     } catch {
                         if error is CancellationError { throw error }
@@ -2037,9 +2055,22 @@ final class Controller {
         mediaOnly: Bool,
         fixtures: [String]?,
         persona: AssistantPersona = .default,
-        memoryContext: String = ""
+        memoryContext: String = "",
+        onContentDelta: (@Sendable (String) async -> Void)? = nil
     ) async throws -> Plan {
-        try await planner.plan(
+        if let onContentDelta {
+            return try await planner.planStreaming(
+                text,
+                context: context,
+                state: state,
+                mediaOnly: mediaOnly,
+                fixtures: fixtures,
+                persona: persona,
+                memoryContext: memoryContext,
+                onContentDelta: onContentDelta
+            )
+        }
+        return try await planner.plan(
             text,
             context: context,
             state: state,

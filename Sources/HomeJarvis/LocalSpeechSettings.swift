@@ -191,6 +191,19 @@ enum LocalSpeechSettings {
         mutating func undoClearSavedKey() {
             clearSavedKey = false
         }
+
+        mutating func applyPreset(_ preset: LocalTTSPreset) {
+            if preset.usesAppleSystem {
+                mode = .appleSystem
+                return
+            }
+            mode = .externalOpenAICompatible
+            updateAddress(preset.address)
+            model = preset.model
+            voice = preset.voice
+            responseFormat = preset.responseFormat
+            speed = preset.speed
+        }
     }
 
     // MARK: - Prepared Payloads

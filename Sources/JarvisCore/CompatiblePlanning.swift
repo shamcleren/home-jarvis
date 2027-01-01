@@ -11,6 +11,16 @@ public protocol TextPlanner: Sendable {
         persona: AssistantPersona,
         memoryContext: String
     ) async throws -> Plan
+    func planStreaming(
+        _ text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]?,
+        persona: AssistantPersona,
+        memoryContext: String,
+        onContentDelta: (@Sendable (String) async -> Void)?
+    ) async throws -> Plan
 }
 
 extension TextPlanner {
@@ -24,6 +34,27 @@ extension TextPlanner {
         memoryContext: String
     ) async throws -> Plan {
         try await plan(text, context: context, state: state, mediaOnly: mediaOnly, fixtures: fixtures)
+    }
+
+    public func planStreaming(
+        _ text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]?,
+        persona: AssistantPersona,
+        memoryContext: String,
+        onContentDelta: (@Sendable (String) async -> Void)?
+    ) async throws -> Plan {
+        try await plan(
+            text,
+            context: context,
+            state: state,
+            mediaOnly: mediaOnly,
+            fixtures: fixtures,
+            persona: persona,
+            memoryContext: memoryContext
+        )
     }
 }
 
@@ -142,6 +173,29 @@ extension CompatibleBrain: TextPlanner {
             persona: persona,
             memoryContext: memoryContext,
             allowTools: true
+        )
+    }
+
+    public func planStreaming(
+        _ text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]? = nil,
+        persona: AssistantPersona = .default,
+        memoryContext: String = "",
+        onContentDelta: (@Sendable (String) async -> Void)? = nil
+    ) async throws -> Plan {
+        try await planStreamingInternal(
+            text,
+            context: context,
+            state: state,
+            mediaOnly: mediaOnly,
+            fixtures: fixtures,
+            persona: persona,
+            memoryContext: memoryContext,
+            allowTools: true,
+            onContentDelta: onContentDelta
         )
     }
 
@@ -303,6 +357,164 @@ extension CompatibleBrain: TextPlanner {
         return try validated.checked(mediaOnly: mediaOnly, desktop: false)
     }
 
+    private func planStreamingInternal(
+        _ text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]?,
+        persona: AssistantPersona,
+        memoryContext: String,
+        allowTools: Bool,
+        onContentDelta: (@Sendable (String) async -> Void)?
+    ) async throws -> Plan {
+        try Task.checkCancellation()
+        guard !mediaOnly else {
+            throw Problem.message("快捷指令入口只能控制媒体播放，请改用语音或文字直接跟我说。")
+        }
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty, !Self.containsIllegalControlCharacter(trimmedText) else {
+            throw Problem.message("没收到有效内容，请再说一遍。")
+        }
+        let allowedFixtures = allowTools ? try Self.normalizedFixtures(fixtures) : nil
+        let body = try buildRequestBody(
+            text: trimmedText,
+            context: context,
+            fixtures: allowedFixtures,
+            persona: persona,
+            memoryContext: memoryContext,
+            allowTools: allowTools,
+            stream: true
+        )
+
+        let events: AsyncThrowingStream<CompatibleStreamEvent, Error>
+        do {
+            events = try await streamChat(body)
+        } catch let problem as Problem {
+            throw problem
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch is POSIXError {
+            try Task.checkCancellation()
+            throw Problem.message("连不上模型服务，请检查一下地址和本地服务有没有开。")
+        } catch {
+            try Task.checkCancellation()
+            throw Problem.message("刚才没连上模型服务，请稍后再试。")
+        }
+
+        struct ToolCallAccumulator {
+            var id: String?
+            var name: String = ""
+            var arguments: String = ""
+        }
+
+        var accumulatedContent = ""
+        var emittedVisibleContent = false
+        var sawToolCall = false
+        var toolCallsByIndex = [Int: ToolCallAccumulator]()
+        var finishReason: String?
+
+        do {
+            for try await event in events {
+                try Task.checkCancellation()
+                switch event {
+                case .toolCallDelta(let index, let id, let name, let argumentsDelta):
+                    // Immediately mute spoken content emission once any tool_calls delta appears.
+                    sawToolCall = true
+                    var acc = toolCallsByIndex[index] ?? ToolCallAccumulator()
+                    if let id, !id.isEmpty { acc.id = id }
+                    if let name, !name.isEmpty { acc.name += name }
+                    if !argumentsDelta.isEmpty { acc.arguments += argumentsDelta }
+                    toolCallsByIndex[index] = acc
+
+                case .contentDelta(let delta):
+                    guard !delta.isEmpty else { continue }
+                    guard !Self.containsIllegalControlCharacter(delta) else {
+                        throw Problem.message("模型刚才没回复清楚，请再试一次。")
+                    }
+                    accumulatedContent += delta
+                    if !sawToolCall {
+                        if emittedVisibleContent || !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            emittedVisibleContent = true
+                            if let onContentDelta {
+                                await onContentDelta(delta)
+                            }
+                        }
+                    }
+
+                case .fallbackContent(let fullText):
+                    guard !fullText.isEmpty else { continue }
+                    guard !Self.containsIllegalControlCharacter(fullText) else {
+                        throw Problem.message("模型刚才没回复清楚，请再试一次。")
+                    }
+                    accumulatedContent += fullText
+
+                case .finishReason(let reason):
+                    if !reason.isEmpty {
+                        finishReason = reason
+                    }
+                }
+            }
+        } catch let problem as Problem {
+            throw problem
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch is POSIXError {
+            try Task.checkCancellation()
+            throw Problem.message("连不上模型服务，请检查一下地址和本地服务有没有开。")
+        } catch {
+            try Task.checkCancellation()
+            throw Problem.message("刚才没连上模型服务，请稍后再试。")
+        }
+
+        try Task.checkCancellation()
+
+        var message: [String: Any] = ["role": "assistant"]
+        if !accumulatedContent.isEmpty {
+            message["content"] = accumulatedContent
+        }
+        if !toolCallsByIndex.isEmpty {
+            let sortedIndices = toolCallsByIndex.keys.sorted()
+            var assembledCalls = [[String: Any]]()
+            assembledCalls.reserveCapacity(sortedIndices.count)
+            for idx in sortedIndices {
+                guard let acc = toolCallsByIndex[idx] else { continue }
+                var callObj: [String: Any] = [
+                    "type": "function",
+                    "function": [
+                        "name": acc.name,
+                        "arguments": acc.arguments
+                    ]
+                ]
+                if let id = acc.id {
+                    callObj["id"] = id
+                }
+                assembledCalls.append(callObj)
+            }
+            message["tool_calls"] = assembledCalls
+        }
+
+        let effectiveFinishReason: String
+        if let finishReason, !finishReason.isEmpty {
+            effectiveFinishReason = finishReason
+        } else if !toolCallsByIndex.isEmpty {
+            effectiveFinishReason = "tool_calls"
+        } else if !accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            effectiveFinishReason = "stop"
+        } else {
+            throw Problem.message("模型话没说完，我先没动，请再试一次。")
+        }
+
+        let plan = try Self.parseChoice(
+            finishReason: effectiveFinishReason,
+            message: message,
+            fixtures: allowedFixtures,
+            allowTools: allowTools
+        )
+        let validated = try Self.validateCompatiblePlan(plan)
+        return try validated.checked(mediaOnly: mediaOnly, desktop: false)
+    }
+
     // MARK: - Request Construction
 
     /// Byte-stable system prompt prefix shared across turns to maximize llama-server / Ollama prompt KV cache reuse.
@@ -330,7 +542,8 @@ extension CompatibleBrain: TextPlanner {
         fixtures: [String]?,
         persona: AssistantPersona,
         memoryContext: String,
-        allowTools: Bool
+        allowTools: Bool,
+        stream: Bool = false
     ) throws -> Data {
         let systemPrompt: String
         if !allowTools {
@@ -364,7 +577,7 @@ extension CompatibleBrain: TextPlanner {
 
         var payload: [String: Any] = [
             "model": model,
-            "stream": false,
+            "stream": stream,
             "max_tokens": allowTools ? maxTokens : min(maxTokens, 64),
             "messages": [
                 ["role": "system", "content": systemPrompt],
@@ -644,7 +857,15 @@ extension CompatibleBrain: TextPlanner {
               message["role"] as? String == "assistant" else {
             throw Problem.message("模型刚才没回复清楚，请再试一次。")
         }
+        return try parseChoice(finishReason: finishReason, message: message, fixtures: fixtures, allowTools: allowTools)
+    }
 
+    private static func parseChoice(
+        finishReason: String,
+        message: [String: Any],
+        fixtures: [String]?,
+        allowTools: Bool
+    ) throws -> Plan {
         if let refusal = message["refusal"], !(refusal is NSNull) {
             if let text = refusal as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw Problem.message("这个请求模型没法处理，我先没动。")

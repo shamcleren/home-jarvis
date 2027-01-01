@@ -1051,9 +1051,20 @@ struct BrainPanel: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Picker("语音播报（TTS）", selection: $ttsDraft.mode) {
-                        Text("开源外部服务 (Kokoro 等)").tag(LocalSpeechSettings.TTSMode.externalOpenAICompatible)
-                        Text("Apple 系统语音").tag(LocalSpeechSettings.TTSMode.appleSystem)
+                    HStack(spacing: 8) {
+                        Picker("语音播报（TTS）", selection: $ttsDraft.mode) {
+                            Text("开源外部服务 (Kokoro 等)").tag(LocalSpeechSettings.TTSMode.externalOpenAICompatible)
+                            Text("Apple 系统语音").tag(LocalSpeechSettings.TTSMode.appleSystem)
+                        }
+                        Menu("中文 TTS 预设") {
+                            ForEach(LocalTTSPreset.all) { preset in
+                                Button(preset.title) {
+                                    ttsDraft.applyPreset(preset)
+                                    summary = preset.note
+                                }
+                            }
+                        }
+                        .fixedSize()
                     }
                     if ttsDraft.mode == .externalOpenAICompatible {
                         HStack(spacing: 8) {
@@ -1087,10 +1098,14 @@ struct BrainPanel: View {
                             }
                         }
                     } else {
-                        HStack {
-                            Text("使用 macOS 原生系统语音合成 24 kHz 音频流回传 iPhone。").font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            Button("测试播报") { probeTTS() }.controlSize(.small)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("使用 macOS 原生系统语音合成 24 kHz 音频流回传 iPhone。").font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("测试播报") { probeTTS() }.controlSize(.small)
+                            }
+                            Text(LocalTTSPreset.appleSystem.note)
+                                .font(.caption2).foregroundStyle(.secondary)
                         }
                     }
                 }

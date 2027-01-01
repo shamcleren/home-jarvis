@@ -71,6 +71,7 @@ Scripts/phone.sh
 ## 架构演进与基准报告
 
 - **[产品全量功能总规划（v0.3.1 → v0.5.0）](Docs/ProductMasterPlan.md)**：11 大能力板块与 10 个分期版本的权威路线、真实代码现状与量化验收标准。
+- **[本地中文 TTS 选型与 16 GiB Mac mini 接入指南](Docs/LocalTTSGuide.md)**：16 GiB 机型内存预算、`Kokoro-82M`（已实测）与 `CosyVoice2` / `Qwen3-TTS (MLX-Audio)` / `Apple Enhanced` 对比及一键预设接入。
 - **[本地优先与开源路线图](Docs/LocalFirstRoadmap.md)**：v0.2–v0.5 的模型解耦、离线语音、统一执行权限和社区发布计划。完整离线语音是规划目标，并非当前版本能力。
 - **Realtime 实时语音架构**：详见 [Realtime 实时语音与混合中枢架构设计](Docs/RealtimeArchitecture.md)。
 - **[Benchmark 评测报告](Docs/BenchmarkReport.md)**：`Scripts/benchmark.sh` 覆盖语音与文字回合，分数用于同口径回归。脚本会使用已安装应用的服务配置，建议在隔离的测试环境运行。

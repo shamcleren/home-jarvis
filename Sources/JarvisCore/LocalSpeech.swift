@@ -817,6 +817,92 @@ public struct OpenAICompatibleTTS: LocalTTSProvider, Sendable {
     }
 }
 
+// MARK: - Local TTS Presets
+
+/// Curated local Chinese TTS presets for zero-dependency OpenAI-compatible speech endpoints
+/// and native Apple system speech fallback.
+public struct LocalTTSPreset: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let usesAppleSystem: Bool
+    public let address: String
+    public let model: String
+    public let voice: String
+    public let responseFormat: OpenAICompatibleTTS.ResponseFormat
+    public let speed: Double
+    public let note: String
+
+    public static let kokoroXiaoxiao = LocalTTSPreset(
+        id: "kokoro_zf_xiaoxiao",
+        title: "Kokoro-FastAPI（标准普通话女声 zf_xiaoxiao）",
+        usesAppleSystem: false,
+        address: "http://127.0.0.1:8880/v1",
+        model: "kokoro",
+        voice: "zf_xiaoxiao",
+        responseFormat: .pcm,
+        speed: 1.0,
+        note: "默认推荐（Mac mini 16 GiB 已实测）：Apache-2.0、支持流式 24kHz PCM，RSS ~600–880 MB、TTFB ~230–335 ms。"
+    )
+
+    public static let kokoroYunxi = LocalTTSPreset(
+        id: "kokoro_zm_yunxi",
+        title: "Kokoro-FastAPI（标准普通话男声 zm_yunxi）",
+        usesAppleSystem: false,
+        address: "http://127.0.0.1:8880/v1",
+        model: "kokoro",
+        voice: "zm_yunxi",
+        responseFormat: .pcm,
+        speed: 1.0,
+        note: "Kokoro-82M 标准普通话男声，与 zf_xiaoxiao 共用同一本机 Kokoro-FastAPI 服务。"
+    )
+
+    public static let cosyVoice2 = LocalTTSPreset(
+        id: "cosyvoice2_openai_bridge",
+        title: "CosyVoice2 / 拟人口语中文（OpenAI 兼容桥接）",
+        usesAppleSystem: false,
+        address: "http://127.0.0.1:8881/v1",
+        model: "cosyvoice2-0.5b",
+        voice: "zh_female_natural",
+        responseFormat: .pcm,
+        speed: 1.0,
+        note: "待实机验证候选：通过本机 OpenAI 兼容 /v1/audio/speech 桥接接入，可按实际服务调整端口与音色名。"
+    )
+
+    public static let qwen3TTSMLX = LocalTTSPreset(
+        id: "qwen3_tts_mlx_audio",
+        title: "Qwen3-TTS / MLX-Audio（Apple Silicon 本地）",
+        usesAppleSystem: false,
+        address: "http://127.0.0.1:8882/v1",
+        model: "mlx-community/Qwen3-TTS",
+        voice: "zh_female_warm",
+        responseFormat: .pcm,
+        speed: 1.0,
+        note: "待实机验证候选：面向 Apple Silicon MLX-Audio 的 OpenAI 兼容服务模板，请按本机服务调整模型与音色名。"
+    )
+
+    public static let appleSystem = LocalTTSPreset(
+        id: "apple_system_enhanced",
+        title: "Apple 本机系统语音（需安装非 Siri 增强包）",
+        usesAppleSystem: true,
+        address: "",
+        model: "",
+        voice: "",
+        responseFormat: .pcm,
+        speed: 1.0,
+        note: "macOS 对第三方签名 App 隐藏 Siri 音色，建议在「系统设置 → 辅助功能 → 朗读内容 → 系统声音」下载增强/优质中文包后启用。"
+    )
+
+    public static let recommended: LocalTTSPreset = .kokoroXiaoxiao
+
+    public static let all: [LocalTTSPreset] = [
+        .kokoroXiaoxiao,
+        .kokoroYunxi,
+        .cosyVoice2,
+        .qwen3TTSMLX,
+        .appleSystem
+    ]
+}
+
 // MARK: - Ephemeral HTTP Transport
 
 private enum SpeechHTTP {

@@ -277,6 +277,8 @@ final class LocalVoicePipeline {
         let path: String
         let asrMs: Int
         let planMs: Int
+        let llmTTFTMs: Int
+        let firstAudioMs: Int
         let ttsTTFBMs: Int
         let ttsTotalMs: Int
         let e2eMs: Int
@@ -304,6 +306,8 @@ final class LocalVoicePipeline {
     private var activeLink: RealtimeLink?
     private var pcm24kBuffer = Data()
     private var activeTask: Task<Void, Never>?
+    private var activeTTSTask: Task<Void, Error>?
+    private var activeClauseContinuation: AsyncStream<String>.Continuation?
 
     // Streaming Apple on-device Mandarin ASR state
     private var appleASRContinuation: AsyncThrowingStream<Data, Error>.Continuation?
@@ -531,6 +535,8 @@ final class LocalVoicePipeline {
         var path = "llm"
         var asrMs = 0
         var planMs = 0
+        var llmTTFTMs = -1
+        var firstAudioMs = -1
         var ttsTTFBMs = -1
         var ttsTotalMs = 0
         var canceled = false
@@ -545,6 +551,8 @@ final class LocalVoicePipeline {
                 path: path,
                 asrMs: asrMs,
                 planMs: planMs,
+                llmTTFTMs: llmTTFTMs,
+                firstAudioMs: firstAudioMs,
                 ttsTTFBMs: ttsTTFBMs,
                 ttsTotalMs: ttsTotalMs,
                 e2eMs: e2eMs,
@@ -552,7 +560,7 @@ final class LocalVoicePipeline {
             )
             lastTurnMetrics = metrics
             Self.latencyLogger.info(
-                "voice_turn path=\(metrics.path, privacy: .public) asr_ms=\(metrics.asrMs) plan_ms=\(metrics.planMs) tts_ttfb_ms=\(metrics.ttsTTFBMs) tts_total_ms=\(metrics.ttsTotalMs) e2e_ms=\(metrics.e2eMs) canceled=\(metrics.canceled)"
+                "voice_turn path=\(metrics.path, privacy: .public) asr_ms=\(metrics.asrMs) plan_ms=\(metrics.planMs) llm_ttft_ms=\(metrics.llmTTFTMs) first_audio_ms=\(metrics.firstAudioMs) tts_ttfb_ms=\(metrics.ttsTTFBMs) tts_total_ms=\(metrics.ttsTotalMs) e2e_ms=\(metrics.e2eMs) canceled=\(metrics.canceled)"
             )
             if let controller {
                 let route: AuditRoute = path == "fast" ? .fastPath : controller.lastTurnRoute
@@ -573,6 +581,33 @@ final class LocalVoicePipeline {
                     latencyMs: e2eMs,
                     canceled: canceled
                 ))
+            }
+        }
+
+        func cleanupStreamingTTS() {
+            activeClauseContinuation?.finish()
+            activeClauseContinuation = nil
+            activeTTSTask?.cancel()
+            activeTTSTask = nil
+        }
+
+        func sendPCMChunk(_ chunk: Data, ttsStart: ContinuousClock.Instant) throws {
+            try checkActive(token: token)
+            guard !chunk.isEmpty else { return }
+            if ttsTTFBMs < 0 {
+                ttsTTFBMs = Self.elapsedMs(since: ttsStart)
+            }
+            if firstAudioMs < 0 {
+                firstAudioMs = Self.elapsedMs(since: turnStart)
+            }
+            if chunk.count <= LocalAudioCodec.defaultTTSFrameBytes && chunk.count.isMultiple(of: 2) {
+                link.sendAudioDown(chunk)
+            } else {
+                let slices = LocalAudioCodec.chunkPCM24k(chunk, frameBytes: LocalAudioCodec.defaultTTSFrameBytes)
+                for slice in slices {
+                    try checkActive(token: token)
+                    link.sendAudioDown(slice)
+                }
             }
         }
 
@@ -603,8 +638,42 @@ final class LocalVoicePipeline {
             link.send(.userTranscript(turnID: turnID, text: transcript, isFinal: true))
 
             // Stage 2: Planning & execution through unified Controller pipeline
+            // With compatible LLM streaming enabled, spoken clauses are piped directly into an ordered TTS queue
+            // so the first 24 kHz PCM frame reaches iPhone while the LLM is still generating subsequent clauses.
             controller.recordRealtimeStatus(id: turnID, label: "我想想…", activity: .thinking, completed: false)
             link.send(.toolStatus(turnID: turnID, label: "我想想…", activity: .thinking, completed: false, observing: nil))
+
+            let prefetchedTTS = try? resolveAndValidateTTS(controller: controller)
+            let (clauseStream, clauseContinuation) = AsyncStream<String>.makeStream()
+            activeClauseContinuation = clauseContinuation
+
+            var clauseBuffer = StreamingClauseBuffer()
+            var streamedAnyText = false
+            var streamedAnyClause = false
+            var streamingTTSStart: ContinuousClock.Instant?
+
+            let ttsConsumerTask: Task<Void, Error>?
+            if let ttsProvider = prefetchedTTS {
+                let consumer = Task<Void, Error> { @MainActor [weak self] in
+                    for await clause in clauseStream {
+                        guard let self else { throw CancellationError() }
+                        try self.checkActive(token: token)
+                        if streamingTTSStart == nil {
+                            streamingTTSStart = .now
+                        }
+                        let start = streamingTTSStart ?? .now
+                        for try await chunk in ttsProvider.synthesize(clause) {
+                            try sendPCMChunk(chunk, ttsStart: start)
+                        }
+                    }
+                    guard let self else { throw CancellationError() }
+                    try self.checkActive(token: token)
+                }
+                activeTTSTask = consumer
+                ttsConsumerTask = consumer
+            } else {
+                ttsConsumerTask = nil
+            }
 
             let planStart = ContinuousClock.now
             let reply = await controller.handle(.text(transcript), turnID: turnID, progress: { [weak self] update in
@@ -616,7 +685,23 @@ final class LocalVoicePipeline {
                     completed: false,
                     observing: update.observing
                 ))
-            }, recordAudit: false, auditSource: .iphone)
+            }, recordAudit: false, auditSource: .iphone, onAssistantDelta: { [weak self] delta in
+                await MainActor.run {
+                    guard let self, self.turnGeneration == token, !Task.isCancelled else { return }
+                    if llmTTFTMs < 0 {
+                        llmTTFTMs = Self.elapsedMs(since: planStart)
+                    }
+                    streamedAnyText = true
+                    link.send(.assistantTranscriptDelta(turnID: turnID, delta: delta))
+                    if prefetchedTTS != nil {
+                        let readyClauses = clauseBuffer.append(delta)
+                        for clause in readyClauses {
+                            streamedAnyClause = true
+                            clauseContinuation.yield(clause)
+                        }
+                    }
+                }
+            })
             planMs = Self.elapsedMs(since: planStart)
             path = controller.lastTurnUsedFastPath ? "fast" : "llm"
             auditActions = reply.actions ?? []
@@ -632,39 +717,62 @@ final class LocalVoicePipeline {
             }
 
             let answerText = (reply.answer ?? reply.message).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !answerText.isEmpty {
-                link.send(.assistantTranscriptDelta(turnID: turnID, delta: answerText))
-            }
 
-            // Stage 3: Streaming local TTS -> 24 kHz mono Int16 PCM `audioDown` chunks
-            if !answerText.isEmpty {
-                let ttsProvider = try resolveAndValidateTTS(controller: controller)
-                try checkActive(token: token)
+            // Stage 3: Complete streaming TTS or synthesize non-streamed reply (fast path / tool calls / fallback)
+            if streamedAnyText && prefetchedTTS != nil {
+                for tail in clauseBuffer.flush() {
+                    streamedAnyClause = true
+                    clauseContinuation.yield(tail)
+                }
+                clauseContinuation.finish()
+                activeClauseContinuation = nil
 
-                let ttsStart = ContinuousClock.now
-                let segments = Self.splitTTSSentences(answerText)
-                for segment in segments {
+                if let ttsConsumerTask {
+                    try await ttsConsumerTask.value
+                    activeTTSTask = nil
+                }
+
+                if streamedAnyClause {
+                    if let start = streamingTTSStart {
+                        ttsTotalMs = Self.elapsedMs(since: start)
+                    }
                     try checkActive(token: token)
-                    for try await chunk in ttsProvider.synthesize(segment) {
+                    link.send(.assistantAudioDone(turnID: turnID))
+                } else if !answerText.isEmpty {
+                    let ttsProvider = try resolveAndValidateTTS(controller: controller)
+                    try checkActive(token: token)
+                    let ttsStart = ContinuousClock.now
+                    for segment in Self.splitTTSSentences(answerText) {
                         try checkActive(token: token)
-                        guard !chunk.isEmpty else { continue }
-                        if ttsTTFBMs < 0 {
-                            ttsTTFBMs = Self.elapsedMs(since: ttsStart)
-                        }
-                        if chunk.count <= LocalAudioCodec.defaultTTSFrameBytes && chunk.count.isMultiple(of: 2) {
-                            link.sendAudioDown(chunk)
-                        } else {
-                            let slices = LocalAudioCodec.chunkPCM24k(chunk, frameBytes: LocalAudioCodec.defaultTTSFrameBytes)
-                            for slice in slices {
-                                try checkActive(token: token)
-                                link.sendAudioDown(slice)
-                            }
+                        for try await chunk in ttsProvider.synthesize(segment) {
+                            try sendPCMChunk(chunk, ttsStart: ttsStart)
                         }
                     }
+                    ttsTotalMs = Self.elapsedMs(since: ttsStart)
+                    try checkActive(token: token)
+                    link.send(.assistantAudioDone(turnID: turnID))
                 }
-                ttsTotalMs = Self.elapsedMs(since: ttsStart)
-                try checkActive(token: token)
-                link.send(.assistantAudioDone(turnID: turnID))
+            } else {
+                cleanupStreamingTTS()
+                if !streamedAnyText && !answerText.isEmpty {
+                    link.send(.assistantTranscriptDelta(turnID: turnID, delta: answerText))
+                }
+                if !answerText.isEmpty {
+                    let ttsProvider = try resolveAndValidateTTS(controller: controller)
+                    try checkActive(token: token)
+
+                    let ttsStart = ContinuousClock.now
+                    let segments = Self.splitTTSSentences(answerText)
+                    for segment in segments {
+                        try checkActive(token: token)
+                        for try await chunk in ttsProvider.synthesize(segment) {
+                            try sendPCMChunk(chunk, ttsStart: ttsStart)
+                        }
+                    }
+                    ttsTotalMs = Self.elapsedMs(since: ttsStart)
+                    try checkActive(token: token)
+                    link.send(.assistantAudioDone(turnID: turnID))
+                }
             }
 
             try checkActive(token: token)
@@ -686,10 +794,12 @@ final class LocalVoicePipeline {
             emitMetrics()
             clearTurnIfMatching(token: token)
         } catch is CancellationError {
+            cleanupStreamingTTS()
             canceled = true
             emitMetrics()
             clearTurnIfMatching(token: token)
         } catch {
+            cleanupStreamingTTS()
             guard turnGeneration == token, !Task.isCancelled else {
                 canceled = true
                 emitMetrics()
@@ -882,6 +992,10 @@ final class LocalVoicePipeline {
     }
 
     private func cancelActiveWork(notifyController: Bool, finishActiveTurnAsInterrupted: Bool) {
+        activeClauseContinuation?.finish()
+        activeClauseContinuation = nil
+        activeTTSTask?.cancel()
+        activeTTSTask = nil
         activeTask?.cancel()
         activeTask = nil
         appleASRContinuation?.finish(throwing: CancellationError())
@@ -906,6 +1020,10 @@ final class LocalVoicePipeline {
 
     private func clearTurnIfMatching(token: UInt64) {
         guard turnGeneration == token else { return }
+        activeClauseContinuation?.finish()
+        activeClauseContinuation = nil
+        activeTTSTask?.cancel()
+        activeTTSTask = nil
         activeTask = nil
         appleASRTask = nil
         activeTurnID = nil

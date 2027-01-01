@@ -3,7 +3,7 @@
 > 权威分期规划文档 · 最后更新：2027-01-01 · 基线提交：`ec90d10`（`main`）
 >
 > 定位：开源、本地优先（Local-First）的中文家庭 AI 助手（Mac mini 中枢 + iPhone 随身交互 + 可选 NAS 联动）。
-> 相关设计文档：[本地优先与开源路线图](LocalFirstRoadmap.md) · [Realtime 实时语音架构](RealtimeArchitecture.md) · [Benchmark 评测报告](BenchmarkReport.md)。
+> 相关设计文档：[本地优先与开源路线图](LocalFirstRoadmap.md) · [Realtime 实时语音架构](RealtimeArchitecture.md) · [本地中文 TTS 选型指南](LocalTTSGuide.md) · [Benchmark 评测报告](BenchmarkReport.md)。
 
 ## 推进原则与状态口径
 
