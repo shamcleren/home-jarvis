@@ -457,7 +457,8 @@ private actor RoutingSignal {
         }
         controller.configureCompatible(brain)
 
-        // 1. Pure chat exposes only media_control + memory (never home_status), no home inventory, no entity IDs, and no desktop/app state.
+        // 1. Pure chat keeps the exact same KV-cache-stable tool schema (7 tools) when home bindings exist,
+        //    while strictly leaking zero HA entity IDs and zero desktop/app state.
         let chat = await controller.handle(text: "今天适合散步吗")
         #expect(chat.warning != true)
         #expect(chat.answer == "今天天气不错，适合出门走走。")
@@ -465,17 +466,20 @@ private actor RoutingSignal {
         let chatRaw = try #require(await recorder.last())
         let chatReq = try decodeJSON(chatRaw)
         let chatTools = try #require(chatReq["tools"] as? [JSONDict])
-        #expect(chatTools.count == 5)
+        #expect(chatTools.count == 7)
         let chatToolNames = chatTools.compactMap { ($0["function"] as? JSONDict)?["name"] as? String }
         #expect(chatToolNames == [
+            CompatibleBrain.statusToolName,
+            CompatibleBrain.homeControlToolName,
             CompatibleBrain.mediaToolName,
             CompatibleBrain.memoryToolName,
             CompatibleBrain.macControlToolName,
             CompatibleBrain.librarySearchToolName,
             CompatibleBrain.familyUtilityToolName
         ])
+        let chatSystem = try #require(((chatReq["messages"] as? [JSONDict])?.first)?["content"] as? String)
         let chatDump = String(decoding: chatRaw, as: UTF8.self)
-        for forbidden in ["客厅灯", "厨房灯", "房间开关左路", "衣帽间主灯", "观影模式", "关掉所有灯", "light.", "switch.", "scene.", "iphone.", "目标应用", CompatibleBrain.statusToolName] {
+        for forbidden in ["light.", "switch.", "scene.", "iphone.", "目标应用"] {
             #expect(!chatDump.contains(forbidden))
         }
 
@@ -495,15 +499,21 @@ private actor RoutingSignal {
         #expect(query2.provider == "qwen3:4b")
         #expect(await recorder.count() == callsBeforeFast)
 
-        // 3b. Complex read-only question falls back to LLM with minimal context (only matched fixture + memory).
+        // 3b. Complex read-only question falls back to LLM with byte-identical KV-cache system prefix & tools,
+        //     zero leaked entity IDs, and includes recent conversation memory.
         let query3 = await controller.handle(.text("帮我确认一下卧室灯现在是什么情况"))
         #expect(query3.warning != true)
         #expect(query3.answer == "卧室灯现在是关着的。")
         let query3Raw = try #require(await recorder.last())
+        let query3Req = try decodeJSON(query3Raw)
+        let query3System = try #require(((query3Req["messages"] as? [JSONDict])?.first)?["content"] as? String)
+        #expect(query3System == chatSystem)
+        let query3User = try #require(((query3Req["messages"] as? [JSONDict])?.last)?["content"] as? String)
         let query3Dump = String(decoding: query3Raw, as: UTF8.self)
         #expect(query3Dump.contains("卧室灯"))
         #expect(query3Dump.contains("已查询衣帽间主灯"))
-        for forbidden in ["客厅灯", "厨房灯", "观影模式", "关掉所有灯", "switch.left", "light.living", "目标应用", "已关", "switch."] {
+        #expect(!query3User.contains("已关"))
+        for forbidden in ["switch.left", "light.living", "目标应用", "switch."] {
             #expect(!query3Dump.contains(forbidden))
         }
 

@@ -177,6 +177,21 @@ public struct AuditLogEntry: Codable, Identifiable, Equatable, Sendable {
             canceled: canceled
         )
     }
+
+    /// Unified audit verification rule:
+    /// - Any warning or cancellation is unverified (`false`).
+    /// - Any turn whose user intent required tool execution (home query/control/app launch) MUST have
+    ///   at least one real action in `actionsExecuted` to be marked `verified == true`.
+    public static func resolveVerified(
+        actionsExecuted: [String],
+        warning: Bool,
+        canceled: Bool,
+        requiresActionExecution: Bool
+    ) -> Bool {
+        if warning || canceled { return false }
+        if requiresActionExecution && actionsExecuted.isEmpty { return false }
+        return true
+    }
 }
 
 public struct AuditSummaryStats: Equatable, Sendable {

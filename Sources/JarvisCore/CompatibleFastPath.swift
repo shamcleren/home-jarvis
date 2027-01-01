@@ -14,6 +14,11 @@ public enum CompatibleFastPath {
         case media(ToolCall)
     }
 
+    public enum DeterministicHomeControl: Equatable, Sendable {
+        case control([ToolCall])
+        case unbound(deviceName: String, action: Tool)
+    }
+
     private static let maxHomeTargets = 6
 
     private static let quoteOrHypotheticalMarkers = [
@@ -41,13 +46,13 @@ public enum CompatibleFastPath {
         "灯", "开关", "房间", "卧室", "主卧", "客厅", "厨房", "过道", "衣帽间", "小房间", "家电", "米家"
     ]
 
-    private static let politePrefixes = ["请", "麻烦", "帮我", "给我"]
+    private static let politePrefixes = ["请你", "请", "麻烦你", "麻烦", "帮我", "给我", "你帮我", "你给我", "你"]
 
     private static let queryPrefixes = ["查询一下", "查一下", "查询", "查查", "看一下", "看看"]
 
     private static let statusSuffixes = [
         "开着没有", "亮着没有", "关着没有",
-        "是什么状态", "状态怎么样",
+        "是什么状态", "状态怎么样", "是什么情况", "什么情况",
         "开着吗", "亮着吗", "关着吗",
         "开着没", "亮着没", "关着没",
         "开了吗", "关了吗", "亮了吗",
@@ -55,7 +60,27 @@ public enum CompatibleFastPath {
         "在线吗", "的状态", "状态"
     ]
 
-    private static let preSuffixModifiers = ["是不是", "现在", "目前", "是否", "还"]
+    private static let preSuffixModifiers = ["是不是", "现在", "目前", "是否", "还", "都"]
+
+    private static let wholeHomeStatusExactPhrases: Set<String> = [
+        "家里现在是什么情况", "家里现在什么情况", "家里是什么情况", "家里什么情况",
+        "现在家里是什么情况", "现在家里什么情况", "家里现在怎么样", "家里什么状态",
+        "家里现在什么状态", "家里情况怎么样",
+        "现在家里的灯是什么情况", "家里的灯现在是什么情况", "家里的灯是什么情况",
+        "家里的灯什么情况", "现在家里灯是什么情况", "家里灯是什么情况", "家里灯什么情况",
+        "家里的灯现在什么状态", "家里的灯是什么状态", "家里的灯什么状态",
+        "现在家里的灯什么状态", "家里的灯怎么样",
+        "家里有哪些灯开着", "有哪些灯开着", "哪几盏灯开着", "哪些灯开着",
+        "有哪些灯亮着", "哪些灯亮着", "家里还有灯开着吗", "还有灯开着吗",
+        "家里有灯开着吗", "有灯开着吗", "家里灯都关了吗", "家里的灯都关了吗",
+        "所有灯都关了吗", "所有灯开着吗", "全屋灯什么状态", "全屋灯开着吗",
+        "家里的灯开着吗", "家里灯开着吗", "查一下家里的灯", "看看家里的灯",
+        "看看家里现在什么情况", "查一下家里现在什么情况"
+    ]
+
+    private static let appOpenVerbs = ["打开一下", "打开", "开启", "启动", "切换到", "切到"]
+    private static let appOpenForbiddenMarkers = ["搜", "搜索", "找", "看", "播放", "点", "点击", "输入", "发给"]
+    private static let appOpenTrailingNoise = ["应用", "软件", "app", "App", "APP", "一下", "下", "吧", "啊", "呀"]
 
     private static let mediaTable: [String: ToolCall] = [
         "暂停": ToolCall(.pause),
@@ -124,14 +149,211 @@ public enum CompatibleFastPath {
             return .media(mediaCall)
         }
 
-        // 2. Single-intent read-only home status query with 100% exact bound device match.
+        // 2. Single-intent read-only home status query (whole-home colloquial or 100% exact bound device match).
         let readOnlyBindings = bindings.filter { !$0.isScene && $0.phoneName == nil }
-        if !readOnlyBindings.isEmpty,
-           let statusCalls = matchHomeStatus(targets.current, targets: targets, readOnlyBindings: readOnlyBindings) {
-            return .homeStatus(statusCalls)
+        if !readOnlyBindings.isEmpty {
+            if let wholeHomeCalls = matchWholeHomeStatus(trimmed, readOnlyBindings: readOnlyBindings) {
+                return .homeStatus(wholeHomeCalls)
+            }
+            if let statusCalls = matchHomeStatus(targets.current, targets: targets, readOnlyBindings: readOnlyBindings) {
+                return .homeStatus(statusCalls)
+            }
         }
 
         return nil
+    }
+
+    private static func matchWholeHomeStatus(
+        _ raw: String,
+        readOnlyBindings: [HomeBinding]
+    ) -> [ToolCall]? {
+        var compact = raw.filter { !$0.isWhitespace }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "？?。.!！"))
+        guard !compact.isEmpty else { return nil }
+        guard !compact.contains(where: { "，,；;。.!！?？".contains($0) }) else { return nil }
+        for prefix in politePrefixes where compact.hasPrefix(prefix) {
+            compact.removeFirst(prefix.count)
+            break
+        }
+        guard wholeHomeStatusExactPhrases.contains(compact) else { return nil }
+        let selected = Array(readOnlyBindings.prefix(maxHomeTargets))
+        guard !selected.isEmpty else { return nil }
+        return selected.map { ToolCall(.homeStatus, text: $0.name) }
+    }
+
+    /// Deterministic fallback parser for explicit whitelisted Mac app launch when a local LLM fails to emit `mac_control`.
+    public static func parseDeterministicMacOpenApp(_ raw: String, bindings: [HomeBinding]) -> ToolCall? {
+        guard !raw.contains("?"), !raw.contains("？"),
+              !raw.contains("，"), !raw.contains(","),
+              !raw.contains("；"), !raw.contains(";") else {
+            return nil
+        }
+        if quoteOrHypotheticalMarkers.contains(where: raw.contains) { return nil }
+        if negationOrCompoundMarkers.contains(where: raw.contains) { return nil }
+        if raw.contains("取消") { return nil }
+        if appOpenForbiddenMarkers.contains(where: raw.contains) { return nil }
+        if homeVocabulary.contains(where: raw.contains) { return nil }
+        if bindings.contains(where: { !$0.name.isEmpty && raw.contains($0.name) }) { return nil }
+
+        var compact = raw.filter { !$0.isWhitespace }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。.!！"))
+        guard !compact.isEmpty else { return nil }
+
+        for prefix in politePrefixes where compact.hasPrefix(prefix) {
+            compact.removeFirst(prefix.count)
+            break
+        }
+        var matchedVerb = false
+        for verb in appOpenVerbs where compact.hasPrefix(verb) {
+            compact.removeFirst(verb.count)
+            matchedVerb = true
+            break
+        }
+        guard matchedVerb, !compact.isEmpty else { return nil }
+
+        var stripped = true
+        while stripped {
+            stripped = false
+            for suffix in appOpenTrailingNoise where compact.hasSuffix(suffix) {
+                compact.removeLast(suffix.count)
+                stripped = true
+                break
+            }
+        }
+        guard !compact.isEmpty else { return nil }
+        guard let app = try? MacAppCatalog.resolve(compact) else { return nil }
+        return ToolCall(.macOpenApp, text: app.canonicalName)
+    }
+
+    /// Deterministic fallback parser for explicit single-device household switch/light control when a local LLM
+    /// fails to emit `tool_calls`. Strictly enforces anti-accidental-write safety boundaries (negation, quote,
+    /// hypothetical, retraction, compound instructions).
+    public static func parseDeterministicHomeControl(
+        _ sentence: String,
+        targets: HomeTargets,
+        bindings: [HomeBinding],
+        rooms: [RoomLighting: String] = [:]
+    ) -> DeterministicHomeControl? {
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 240,
+              !trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            return nil
+        }
+        // Hard anti-accidental-write gate: never trigger on negations, quotes, hypotheticals, or retractions.
+        guard !ExecutionPolicy.isWriteSuppressedByUtterance(trimmed) else { return nil }
+        if quoteOrHypotheticalMarkers.contains(where: trimmed.contains) { return nil }
+        if negationOrCompoundMarkers.contains(where: trimmed.contains) { return nil }
+        if trimmed.contains("取消") || trimmed.contains("？") || trimmed.contains("?") { return nil }
+
+        // Split on clause separators (whitespace or punctuation) and inspect the trailing imperative clause
+        // (e.g. "我看你没有打开啊 你把客厅灯关了" -> "你把客厅灯关了").
+        let rawClauses = trimmed
+            .components(separatedBy: CharacterSet(charactersIn: " \t\n，,。！!；;"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !rawClauses.isEmpty else { return nil }
+
+        let candidates = rawClauses.count == 1 ? [rawClauses[0]] : [rawClauses.last!, trimmed]
+        for clause in candidates {
+            if let parsed = parseSingleHomeControlClause(clause, targets: targets, bindings: bindings, rooms: rooms) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    private static func parseSingleHomeControlClause(
+        _ clause: String,
+        targets: HomeTargets,
+        bindings: [HomeBinding],
+        rooms: [RoomLighting: String]
+    ) -> DeterministicHomeControl? {
+        var compact = clause.filter { !$0.isWhitespace }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。.!！，,；;"))
+        guard !compact.isEmpty else { return nil }
+
+        // Strip conversational lead-ins ("那你给我", "你帮我", "请", "麻烦", etc.).
+        let leadIns = ["那你帮我", "那你给我", "那帮我", "那给我", "那你", "那", "你帮我", "你给我", "请你", "请", "麻烦你", "麻烦", "帮我", "给我", "替我", "你"]
+        var strippedLead = true
+        while strippedLead {
+            strippedLead = false
+            for prefix in leadIns where compact.hasPrefix(prefix) {
+                compact.removeFirst(prefix.count)
+                strippedLead = true
+                break
+            }
+        }
+        // Strip trailing modal particles.
+        let tailParticles = ["一下吧", "一下啊", "一下", "吧", "啊", "呀", "啦", "呗", "好吗", "谢谢"]
+        var strippedTail = true
+        while strippedTail {
+            strippedTail = false
+            for suffix in tailParticles where compact.hasSuffix(suffix) {
+                compact.removeLast(suffix.count)
+                strippedTail = true
+                break
+            }
+        }
+        guard !compact.isEmpty else { return nil }
+
+        let onVerbs = ["打开", "开启", "点亮", "开一下", "开了", "开"]
+        let offVerbs = ["关闭", "关掉", "关上", "熄灭", "关一下", "关了", "关"]
+
+        var action: Tool?
+        var rawTarget: String?
+
+        // Pattern 1: "把<target><verb>" / "将<target><verb>" (e.g. "把客厅灯关了", "把阳台灯打开")
+        if compact.hasPrefix("把") || compact.hasPrefix("将") {
+            let body = String(compact.dropFirst())
+            if let verb = offVerbs.first(where: { body.hasSuffix($0) }) {
+                action = .homeOff
+                rawTarget = String(body.dropLast(verb.count))
+            } else if let verb = onVerbs.first(where: { body.hasSuffix($0) }) {
+                action = .homeOn
+                rawTarget = String(body.dropLast(verb.count))
+            }
+        }
+
+        // Pattern 2: "<verb><target>" (e.g. "打开阳台灯", "关掉客厅灯")
+        if action == nil {
+            if let verb = offVerbs.first(where: { compact.hasPrefix($0) && $0.count >= 2 }) {
+                action = .homeOff
+                rawTarget = String(compact.dropFirst(verb.count))
+            } else if let verb = onVerbs.first(where: { compact.hasPrefix($0) && $0.count >= 2 }) {
+                action = .homeOn
+                rawTarget = String(compact.dropFirst(verb.count))
+            }
+        }
+
+        guard let resolvedAction = action, var targetName = rawTarget?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !targetName.isEmpty else {
+            return nil
+        }
+        if targetName.hasPrefix("一下") { targetName.removeFirst(2) }
+        if targetName.hasSuffix("的") { targetName.removeLast() }
+        guard !targetName.isEmpty, targetName.count <= 24 else { return nil }
+
+        // Must look like a household fixture or match a known binding (avoid matching apps like "腾讯视频").
+        let normalizedTarget = normalizeFixturePhrase(targetName)
+        if let bound = ExecutionPolicy.resolveBinding(normalizedTarget, in: bindings, rooms: rooms)
+            ?? ExecutionPolicy.resolveBinding(targetName, in: bindings, rooms: rooms) {
+            guard !bound.isScene else { return nil }
+            return .control([ToolCall(resolvedAction, text: bound.name)])
+        }
+
+        // Also check displayName mapping from HomeTargets.
+        for device in bindings where !device.isScene {
+            if targets.displayName(device) == normalizedTarget || targets.displayName(device) == targetName {
+                return .control([ToolCall(resolvedAction, text: device.name)])
+            }
+        }
+
+        // Unbound household fixture (e.g. "阳台灯", "书房灯"): only classify as unbound if it clearly names a fixture.
+        let fixtureEndings = ["灯", "开关", "台灯", "吊灯", "筒灯", "射灯", "吸顶灯", "灯带", "夜灯"]
+        guard fixtureEndings.contains(where: { normalizedTarget.hasSuffix($0) }) else {
+            return nil
+        }
+        return .unbound(deviceName: normalizedTarget, action: resolvedAction)
     }
 
     private static func passesSafetyGate(_ text: String) -> Bool {
@@ -295,5 +517,146 @@ public enum CompatibleFastPath {
             s = String(s.dropLast("的灯".count)) + "灯"
         }
         return s
+    }
+}
+
+/// Code-level runtime anti-hallucination guardrail for compatible/local LLM turns.
+/// Detects utterances that require real tool execution and blocks fabricated plain-text success/state replies
+/// when `actionsExecuted` is empty.
+public enum CompatibleResponseGuard {
+    public enum ActionIntent: Equatable, Sendable {
+        case homeStatusQuery
+        case homeControl
+        case macOpenApp
+    }
+
+    private static let nonActionMarkers = [
+        "他说", "她说", "刚才说", "刚说", "转述", "引用",
+        "如果", "假如", "要是", "万一", "假设",
+        "别打开", "别关闭", "别关掉", "别开启", "别开", "别关", "别动",
+        "不要打开", "不要关闭", "不要关掉", "不要开", "不要关", "不要动",
+        "不用打开", "不用关闭", "不用关掉", "不用开", "不用关",
+        "先别开", "先别关", "先别动", "算了",
+        "「", "」", "“", "”", "\""
+    ]
+
+    private static let homeControlVerbs = [
+        "打开", "开启", "点亮", "关闭", "关掉", "关上", "熄灭",
+        "调暗", "调亮", "调到", "开灯", "关灯", "切换场景", "切换模式"
+    ]
+
+    private static let homeTargetKeywords = [
+        "灯", "开关", "客厅", "厨房", "卧室", "主卧", "过道", "衣帽间", "小房间", "阳台", "书房", "卫生间", "玄关", "全屋", "场景"
+    ]
+
+    private static let statusQueryKeywords = [
+        "什么情况", "什么状态", "开着吗", "亮着吗", "关着吗", "开了吗", "关了吗", "亮了吗",
+        "开没开", "关没关", "亮没亮", "哪些灯", "哪几盏灯", "有灯开着", "状态怎么样", "查一下"
+    ]
+
+    private static let fabricatedActionReplyMarkers = [
+        "已打开", "已经打开", "打开了", "已为您打开", "帮你打开了", "为你打开",
+        "已关闭", "已经关闭", "关上了", "关掉了", "已为您关闭", "帮你关了", "帮你关掉",
+        "已调到", "已经调到", "已调暗", "已调亮", "已切换", "已经切换", "已执行", "已经执行",
+        "好的，打开", "好的，已打开", "好的，关", "好的，已经"
+    ]
+
+    private static let fabricatedHomeStateMarkers = [
+        "亮着", "开着", "熄着", "关着", "在书房", "在客厅", "在卧室", "看动画片", "看书", "在二楼", "在一楼"
+    ]
+
+    /// Classifies whether the utterance clearly requests a real tool action (home query, home control, or app launch).
+    /// Returns `nil` for pure chitchat, negations, quotes, or hypotheticals.
+    public static func detectActionIntent(_ sentence: String, bindings: [HomeBinding]) -> ActionIntent? {
+        let compact = sentence.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return nil }
+        if nonActionMarkers.contains(where: compact.contains) { return nil }
+
+        let mentionsBound = bindings.contains { !$0.name.isEmpty && compact.contains($0.name) }
+        let mentionsHomeWord = mentionsBound || homeTargetKeywords.contains(where: compact.contains)
+
+        // 1. Explicit home control (control verb + home target).
+        if mentionsHomeWord && homeControlVerbs.contains(where: compact.contains) {
+            return .homeControl
+        }
+        // Also catch "把<homeTarget>关了/开了"
+        if mentionsHomeWord && (compact.contains("把") || compact.contains("将")) && (compact.contains("关") || compact.contains("开")) {
+            return .homeControl
+        }
+
+        // 2. Home status query (home/家里 + status question).
+        if (mentionsHomeWord || compact.contains("家里")) && statusQueryKeywords.contains(where: compact.contains) {
+            return .homeStatusQuery
+        }
+
+        // 3. Explicit app launch ("打开<app>" / "启动<app>" without home words).
+        if !mentionsHomeWord && (compact.contains("打开") || compact.contains("启动")) {
+            for app in MacAppCatalog.whitelist {
+                let canonical = app.canonicalName.lowercased().filter { !$0.isWhitespace }
+                let lower = compact.lowercased()
+                if lower.contains(canonical) || app.aliases.contains(where: lower.contains) {
+                    return .macOpenApp
+                }
+            }
+        }
+
+        return nil
+    }
+
+    /// Returns `true` if the model produced a zero-tool plain-text reply that falsely claims an action succeeded
+    /// or fabricates real-time household/light state without calling any tool.
+    public static func isFabricatedReply(_ reply: String, intent: ActionIntent?) -> Bool {
+        let compact = reply.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return false }
+
+        // Explicit honest refusals / clarifications are NOT fabrications.
+        let honestMarkers = ["没绑定", "未绑定", "没找到", "未找到", "无法", "不能", "暂不支持", "仅支持", "没有安装", "未安装", "请检查", "未执行", "没能"]
+        if honestMarkers.contains(where: compact.contains) {
+            return false
+        }
+
+        if fabricatedActionReplyMarkers.contains(where: compact.contains) {
+            return true
+        }
+        if intent == .homeStatusQuery && fabricatedHomeStateMarkers.contains(where: compact.contains) {
+            return true
+        }
+        return false
+    }
+
+    /// Detects perfunctory non-action acknowledgements (e.g. "好的。") when an action intent got zero tool calls.
+    public static func isPerfunctoryAckReply(_ reply: String) -> Bool {
+        let compact = reply.filter { !$0.isWhitespace && !$0.isPunctuation }
+        let perfunctory: Set<String> = ["好", "好的", "好哒", "好呀", "没问题", "行", "收到", "明白", "OK", "ok"]
+        return perfunctory.contains(compact)
+    }
+
+    /// Formats an honest, concise Mandarin error message when an unbound device is requested.
+    public static func unboundDeviceReply(deviceName: String, availableBindings: [HomeBinding]) -> String {
+        let usable = availableBindings.filter { !$0.isScene && $0.phoneName == nil }.map(\.name)
+        if usable.isEmpty {
+            return "家里还没绑定「\(deviceName)」，目前也没有可控制的已绑定设备。"
+        }
+        let preview = usable.prefix(6).joined(separator: "、")
+        return "家里还没找到「\(deviceName)」，目前可以控制的设备有：\(preview)。"
+    }
+
+    /// Formats an honest error message when a fabricated zero-tool reply is intercepted at runtime.
+    public static func interceptedReply(for intent: ActionIntent?, availableBindings: [HomeBinding]) -> String {
+        switch intent {
+        case .homeControl:
+            let usable = availableBindings.filter { !$0.isScene && $0.phoneName == nil }.map(\.name)
+            if usable.isEmpty {
+                return "刚才没有实际执行设备操作，家里目前还没有已绑定的可控制设备。"
+            }
+            let preview = usable.prefix(6).joined(separator: "、")
+            return "刚才没有实际执行设备操作，请再明确说一下设备名称（如\(preview)）和开关动作。"
+        case .homeStatusQuery:
+            return "刚才没能查到家里的实时设备状态，请确认 Home Assistant 连接后再试一次。"
+        case .macOpenApp:
+            return "刚才没有实际打开应用，请再明确说一次要打开的应用名称。"
+        case nil:
+            return "刚才没有实际执行这项操作，请再明确说一遍。"
+        }
     }
 }

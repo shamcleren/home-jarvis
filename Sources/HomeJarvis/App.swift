@@ -70,9 +70,15 @@ import JarvisLink
         }
         if CommandLine.arguments.contains("--device-status") { CloudSetup.deviceStatus(model) }
         maintenance = Task { [model] in
+            var tickCount = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(for:.seconds(2)) } catch { break }
-                model.refreshPermissions()
+                tickCount += 1
+                // Avoid calling CGPreflightScreenCaptureAccess() every 2s (which triggers TCCAccessRequest IPC);
+                // only re-check permissions periodically while missing and when the app is active.
+                if (!model.screenAuthorized || !model.accessibilityAuthorized) && NSApp.isActive && tickCount % 15 == 0 {
+                    model.refreshPermissions()
+                }
                 model.maintainListener()
                 model.scheduleCatalog()
             }

@@ -1007,14 +1007,22 @@ final class Controller {
                 let answerSnippet = feedback.answer ?? feedback.message
                 let combinedSummary = rawSummary.isEmpty ? answerSnippet : "\(rawSummary) → \(answerSnippet)"
                 let isCanceled = feedback.message.contains("已停止") || feedback.message.contains("已取消")
+                let actionsExecuted = feedback.actions ?? []
+                let requiresAction = CompatibleResponseGuard.detectActionIntent(rawSummary, bindings: effectiveHomeBindings) != nil
+                let verified = AuditLogEntry.resolveVerified(
+                    actionsExecuted: actionsExecuted,
+                    warning: feedback.warning == true,
+                    canceled: isCanceled,
+                    requiresActionExecution: requiresAction
+                )
                 let entry = AuditLogEntry(
                     memberName: memberName.isEmpty ? "默认成员" : memberName,
                     source: auditSource,
                     route: route,
                     outbound: outbound,
                     summary: combinedSummary,
-                    actionsExecuted: feedback.actions ?? [],
-                    verified: feedback.warning != true,
+                    actionsExecuted: actionsExecuted,
+                    verified: verified,
                     latencyMs: elapsedMs,
                     canceled: isCanceled
                 )
@@ -1166,6 +1174,30 @@ final class Controller {
                 if result == item.device.name + "已开" { return name + "开着呢。" }
                 if result == item.device.name + "已关" { return name + "现在是关着的。" }
                 return result + "。"
+            }
+            if items.count >= 3 {
+                var onNames = [String]()
+                var offCount = 0
+                var otherDetails = [String]()
+                for (item, result) in zip(items, results) {
+                    let name = targets?.displayName(item.device) ?? item.device.name
+                    if result == item.device.name + "已开" || result.hasPrefix(item.device.name + "已开，") {
+                        onNames.append(name)
+                    } else if result == item.device.name + "已关" {
+                        offCount += 1
+                    } else {
+                        otherDetails.append(result)
+                    }
+                }
+                if otherDetails.isEmpty {
+                    if onNames.isEmpty {
+                        return reply("家里的 \(items.count) 台设备目前都是关着的。")
+                    }
+                    if offCount == 0 {
+                        return reply("\(onNames.joined(separator: "、"))目前都开着。")
+                    }
+                    return reply("目前\(onNames.joined(separator: "、"))开着，其余 \(offCount) 台设备都是关着的。")
+                }
             }
             return reply(answers.joined())
         }
@@ -1825,24 +1857,23 @@ final class Controller {
                         thought = thinkingPhrase()
                     }
                     reportStep(thought, activity: .thinking)
-                    // Focused fixtures take precedence; otherwise expose bound home inventory only when the utterance mentions household concepts.
-                    let fixtures: [String]?
-                    if let focusedNames = targets.allowedNames, !focusedNames.isEmpty {
-                        fixtures = focusedNames
-                    } else if Self.mentionsHousehold(sentence, bindings: activeBindings) {
-                        let allBound = activeBindings.map { targets.displayName($0) }
-                        fixtures = allBound.isEmpty ? nil : allBound
-                    } else {
-                        fixtures = nil
-                    }
+                    // Always pass a deterministic, byte-stable fixture inventory when home bindings exist
+                    // so llama-server / Ollama prompt KV cache stays hot across every turn (chat, query, control, app launch).
+                    let stableFixtures = Self.stableCompatibleFixtures(bindings: activeBindings, rooms: rooms)
                     let state: String
-                    if let fixtures, !fixtures.isEmpty {
-                        state = "已绑定家庭设备：" + fixtures.map { "「\($0)」" }.joined(separator: "、")
+                    if let stableFixtures, !stableFixtures.isEmpty {
+                        state = "已绑定家庭设备：" + stableFixtures.map { "「\($0)」" }.joined(separator: "、")
                     } else {
                         state = "支持对话与低风险媒体控制"
                     }
                     let currentMember = activeMember?.memoryMemberKey ?? (memberName.isEmpty ? nil : memberName)
                     let memoryContext = await memoryStore.promptContext(member: currentMember, maxItems: 6, maxChars: 360)
+                    let actionIntent = CompatibleResponseGuard.detectActionIntent(sentence, bindings: activeBindings)
+                    // Keep SSE streaming transport active when caller supplied `onAssistantDelta`,
+                    // but mute speculative TTS deltas whenever the turn clearly requires tool execution
+                    // so a hallucinated zero-tool reply can NEVER be spoken before our runtime guardrail checks it.
+                    let useStreamingTransport = onAssistantDelta != nil
+                    let streamingDeltaHandler: (@Sendable (String) async -> Void)? = actionIntent == nil ? onAssistantDelta : nil
                     lastTurnRoute = .localLLM
                     let proposal: Plan
                     do {
@@ -1852,10 +1883,11 @@ final class Controller {
                             context: previous,
                             state: state,
                             mediaOnly: false,
-                            fixtures: fixtures,
+                            fixtures: stableFixtures,
                             persona: persona,
                             memoryContext: memoryContext,
-                            onContentDelta: onAssistantDelta
+                            useStreaming: useStreamingTransport,
+                            onContentDelta: streamingDeltaHandler
                         )
                     } catch {
                         if error is CancellationError { throw error }
@@ -1892,6 +1924,51 @@ final class Controller {
                     let validatedProposal = try CompatibleBrain.validateCompatiblePlan(proposal)
                     if validatedProposal.steps.isEmpty {
                         let plain = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        let fabricated = CompatibleResponseGuard.isFabricatedReply(plain.reply, intent: actionIntent)
+                        let needsDeterministicRecovery = fabricated || CompatibleResponseGuard.isPerfunctoryAckReply(plain.reply)
+                        if needsDeterministicRecovery {
+                            if let appStep = CompatibleFastPath.parseDeterministicMacOpenApp(sentence, bindings: activeBindings) {
+                                return try await executeMacOrLibrarySteps([appStep], entry: .compatible, sentence: sentence)
+                            }
+                            if let deterministicControl = CompatibleFastPath.parseDeterministicHomeControl(
+                                sentence,
+                                targets: targets,
+                                bindings: activeBindings,
+                                rooms: rooms
+                            ) {
+                                switch deterministicControl {
+                                case .control(let steps):
+                                    return try await dispatchHomeSteps(
+                                        steps,
+                                        entry: .compatible,
+                                        targets: targets,
+                                        sentence: sentence
+                                    )
+                                case .unbound(let deviceName, _):
+                                    let honest = CompatibleResponseGuard.unboundDeviceReply(
+                                        deviceName: deviceName,
+                                        availableBindings: activeBindings
+                                    )
+                                    return reply(honest, warning: true)
+                                }
+                            }
+                            if actionIntent == .homeStatusQuery && !readOnlyBindings.isEmpty {
+                                let queryTargets = Array(readOnlyBindings.prefix(6)).map { ToolCall(.homeStatus, text: $0.name) }
+                                return try await dispatchHomeSteps(
+                                    queryTargets,
+                                    entry: .compatible,
+                                    targets: targets,
+                                    sentence: sentence
+                                )
+                            }
+                            if fabricated {
+                                let honest = CompatibleResponseGuard.interceptedReply(
+                                    for: actionIntent,
+                                    availableBindings: activeBindings
+                                )
+                                return reply(honest, warning: true)
+                            }
+                        }
                         remember(sentence + " → " + plain.reply, channel: channel)
                         return reply(plain.reply)
                     }
@@ -1914,7 +1991,14 @@ final class Controller {
                                 targets.resolve(validatedProposal)
                             ).checked(mediaOnly: false, desktop: false)
                         } else {
-                            resolvedPlan = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                            let checkedHome = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                            let normalizedSteps = checkedHome.steps.map { step -> ToolCall in
+                                if let bound = ExecutionPolicy.resolveBinding(step.text, in: activeBindings, rooms: rooms) {
+                                    return ToolCall(step.action, value: step.value, text: bound.name)
+                                }
+                                return step
+                            }
+                            resolvedPlan = Plan(reply: checkedHome.reply, steps: normalizedSteps)
                         }
                         return try await dispatchHomeSteps(
                             resolvedPlan.steps,
@@ -1929,7 +2013,7 @@ final class Controller {
                         sentence: sentence,
                         session: session,
                         readOnlyBindings: readOnlyBindings,
-                        allowedFixtures: fixtures
+                        allowedFixtures: stableFixtures
                     ) {
                     case .homeStatus(let items):
                         return try await readHomeStatuses(items, targets: targets, sentence: sentence)
@@ -2124,9 +2208,10 @@ final class Controller {
         fixtures: [String]?,
         persona: AssistantPersona = .default,
         memoryContext: String = "",
+        useStreaming: Bool = false,
         onContentDelta: (@Sendable (String) async -> Void)? = nil
     ) async throws -> Plan {
-        if let onContentDelta {
+        if useStreaming || onContentDelta != nil {
             return try await planner.planStreaming(
                 text,
                 context: context,
@@ -2147,6 +2232,27 @@ final class Controller {
             persona: persona,
             memoryContext: memoryContext
         )
+    }
+
+    /// Produces a deterministic, sorted fixture name list for compatible-mode LLM calls so the system prompt
+    /// and tool enum prefix stay byte-identical across every turn (maximizing llama-server KV cache reuse).
+    static func stableCompatibleFixtures(bindings: [HomeBinding], rooms: [RoomLighting: String]) -> [String]? {
+        guard !bindings.isEmpty else { return nil }
+        var names = Set<String>()
+        for device in bindings {
+            let trimmed = device.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                names.insert(trimmed)
+            }
+        }
+        for room in RoomLighting.allCases {
+            guard let id = rooms[room], !id.isEmpty,
+                  bindings.contains(where: { $0.entity == id && !$0.isScene }) else { continue }
+            let alias = room == .bedroom ? "卧室灯" : "衣帽间主灯"
+            names.insert(alias)
+        }
+        let sorted = names.sorted()
+        return sorted.isEmpty ? nil : sorted
     }
 
     private static func mentionsHousehold(_ sentence: String, bindings: [HomeBinding]) -> Bool {

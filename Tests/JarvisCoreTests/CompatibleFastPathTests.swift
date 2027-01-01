@@ -188,4 +188,305 @@ private actor FastPathCallCounter {
         #expect(await llmCalls.count == 1)
         #expect(await ha.posts.isEmpty)
     }
+
+    // MARK: - P0 Real-Device Anti-Hallucination, Tool Dispatch, KV Prefix & Audit Regression Tests
+
+    @Test func wholeHomeColloquialQueriesAndDeterministicParsersPreserveSafetyBoundaries() throws {
+        let bindings = try HomeBinding.parse("""
+        客厅灯=switch.ke_ting_deng
+        厨房灯=switch.kitchen
+        卧室灯=switch.bedroom
+        过道灯=switch.hall
+        阳台灯备用=scene.balcony
+        """)
+        let targets1 = try HomeTargets("家里现在是什么情况", bindings: bindings, rooms: [:])
+        let m1 = CompatibleFastPath.match("家里现在是什么情况", targets: targets1, bindings: bindings)
+        #expect(m1 == .homeStatus([
+            ToolCall(.homeStatus, text: "客厅灯"),
+            ToolCall(.homeStatus, text: "厨房灯"),
+            ToolCall(.homeStatus, text: "卧室灯"),
+            ToolCall(.homeStatus, text: "过道灯")
+        ]))
+
+        let targets2 = try HomeTargets("现在家里的灯是什么情况", bindings: bindings, rooms: [:])
+        #expect(CompatibleFastPath.match("现在家里的灯是什么情况", targets: targets2, bindings: bindings) == m1)
+
+        let targets3 = try HomeTargets("有哪些灯开着？", bindings: bindings, rooms: [:])
+        #expect(CompatibleFastPath.match("有哪些灯开着？", targets: targets3, bindings: bindings) == m1)
+
+        // Deterministic home control fallback recognizes both bound devices and unbound fixtures.
+        let unboundTargets = try HomeTargets("那你给我打开阳台灯吧", bindings: bindings, rooms: [:])
+        #expect(
+            CompatibleFastPath.parseDeterministicHomeControl("那你给我打开阳台灯吧", targets: unboundTargets, bindings: bindings)
+            == .unbound(deviceName: "阳台灯", action: .homeOn)
+        )
+
+        let boundTargets = try HomeTargets("我看你没有打开啊 你把客厅灯关了", bindings: bindings, rooms: [:])
+        #expect(
+            CompatibleFastPath.parseDeterministicHomeControl("我看你没有打开啊 你把客厅灯关了", targets: boundTargets, bindings: bindings)
+            == .control([ToolCall(.homeOff, text: "客厅灯")])
+        )
+
+        // Deterministic app launch parser matches whitelisted apps and rejects negations/search/admin apps.
+        #expect(
+            CompatibleFastPath.parseDeterministicMacOpenApp("你打开腾讯视频", bindings: bindings)
+            == ToolCall(.macOpenApp, text: "腾讯视频")
+        )
+        #expect(CompatibleFastPath.parseDeterministicMacOpenApp("别打开腾讯视频", bindings: bindings) == nil)
+        #expect(CompatibleFastPath.parseDeterministicMacOpenApp("打开腾讯视频搜流浪地球", bindings: bindings) == nil)
+        #expect(CompatibleFastPath.parseDeterministicMacOpenApp("打开终端", bindings: bindings) == nil)
+
+        // Negations, quotes, and hypotheticals must NEVER trigger deterministic home control.
+        for unsafe in ["别关客厅灯", "他说把客厅灯关了", "如果客厅灯开着就关掉", "算了别开阳台灯"] {
+            let t = try HomeTargets(unsafe, bindings: bindings, rooms: [:])
+            #expect(CompatibleFastPath.parseDeterministicHomeControl(unsafe, targets: t, bindings: bindings) == nil)
+        }
+    }
+
+    @Test @MainActor func realDeviceHallucinationCasesExecuteRealToolsOrBlockFabricationsAndRecordHonestAudit() async throws {
+        actor VerificationHA {
+            var states: [String: String]
+            var gets = [String]()
+            var posts = [String]()
+
+            init(_ initial: [String: String]) { self.states = initial }
+
+            func send(_ request: URLRequest) throws -> (Data, Int) {
+                let method = (request.httpMethod ?? "GET").uppercased()
+                let path = request.url?.path ?? ""
+                if method == "POST" {
+                    posts.append(path)
+                    if let body = request.httpBody,
+                       let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                       let entity = obj["entity_id"] as? String {
+                        if path.hasSuffix("/turn_off") { states[entity] = "off" }
+                        if path.hasSuffix("/turn_on") { states[entity] = "on" }
+                    }
+                    return (Data("[]".utf8), 200)
+                }
+                gets.append(path)
+                guard path.hasPrefix("/api/states/") else { return (Data(), 404) }
+                let entity = String(path.dropFirst("/api/states/".count))
+                let doc: [String: Any] = [
+                    "entity_id": entity,
+                    "state": states[entity] ?? "off",
+                    "attributes": [:] as [String: Any]
+                ]
+                return (try JSONSerialization.data(withJSONObject: doc), 200)
+            }
+        }
+
+        actor RequestCapture {
+            var bodies = [Data]()
+            func record(_ data: Data) { bodies.append(data) }
+            func all() -> [Data] { bodies }
+        }
+
+        let ha = VerificationHA([
+            "switch.ke_ting_deng": "on",
+            "switch.kitchen": "off",
+            "switch.bedroom": "off",
+            "switch.hall": "off"
+        ])
+        let capture = RequestCapture()
+        var openedApps = [String]()
+        let auditFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jarvis-p0-audit-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: auditFile) }
+        let auditStore = AuditLogStore(fileURL: auditFile)
+
+        let macService = MacControlService(
+            statusProvider: { _ in
+                MacSystemSnapshot(diskAvailableGB: 100, diskTotalGB: 256, memoryUsedGB: 6, memoryTotalGB: 16)
+            },
+            appOpener: { app in
+                openedApps.append(app.canonicalName)
+                return "已打开\(app.canonicalName)。"
+            }
+        )
+
+        let controller = Controller(
+            macControl: macService,
+            auditLogStore: auditStore
+        )
+        controller.applyDataPolicy(.local)
+        controller.automatic = true
+        controller.confirmationMode = .autonomous
+        controller.bindings = try HomeBinding.parse("""
+        客厅灯=switch.ke_ting_deng
+        厨房灯=switch.kitchen
+        卧室灯=switch.bedroom
+        过道灯=switch.hall
+        """)
+        controller.hub = try HomeHub(address: "http://127.0.0.1:8123", key: "fixture", verificationDelaysMs: [1]) {
+            try await ha.send($0)
+        }
+
+        // Simulate a badly-behaved 7B model that NEVER emits tool_calls and fabricates fake success replies!
+        let lying7B = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11435/v1"),
+            model: "qwen2.5:7b-instruct",
+            policy: .local
+        ) { request in
+            let raw = try #require(request.httpBody)
+            await capture.record(raw)
+            let obj = try #require(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+            let userMsg = ((obj["messages"] as? [[String: Any]])?.last)?["content"] as? String ?? ""
+            let current = userMsg.components(separatedBy: "当前输入：\n").last ?? userMsg
+            let replyText: String
+            if current.contains("阳台灯") {
+                replyText = "阳台灯已打开。"
+            } else if current.contains("客厅灯") {
+                replyText = "客厅灯已经关闭了。"
+            } else if current.contains("腾讯视频") {
+                replyText = "好的，打开腾讯视频应用。"
+            } else {
+                replyText = "今天心情不错。"
+            }
+            let resp: [String: Any] = [
+                "choices": [[
+                    "finish_reason": "stop",
+                    "message": ["role": "assistant", "content": replyText]
+                ]]
+            ]
+            return (try JSONSerialization.data(withJSONObject: resp), 200)
+        }
+        controller.configureCompatible(lying7B)
+
+        // Case 1 & 2: Whole-home status queries hit fast path -> real HA GETs, zero hallucination, 0 LLM calls.
+        let r1 = await controller.handle(.text("家里现在是什么情况"))
+        #expect(r1.warning != true)
+        #expect(controller.lastTurnUsedFastPath)
+        #expect(r1.answer?.contains("客厅灯") == true)
+        #expect(r1.answer?.contains("书房") != true)
+        #expect((r1.actions ?? []).count == 4)
+
+        let r2 = await controller.handle(.text("现在家里的灯是什么情况"))
+        #expect(r2.warning != true)
+        #expect(controller.lastTurnUsedFastPath)
+        #expect(r2.answer?.contains("客厅灯") == true)
+        #expect(await capture.all().isEmpty)
+
+        // Case 3: Unbound device "阳台灯" -> fabricated "阳台灯已打开。" is blocked; honest unbound error lists real devices.
+        let r3 = await controller.handle(.text("那你给我打开阳台灯吧"))
+        #expect(r3.warning == true)
+        #expect(r3.answer?.contains("阳台灯") == true)
+        #expect(r3.answer?.contains("客厅灯") == true)
+        #expect(r3.answer?.contains("已打开") != true)
+        #expect((r3.actions ?? []).isEmpty)
+
+        // Case 4: "我看你没有打开啊 你把客厅灯关了" -> fabricated reply intercepted & deterministically executed + verified on HA!
+        let r4 = await controller.handle(.text("我看你没有打开啊 你把客厅灯关了"))
+        #expect(r4.warning != true)
+        #expect(r4.answer?.contains("客厅灯") == true)
+        #expect(await ha.posts.contains("/api/services/switch/turn_off"))
+        #expect(await ha.states["switch.ke_ting_deng"] == "off")
+        #expect(!(r4.actions ?? []).isEmpty)
+
+        // Case 5: "你打开腾讯视频" -> fabricated reply intercepted & deterministically launches whitelisted app via MacControl!
+        let r5 = await controller.handle(.text("你打开腾讯视频"))
+        #expect(r5.warning != true)
+        #expect(openedApps == ["腾讯视频"])
+        #expect(!(r5.actions ?? []).isEmpty)
+
+        // Case 6: Plain chitchat still works and shares byte-identical KV-cache system + tools prefix with turns 3, 4, 5!
+        let r6 = await controller.handle(.text("今天过得怎么样"))
+        #expect(r6.warning != true)
+        #expect(r6.answer == "今天心情不错。")
+
+        let captured = await capture.all()
+        #expect(captured.count == 4)
+        var systemPrompts = [String]()
+        var serializedTools = [Data]()
+        for raw in captured {
+            let obj = try #require(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+            let sys = try #require(((obj["messages"] as? [[String: Any]])?.first)?["content"] as? String)
+            systemPrompts.append(sys)
+            let toolsObj = try #require(obj["tools"])
+            serializedTools.append(try JSONSerialization.data(withJSONObject: toolsObj, options: [.sortedKeys]))
+            #expect((obj["temperature"] as? Double ?? -1) <= 0.15)
+        }
+        for i in 1..<captured.count {
+            #expect(systemPrompts[i] == systemPrompts[0], "System prompt prefix must stay byte-identical for KV cache reuse")
+            #expect(serializedTools[i] == serializedTools[0], "Tools schema prefix must stay byte-identical for KV cache reuse")
+        }
+
+        // Verify AuditLogEntry.verified correctness (wait briefly for async audit recording tasks).
+        try await Task.sleep(for: .milliseconds(80))
+        let entries = await auditStore.list(limit: 20)
+        let unboundAudit = try #require(entries.first { $0.summary.contains("阳台灯") })
+        #expect(unboundAudit.actionsExecuted.isEmpty)
+        #expect(unboundAudit.verified == false)
+
+        let turnOffAudit = try #require(entries.first { $0.summary.contains("客厅灯关了") })
+        #expect(!turnOffAudit.actionsExecuted.isEmpty)
+        #expect(turnOffAudit.verified == true)
+
+        let openAppAudit = try #require(entries.first { $0.summary.contains("腾讯视频") })
+        #expect(!openAppAudit.actionsExecuted.isEmpty)
+        #expect(openAppAudit.verified == true)
+    }
+
+    @Test func auditResolveVerifiedRejectsZeroActionOnActionIntent() {
+        #expect(!AuditLogEntry.resolveVerified(actionsExecuted: [], warning: false, canceled: false, requiresActionExecution: true))
+        #expect(!AuditLogEntry.resolveVerified(actionsExecuted: ["已打开客厅灯"], warning: true, canceled: false, requiresActionExecution: true))
+        #expect(!AuditLogEntry.resolveVerified(actionsExecuted: ["已打开客厅灯"], warning: false, canceled: true, requiresActionExecution: true))
+        #expect(AuditLogEntry.resolveVerified(actionsExecuted: ["已打开客厅灯"], warning: false, canceled: false, requiresActionExecution: true))
+        #expect(AuditLogEntry.resolveVerified(actionsExecuted: [], warning: false, canceled: false, requiresActionExecution: false))
+    }
+
+    @Test func sseRepeatedFunctionNameInDeltaDoesNotDuplicateToolName() async throws {
+        let endpoint = try CompatibleEndpoint("http://127.0.0.1:11435/v1")
+        func sseLine(_ obj: [String: Any]) throws -> Data {
+            let json = try JSONSerialization.data(withJSONObject: obj)
+            return Data("data: \(String(decoding: json, as: UTF8.self))\n\n".utf8)
+        }
+        let c1 = try sseLine([
+            "choices": [[
+                "delta": [
+                    "role": "assistant",
+                    "tool_calls": [[
+                        "index": 0,
+                        "id": "call_llama_1",
+                        "type": "function",
+                        "function": ["name": "home_control", "arguments": "{\"action\":\"turn_off\","]
+                    ]]
+                ],
+                "finish_reason": NSNull()
+            ]]
+        ])
+        let c2 = try sseLine([
+            "choices": [[
+                "delta": [
+                    "tool_calls": [[
+                        "index": 0,
+                        "function": ["name": "home_control", "arguments": "\"target\":\"客厅灯\"}"]
+                    ]]
+                ],
+                "finish_reason": "tool_calls"
+            ]]
+        ])
+        let brain = try CompatibleBrain(
+            endpoint: endpoint,
+            model: "qwen2.5:7b-instruct",
+            policy: .local,
+            streamTransport: { _ in
+                let stream = AsyncThrowingStream<Data, Error> { continuation in
+                    continuation.yield(c1)
+                    continuation.yield(c2)
+                    continuation.yield(Data("data: [DONE]\n".utf8))
+                    continuation.finish()
+                }
+                return (stream, 200, "text/event-stream")
+            }
+        )
+        let plan = try await brain.planStreaming(
+            "把客厅灯关了",
+            context: [],
+            state: "",
+            mediaOnly: false,
+            fixtures: ["客厅灯"]
+        )
+        #expect(plan.steps == [ToolCall(.homeOff, text: "客厅灯")])
+    }
 }

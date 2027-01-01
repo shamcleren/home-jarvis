@@ -423,7 +423,7 @@ extension CompatibleBrain: TextPlanner {
                     sawToolCall = true
                     var acc = toolCallsByIndex[index] ?? ToolCallAccumulator()
                     if let id, !id.isEmpty { acc.id = id }
-                    if let name, !name.isEmpty { acc.name += name }
+                    if let name, !name.isEmpty, acc.name != name { acc.name += name }
                     if !argumentsDelta.isEmpty { acc.arguments += argumentsDelta }
                     toolCallsByIndex[index] = acc
 
@@ -524,6 +524,7 @@ extension CompatibleBrain: TextPlanner {
 
     private static let toolSystemBasePrefix = """
     调用工具必须使用标准 tool_calls，严禁在纯文本中输出工具名、参数或伪代码。
+    硬规则：严禁编造不存在的家人、房间、楼层或设备状态；未调用工具前禁止猜测实时家居状态，更禁止未调用工具就回复“已打开/已关闭/已执行/已打开应用”。
     支持本机媒体与音量控制（\(mediaToolName)）、本机长期记忆读写（\(memoryToolName)：remember=记住偏好/习惯/家庭信息，recall=回忆或查询已记住的事，forget=忘掉指定记忆）、Mac mini 常用安全操作（\(macControlToolName)：system_status=查本机磁盘内存与服务状态，open_app=打开常用观影或系统应用）、只读搜索已添加的 NAS 影音与家庭文档（\(librarySearchToolName)），以及家庭日常工具与复合情景（\(familyUtilityToolName)：计时器/提醒、采购清单/待办/备忘、家居简报、执行自定义情景如看电影/晚安）。
     严禁执行关机、重启、删文件、任意命令或桌面点击；遇到这类要求直接用简短中文提醒暂不自动执行。
     若用户否定家居操作但同时要求媒体控制（如不关灯但暂停电影或调音量），忽略被否定的家居部分，只用 tool_calls 调用 \(mediaToolName)。
@@ -532,8 +533,8 @@ extension CompatibleBrain: TextPlanner {
 
     private static let homeToolsSystemSuffix = """
     已开放家居查询（\(statusToolName)）与家居控制（\(homeControlToolName)），最多\(maxQueryTargets)项不重复。
-    询问设备状态（如开着吗、亮着吗、关着吗）调用 \(statusToolName)；明确要求开关灯、调亮度或切换场景时调用 \(homeControlToolName)。
-    只操作清单中已绑定的设备；未在清单中的设备绝不调用工具，直接自然告知家里还没绑定这台设备。
+    询问设备状态（如开着吗、亮着吗、关着吗、家里灯什么情况）必须调用 \(statusToolName)；明确要求开关灯、调亮度或切换场景时必须调用 \(homeControlToolName)，严禁只口头回复“已打开/已关闭”。
+    只操作清单中已绑定的设备；未在清单中的设备绝不调用工具，也绝不声称已打开或已关闭，直接告知家里还没绑定这台设备。
     """
 
     private func buildRequestBody(
@@ -550,13 +551,13 @@ extension CompatibleBrain: TextPlanner {
             systemPrompt = Self.probeSystemPrompt
         } else {
             var sections = [persona.systemPrefix(), Self.toolSystemBasePrefix]
-            let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanMemory.isEmpty {
-                sections.append("本机长期记忆（跨模型共享，回答偏好与习惯时优先参考）：\n\(cleanMemory)")
-            }
             if let fixtures {
                 let list = fixtures.map { "「\($0)」" }.joined(separator: "、")
                 sections.append(Self.homeToolsSystemSuffix + "\n已绑定设备：\(list)。")
+            }
+            let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanMemory.isEmpty {
+                sections.append("本机长期记忆（跨模型共享，回答偏好与习惯时优先参考）：\n\(cleanMemory)")
             }
             systemPrompt = sections.joined(separator: "\n")
         }
@@ -578,6 +579,7 @@ extension CompatibleBrain: TextPlanner {
         var payload: [String: Any] = [
             "model": model,
             "stream": stream,
+            "temperature": allowTools ? 0.1 : 0.0,
             "max_tokens": allowTools ? maxTokens : min(maxTokens, 64),
             "messages": [
                 ["role": "system", "content": systemPrompt],

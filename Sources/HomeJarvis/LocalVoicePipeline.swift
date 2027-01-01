@@ -570,6 +570,15 @@ final class LocalVoicePipeline {
                 )
                 let req = recognizedTranscript ?? "iPhone 语音"
                 let summaryText = auditAnswer.isEmpty ? req : "\(req) → \(auditAnswer)"
+                let requiresAction = recognizedTranscript.map {
+                    CompatibleResponseGuard.detectActionIntent($0, bindings: controller.effectiveHomeBindings) != nil
+                } ?? false
+                let verified = AuditLogEntry.resolveVerified(
+                    actionsExecuted: auditActions,
+                    warning: !auditVerified,
+                    canceled: canceled,
+                    requiresActionExecution: requiresAction
+                )
                 controller.recordAuditEntry(AuditLogEntry(
                     memberName: controller.memberName.isEmpty ? "默认成员" : controller.memberName,
                     source: .iphone,
@@ -577,7 +586,7 @@ final class LocalVoicePipeline {
                     outbound: outbound,
                     summary: summaryText,
                     actionsExecuted: auditActions,
-                    verified: auditVerified && !canceled,
+                    verified: verified,
                     latencyMs: e2eMs,
                     canceled: canceled
                 ))
