@@ -38,6 +38,10 @@ public enum Tool: String, Codable, CaseIterable, Sendable {
     public var household:Bool { [.homeStatus,.homeOn,.homeOff,.homeBrightness,.homeScene].contains(self) }
     case memoryRemember, memoryRecall, memoryForget
     public var isMemory: Bool { [.memoryRemember, .memoryRecall, .memoryForget].contains(self) }
+    case macSystemStatus, macOpenApp, librarySearch, macDangerousAction
+    public var isMacSafe: Bool { self == .macSystemStatus || self == .macOpenApp }
+    public var isLibrary: Bool { self == .librarySearch }
+    public var isMacDangerous: Bool { self == .macDangerousAction }
     case macAction, openApp, inspect, click, type, enter, tencentSearch, tencentPlay, orcaMessage
 
     public var media: Bool {
@@ -75,6 +79,10 @@ public struct ToolCall: Codable, Equatable, Sendable {
         case .homeStatus,.homeOn,.homeOff,.homeScene: return !text.isEmpty && value == 0
         case .memoryRemember, .memoryForget: return value == 0 && !text.trimmingCharacters(in: .whitespaces).isEmpty
         case .memoryRecall: return value == 0
+        case .macSystemStatus: return value == 0 && text.isEmpty
+        case .macOpenApp: return value == 0 && MacAppCatalog.isSafeAppNameInput(text)
+        case .librarySearch: return value == 0 && !text.trimmingCharacters(in: .whitespaces).isEmpty
+        case .macDangerousAction: return value == 0 && MacDangerousOperation(rawValue: text) != nil
         case .macAction: return value == 0 && MacAction(rawValue:text) != nil
         case .seek: return text.isEmpty && (-3600...3600).contains(value) && value != 0
         case .systemVolume: return text.isEmpty && (0...100).contains(value)
@@ -105,6 +113,9 @@ public struct Plan: Codable, Sendable {
         }
         if steps.contains(where: { $0.action.isMemory }), steps.count > 1 {
             throw Problem.message("记住或忘掉事情请单独说，不要和其他操作混在一起。")
+        }
+        if steps.contains(where: { $0.action.isMacSafe || $0.action.isLibrary || $0.action.isMacDangerous }), steps.count > 1 {
+            throw Problem.message("查本机状态、打开常用应用或搜文件请单独说。")
         }
         if steps.contains(where: { $0.action.household }), steps.count > 1 {
             let queries = steps.allSatisfy { $0.action == .homeStatus }
@@ -309,6 +320,7 @@ public struct CloudBrain: Sendable {
         非数值动作 value 固定为 0。只有 seek、adjustSystemVolume、systemVolume、homeBrightness 有数值。媒体键、音量、seek、systemStatus 的 text 必须为空字符串。
         播放暂停是切换键。seek 整数秒后退为负，仅发一次方向键。绝对音量用 systemVolume，0到100。调大调小用 adjustSystemVolume，调小一点 value=-10。systemStatus 查音量。看进度用 inspect 不猜。
         长期记忆：用户明确要求记住偏好/习惯/家庭信息时单步调用 memoryRemember（text 填完整事实，value=0）；回忆或问记住过什么时调用 memoryRecall（text 填关键词或空串，value=0）；要求忘掉某条记忆时调用 memoryForget（text 填关键词，value=0）。遇到否定、假设或转述引用时严禁调用 memoryRemember。
+        本机运维与文件检索：查 Mac mini 磁盘/内存/服务健康用 macSystemStatus（text=""，value=0）；打开常用观影或系统应用（如 Infuse、IINA、Safari、Chrome、音乐、电视、访达、系统设置）优先用 macOpenApp（text 填应用名，value=0）；搜索已添加的 NAS/影音/文档目录用 librarySearch（text 填关键词，value=0）；遇到关机、重启、睡眠、强制退出进程或删文件等高危要求时只能提案 macDangerousAction（text 填 shutdown/restart/sleep/force_quit/delete_file，value=0），严禁声称已执行。
         家电只用家庭工具。每个设备单独一个 step，text 必须精确复制一个「」内的别名，去掉括号，禁止包括类别或合并多个名字。查询多个设备必须分别生成多个 homeStatus。控制用 homeOn、homeOff、homeBrightness（仅调光灯，1到100）。查询与控制分开。已有场景 homeScene 必须单独调用。组和组内左右键不要重复操作。问哪些灯亮着时查询已配置的灯和照明开关。只执行明确要求的范围，纠正口误后每个目标最多一次，否定的动作不要调用。缺少范围时先追问，未配置的设备提示到「米家」添加，禁止代换、桌面操作或声称已执行。
         通用窗口和导航用 macAction，text 只填以下一个英文操作名：\(MacAction.names)。操作指定应用时先 openApp；还原最小化用 restore，最大化用 maximize。切回上一个应用只用 previousApp。用户纠正窗口位置时只用 leftHalf 或 rightHalf，不重复打开应用。切换标签是 nextTab 或 previousTab，翻页用 pageDown 或 pageUp。读前台应用用 frontApp。不要用键盘输入模拟快捷键。
         openApp 写应用名。窗口操作放最后，inspect 写问题，click 写控件，type 写原文，enter 必须最后。发送、提交、删除需用户确认。orcaMessage 仅填消息。腾讯视频搜片并播放时 steps 只有一项 tencentPlay；只搜索时只有一项 tencentSearch。它们已包含打开应用、搜索、点击，不另加 openApp、play、click 或其他步骤。text 仅为片名，value=0，默认原版正片，不付费。播放后全屏由本机处理，别追加步骤。单独要求全屏或退出全屏用 macAction 的 fullScreen 或 exitFullScreen。

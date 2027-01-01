@@ -465,9 +465,14 @@ private actor RoutingSignal {
         let chatRaw = try #require(await recorder.last())
         let chatReq = try decodeJSON(chatRaw)
         let chatTools = try #require(chatReq["tools"] as? [JSONDict])
-        #expect(chatTools.count == 2)
-        #expect((chatTools[0]["function"] as? JSONDict)?["name"] as? String == CompatibleBrain.mediaToolName)
-        #expect((chatTools[1]["function"] as? JSONDict)?["name"] as? String == CompatibleBrain.memoryToolName)
+        #expect(chatTools.count == 4)
+        let chatToolNames = chatTools.compactMap { ($0["function"] as? JSONDict)?["name"] as? String }
+        #expect(chatToolNames == [
+            CompatibleBrain.mediaToolName,
+            CompatibleBrain.memoryToolName,
+            CompatibleBrain.macControlToolName,
+            CompatibleBrain.librarySearchToolName
+        ])
         let chatDump = String(decoding: chatRaw, as: UTF8.self)
         for forbidden in ["客厅灯", "厨房灯", "房间开关左路", "衣帽间主灯", "观影模式", "关掉所有灯", "light.", "switch.", "scene.", "iphone.", "目标应用", CompatibleBrain.statusToolName] {
             #expect(!chatDump.contains(forbidden))

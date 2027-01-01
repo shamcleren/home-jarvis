@@ -247,6 +247,8 @@ struct BrainPanel: View {
     @State private var vaultRootPath = ""
     @State private var vaultReadSubdirs = ""
     @State private var vaultInboxSubdir = ""
+    @State private var libraryRoots: [String] = []
+    @State private var newLibraryRootPath = ""
     @State private var mcpServers = [MCPServerConfig]()
     @State private var newMCPName = ""
     @State private var newMCPMode = 0 // 0 = HTTP, 1 = stdio
@@ -695,6 +697,34 @@ struct BrainPanel: View {
         if panel.runModal() == .OK, let url = panel.url {
             vaultRootPath = url.path
         }
+    }
+
+    private func chooseLibraryFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "添加只读目录"
+        if panel.runModal() == .OK, let url = panel.url {
+            addLibraryRoot(url.path)
+        }
+    }
+
+    private func addLibraryRoot(_ rawPath: String) {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let updated = LibrarySearchSettings.normalizeRoots(libraryRoots + [trimmed])
+        libraryRoots = updated
+        controller.updateLibrarySearchRoots(updated, defaults: defaults)
+        newLibraryRootPath = ""
+        summary = "已添加只读检索目录"
+    }
+
+    private func removeLibraryRoot(_ path: String) {
+        let updated = libraryRoots.filter { $0 != path }
+        libraryRoots = updated
+        controller.updateLibrarySearchRoots(updated, defaults: defaults)
+        summary = "已移除只读检索目录"
     }
 
     private func addMCPServer() {
@@ -1202,6 +1232,66 @@ struct BrainPanel: View {
         }
     }
 
+    private var librarySearchSection: some View {
+        let statuses = LibrarySearchSettings.rootStatuses(for: libraryRoots)
+        return GroupBox("Mac 与 NAS 只读目录") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("添加已挂载的 NAS 影音库或家庭文档目录，语音可直接搜索文件名与轻量文档片段。")
+                    .font(.caption).foregroundStyle(.secondary)
+
+                if statuses.isEmpty {
+                    Text("尚未添加目录。未添加时语音搜文件会自动提示先在此处配置。")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.vertical, 2)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(statuses) { item in
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(item.accessible ? Color.green : Color.orange)
+                                    .frame(width: 7, height: 7)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(item.displayName).font(.callout.weight(.medium))
+                                        Text(item.accessible ? "已挂载 / 可访问" : "未挂载 / 不可访问")
+                                            .font(.caption2)
+                                            .foregroundStyle(item.accessible ? Color.green : Color.orange)
+                                    }
+                                    Text(item.path)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    removeLibraryRoot(item.path)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }.buttonStyle(.borderless)
+                                    .help("移除目录")
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    TextField("输入目录路径或点右侧选择…", text: $newLibraryRootPath)
+                        .textFieldStyle(.roundedBorder)
+                    Button("添加") { addLibraryRoot(newLibraryRootPath) }
+                        .controlSize(.small)
+                        .disabled(newLibraryRootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("选择目录…") { chooseLibraryFolder() }
+                        .controlSize(.small)
+                }
+
+                Text("安全约束：仅只读检索、自动屏蔽密钥与越界链接（拦截 .. 路径穿越、目录外符号链接、.ssh/.git/.env/*.pem/*.key 等敏感文件）。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -1230,6 +1320,8 @@ struct BrainPanel: View {
                 personaSection
 
                 memoryGovernanceSection
+
+                librarySearchSection
 
                 DisclosureGroup("本机知识库安全挂载（Markdown / Obsidian，默认关闭）") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -1348,6 +1440,7 @@ struct BrainPanel: View {
         }.frame(width: 580, height: 640).disabled(testing)
         .interactiveDismissDisabled(testing)
         .onAppear {
+            libraryRoots = controller.librarySearchRoots
             guard defaults === UserDefaults.standard else { return }
             memberName = controller.memberName
             let vaultCfg = KnowledgeVaultConfig.load()

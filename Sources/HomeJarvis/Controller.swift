@@ -52,13 +52,24 @@ final class Controller {
 
     @ObservationIgnored lazy var realtimeHub = RealtimeHub(controller: self)
     @ObservationIgnored let memoryStore: MemoryStore
+    @ObservationIgnored let macControl: MacControlService
+    @ObservationIgnored let librarySearchEngine: LibrarySearchEngine
+    @ObservationIgnored private let dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)?
     @ObservationIgnored let knowledgeVault = LocalKnowledgeVault(config: KnowledgeVaultConfig.load())
     @ObservationIgnored let mcpRegistry = MCPRegistry(configs: MCPServerConfig.loadAll())
+    var librarySearchRoots: [String] = LibrarySearchSettings.loadRoots()
     var persona: AssistantPersona = AssistantPersona.load()
     var realtimeEnabled = false
     var realtimeModel: RealtimeModel = .mini
     var realtimeVoice: RealtimeVoice = .marin
     var realtimePhoneTurn = false
+
+    func updateLibrarySearchRoots(_ roots: [String], defaults: UserDefaults? = nil) {
+        let normalized = LibrarySearchSettings.normalizeRoots(roots)
+        librarySearchRoots = normalized
+        LibrarySearchSettings.saveRoots(normalized, to: defaults ?? userDefaults ?? .standard)
+        realtimeHub.refreshSessionConfig()
+    }
 
     func updatePersona(_ next: AssistantPersona, defaults: UserDefaults? = nil) {
         let normalized = next.normalized()
@@ -107,12 +118,22 @@ final class Controller {
         media: @escaping Media.Handler = Media.perform,
         audio: @escaping AudioHandler = SystemAudio.perform,
         memoryStore: MemoryStore = MemoryStore(),
-        persona: AssistantPersona? = nil
+        persona: AssistantPersona? = nil,
+        macControl: MacControlService = MacControlService(),
+        librarySearchEngine: LibrarySearchEngine = LibrarySearchEngine(),
+        librarySearchRoots: [String]? = nil,
+        dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)? = nil
     ) {
         self.hub = hub
         self.media = media
         self.audio = audio
         self.memoryStore = memoryStore
+        self.macControl = macControl
+        self.librarySearchEngine = librarySearchEngine
+        self.dangerousMacHandler = dangerousMacHandler
+        if let librarySearchRoots {
+            self.librarySearchRoots = LibrarySearchSettings.normalizeRoots(librarySearchRoots)
+        }
         if let persona {
             self.persona = persona.normalized()
         }
@@ -387,6 +408,7 @@ final class Controller {
         confirmationMode = ExecutionPolicy.loadConfirmationMode(in: defaults)
         restrictToBoundTargets = ExecutionPolicy.loadRestrictToBoundTargets(in: defaults)
         persona = AssistantPersona.load(from: defaults)
+        librarySearchRoots = LibrarySearchSettings.loadRoots(from: defaults)
 
         let resolvedPolicy = withoutActuallyEscaping(cloudKeyLoader) { escapingLoader in
             BrainSettings.dataPolicy(defaults, loadKey: escapingLoader)
@@ -552,15 +574,40 @@ final class Controller {
             restrictToBoundTargets: restrictToBoundTargets
         )
     }
+    struct MacDangerousApproval {
+        let id = UUID()
+        let expires = ContinuousClock.now + .seconds(45)
+        let operation: MacDangerousOperation
+        let target: String?
+        let sentence: String
+        let prompt: String
+
+        var summary: String {
+            if let target, !target.isEmpty {
+                return "\(operation.label) · \(target)"
+            }
+            return operation.label
+        }
+    }
+
     var hub:HomeHub?
     enum Approval {
         case desktop(Desktop.Proposal)
         case home(HomeApproval)
+        case macDangerous(MacDangerousApproval)
         var id:UUID {
-            switch self { case .desktop(let item): item.id; case .home(let item): item.id }
+            switch self {
+            case .desktop(let item): item.id
+            case .home(let item): item.id
+            case .macDangerous(let item): item.id
+            }
         }
         var summary:String {
-            switch self { case .desktop(let item): item.summary; case .home(let item): item.summary }
+            switch self {
+            case .desktop(let item): item.summary
+            case .home(let item): item.summary
+            case .macDangerous(let item): item.summary
+            }
         }
     }
     var pending: Approval?
@@ -1011,6 +1058,88 @@ final class Controller {
                 return reply("这个操作我暂时还办不到。", warning: true)
             }
         }
+        func executeConfirmedMacDangerous(_ approval: MacDangerousApproval) async throws -> Feedback {
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            guard ContinuousClock.now < approval.expires else {
+                throw Problem.message("确认已失效，请重新说一遍。")
+            }
+            let message: String
+            if let dangerousMacHandler {
+                message = try await dangerousMacHandler(approval.operation, approval.target)
+            } else {
+                message = "出于系统安全保护，「\(approval.operation.label)」请在 Mac 本机系统菜单中手动完成。"
+            }
+            reportStep(message, true)
+            remember(approval.sentence + " → " + message, channel: channel)
+            return reply(message)
+        }
+        func executeMacOrLibrarySteps(_ steps: [ToolCall], entry: ExecutionEntry, sentence: String) async throws -> Feedback {
+            guard !shortcut else { throw Problem.message("请改用语音或手机遥控器来执行这项操作。") }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            let decision = ExecutionPolicy.evaluate(
+                steps,
+                entry: entry,
+                bindings: bindings,
+                discoveredBindings: discoveredHomeBindings + (catalog?.devices.flatMap(\.controls) ?? []),
+                rooms: rooms,
+                desktopEnabled: desktopEnabled,
+                confirmationMode: confirmationMode,
+                restrictToBoundTargets: restrictToBoundTargets
+            )
+            switch decision {
+            case .deny(let message):
+                return reply(message, warning: true)
+            case .requireConfirmation(_, let prompt, _):
+                if ExecutionPolicy.isWriteSuppressedByUtterance(sentence) {
+                    return reply("好的，先不执行。")
+                }
+                guard let only = steps.first, let op = MacDangerousOperation(rawValue: only.text) else {
+                    return reply("这个高危操作暂时无法确认。", warning: true)
+                }
+                let approval = MacDangerousApproval(
+                    operation: op,
+                    target: only.scope,
+                    sentence: sentence,
+                    prompt: prompt
+                )
+                present(.macDangerous(approval))
+                return reply(prompt)
+            case .allow:
+                guard let only = steps.first else { return reply("好的。") }
+                switch only.action {
+                case .macSystemStatus:
+                    let spoken = await queryMacSystemStatusSummary()
+                    reportStep(spoken, true, activity: .looking)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    return reply(spoken)
+                case .macOpenApp:
+                    if ExecutionPolicy.isWriteSuppressedByUtterance(sentence) {
+                        return reply("好的，先不打开应用。")
+                    }
+                    let spoken = try await macControl.openWhitelistedApp(only.text)
+                    reportStep(spoken, true)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    return reply(spoken)
+                case .librarySearch:
+                    let category = LibraryFileCategory.parseFilter(only.scope)
+                    let outcome = librarySearchEngine.search(
+                        query: only.text,
+                        roots: librarySearchRoots,
+                        category: category
+                    )
+                    let spoken = outcome.spokenSummary
+                    reportStep(spoken, true, activity: .looking)
+                    remember(sentence + " → " + spoken, channel: channel)
+                    let isWarning: Bool
+                    if case .blocked = outcome { isWarning = true } else { isWarning = false }
+                    return reply(spoken, warning: isWarning)
+                default:
+                    return reply("这个操作我暂时还办不到。", warning: true)
+                }
+            }
+        }
         do {
             switch request {
             case .ping, .stop, .interrupt, .realtimeSession: return Feedback("已连接")
@@ -1023,6 +1152,10 @@ final class Controller {
                 if case .home(let home) = pending, home.id == id {
                     pending = nil
                     return try await executeHome(home)
+                }
+                if case .macDangerous(let dangerous) = pending, dangerous.id == id {
+                    pending = nil
+                    return try await executeConfirmedMacDangerous(dangerous)
                 }
                 guard desktopEnabled, case .desktop(let action) = pending, id == action.id else { throw Problem.message("确认已失效") }
                 pending = nil
@@ -1116,6 +1249,8 @@ final class Controller {
                             switch activePending {
                             case .home(let home):
                                 return try await executeHome(home)
+                            case .macDangerous(let dangerous):
+                                return try await executeConfirmedMacDangerous(dangerous)
                             case .desktop(let action):
                                 guard desktopEnabled else { throw Problem.message("确认已失效") }
                                 try await Desktop.execute(action)
@@ -1265,6 +1400,10 @@ final class Controller {
                         let checkedMemory = try validatedProposal.checked(mediaOnly: false, desktop: false)
                         return try await executeMemorySteps(checkedMemory.steps, sentence: sentence)
                     }
+                    if validatedProposal.steps.allSatisfy({ $0.action.isMacSafe || $0.action.isLibrary || $0.action.isMacDangerous }) {
+                        let checkedMac = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        return try await executeMacOrLibrarySteps(checkedMac.steps, entry: .compatible, sentence: sentence)
+                    }
                     if validatedProposal.steps.allSatisfy({ $0.action.household }) {
                         let resolvedPlan: Plan
                         if targets.focused {
@@ -1345,6 +1484,9 @@ final class Controller {
                     let plan = try (targets?.resolve(proposal) ?? proposal).checked(mediaOnly:shortcut, desktop:desktopEnabled)
                     if plan.steps.allSatisfy({ $0.action.isMemory }), !plan.steps.isEmpty {
                         return try await executeMemorySteps(plan.steps, sentence: sentence)
+                    }
+                    if plan.steps.allSatisfy({ $0.action.isMacSafe || $0.action.isLibrary || $0.action.isMacDangerous }), !plan.steps.isEmpty {
+                        return try await executeMacOrLibrarySteps(plan.steps, entry: .standard, sentence: sentence)
                     }
                     // Resolve all named apps before starting a multi-step request.
                     if plan.steps.count > 1 {
@@ -1834,11 +1976,62 @@ final class Controller {
         return try audio(call)
     }
 
+    func queryMacSystemStatusSummary() async -> String {
+        let llmConfigured: Bool? = (compatibleBrain != nil || brain != nil || realtimeEnabled) ? true : nil
+        let speechOnline: Bool? = realtimeHub.localVoicePipeline.isSpeechHealthy
+        let haConnected: Bool? = hub != nil ? true : false
+        let snapshot = await macControl.querySystemStatus(
+            services: MacServiceHealthInput(
+                llmConfiguredOnline: llmConfigured,
+                speechConfiguredOnline: speechOnline,
+                homeAssistantConnected: haConnected
+            )
+        )
+        return snapshot.spokenSummary()
+    }
+
+    func performLibrarySearchTool(query: String, category: String?) -> LibrarySearchOutcome {
+        let filter = LibraryFileCategory.parseFilter(category)
+        return librarySearchEngine.search(query: query, roots: librarySearchRoots, category: filter)
+    }
+
     func performMacTool(action: String, app: String?) async throws -> String {
-        guard desktopEnabled else { throw Problem.message("请先在 Mac 控制台开启「桌面控制」") }
+        if action == "system_status" {
+            let decision = ExecutionPolicy.evaluate(
+                [ToolCall(.macSystemStatus)],
+                entry: .realtime,
+                bindings: bindings,
+                desktopEnabled: desktopEnabled,
+                confirmationMode: confirmationMode,
+                restrictToBoundTargets: restrictToBoundTargets
+            )
+            if case .deny(let message) = decision {
+                throw Problem.message(message)
+            }
+            return await queryMacSystemStatusSummary()
+        }
         if action == "open_app" {
             let name = (app ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { throw Problem.message("请说明要打开的应用名称") }
+            if let _ = try? MacAppCatalog.resolve(name) {
+                let decision = ExecutionPolicy.evaluate(
+                    [ToolCall(.macOpenApp, text: name)],
+                    entry: .realtime,
+                    bindings: bindings,
+                    desktopEnabled: desktopEnabled,
+                    confirmationMode: confirmationMode,
+                    restrictToBoundTargets: restrictToBoundTargets
+                )
+                if case .deny(let message) = decision {
+                    throw Problem.message(message)
+                }
+                return try await macControl.openWhitelistedApp(name)
+            }
+            guard desktopEnabled else {
+                // Surface the safe catalog validation message (including injection / denied admin app errors).
+                _ = try MacAppCatalog.resolve(name)
+                throw Problem.message("请先在 Mac 控制台开启「桌面控制」")
+            }
             let foreground = NSWorkspace.shared.frontmostApplication
             let prior = foreground?.processIdentifier == getpid() ? target : foreground
             let opened = try await Desktop.open(name)
@@ -1848,6 +2041,7 @@ final class Controller {
             target = opened
             return "已打开 " + (opened.localizedName ?? name)
         }
+        guard desktopEnabled else { throw Problem.message("请先在 Mac 控制台开启「桌面控制」") }
         guard let op = MacAction(rawValue: action) else {
             throw Problem.message("不支持的 Mac 窗口操作：\(action)")
         }

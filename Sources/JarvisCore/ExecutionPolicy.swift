@@ -34,9 +34,12 @@ public enum ExecutionRiskLevel: String, Equatable, Sendable {
     case lowRisk
     case standardWrite
     case highRiskWrite
+    /// Truly irreversible or sensitive system actions (shutdown, restart, sleep, force-quit, delete file, desktop write)
+    /// that ALWAYS require explicit user confirmation even in `autonomous` mode.
+    case irreversibleOrSensitive
 
     public var requiresConfirmation: Bool {
-        self == .highRiskWrite
+        self == .highRiskWrite || self == .irreversibleOrSensitive
     }
 }
 
@@ -254,7 +257,24 @@ public enum ExecutionPolicy {
             return .deny(message: "刚才没太听明白具体怎么操作，麻烦再说一遍。")
         }
 
-        // 1. Desktop GUI actions: blocked in compatible mode; gated by desktopEnabled elsewhere.
+        // 1. High-risk irreversible Mac operations (shutdown/restart/sleep/force-quit/delete-file/desktop-write):
+        //    NEVER allowed in compatible mode; ALWAYS require confirmation elsewhere, even in `autonomous` mode.
+        if steps.contains(where: { $0.action.isMacDangerous }) {
+            if entry == .compatible {
+                return .deny(message: "这类高危系统操作当前不会自动执行。")
+            }
+            guard steps.count == 1, let only = steps.first,
+                  let op = MacDangerousOperation(rawValue: only.text) else {
+                return .deny(message: "这类高危操作请单独说明。")
+            }
+            return .requireConfirmation(
+                risk: .irreversibleOrSensitive,
+                prompt: op.confirmationPrompt(target: only.scope),
+                resolvedHome: []
+            )
+        }
+
+        // 2. Desktop GUI actions: blocked in compatible mode; gated by desktopEnabled elsewhere.
         if steps.contains(where: { $0.action.desktop }) {
             if entry == .compatible {
                 return .deny(message: "当前暂不支持控制电脑桌面。")
@@ -262,7 +282,8 @@ public enum ExecutionPolicy {
             guard desktopEnabled else {
                 return .deny(message: "请先在 Mac 控制台开启「桌面控制」。")
             }
-            return .allow(risk: .highRiskWrite, resolvedHome: [])
+            let hasGuiWrite = steps.contains { [.click, .type, .enter, .orcaMessage].contains($0.action) }
+            return .allow(risk: hasGuiWrite ? .irreversibleOrSensitive : .highRiskWrite, resolvedHome: [])
         }
 
         // 2. Household actions: code-level device scope verification + configurable confirmation policy.
@@ -350,7 +371,32 @@ public enum ExecutionPolicy {
             return .allow(risk: .lowRisk, resolvedHome: [])
         }
 
-        // 4. Low-risk local media playback and system-audio controls.
+        // 4. Read-only Mac system health query and NAS/local library search (no confirmation required).
+        if steps.allSatisfy({ $0.action == .macSystemStatus || $0.action == .librarySearch }) {
+            guard steps.count == 1 else {
+                return .deny(message: "请把查本机状态和搜文件分开说。")
+            }
+            if let only = steps.first, only.action == .librarySearch,
+               LibrarySearchEngine.containsPathTraversal(only.text) {
+                return .deny(message: "搜索词包含越界路径字符，已安全拦截。")
+            }
+            return .allow(risk: .readOnly, resolvedHome: [])
+        }
+
+        // 5. Low-risk whitelisted everyday Mac app opening/switching (no confirmation required; strict injection/whitelist check).
+        if steps.allSatisfy({ $0.action == .macOpenApp }) {
+            guard steps.count == 1, let only = steps.first else {
+                return .deny(message: "一次打开一个应用就好。")
+            }
+            do {
+                _ = try MacAppCatalog.resolve(only.text)
+                return .allow(risk: .lowRisk, resolvedHome: [])
+            } catch {
+                return .deny(message: error.localizedDescription)
+            }
+        }
+
+        // 6. Low-risk local media playback and system-audio controls.
         if steps.allSatisfy({ $0.action == .systemStatus }) {
             return .allow(risk: .readOnly, resolvedHome: [])
         }

@@ -38,6 +38,10 @@ extension CompatibleBrain: TextPlanner {
     public static let mediaToolName = "media_control"
     /// The low-risk local long-term memory tool shared across Local, Cloud, and Realtime modes.
     public static let memoryToolName = "memory"
+    /// The low-risk Mac mini health query and whitelisted app launcher tool.
+    public static let macControlToolName = "mac_control"
+    /// The strictly read-only NAS and local family document/media search tool.
+    public static let librarySearchToolName = "library_search"
 
     /// Household tools permitted in compatible mode (still subject to unified `ExecutionPolicy`
     /// whitelist verification, risk tiering, and high-risk confirmation).
@@ -56,6 +60,16 @@ extension CompatibleBrain: TextPlanner {
         .memoryRemember, .memoryRecall, .memoryForget
     ]
 
+    /// Safe everyday Mac tools permitted in compatible mode (read-only status + whitelisted app launch).
+    public static let allowedMacTools: Set<Tool> = [
+        .macSystemStatus, .macOpenApp
+    ]
+
+    /// Read-only NAS/local library search tools permitted in compatible mode.
+    public static let allowedLibraryTools: Set<Tool> = [
+        .librarySearch
+    ]
+
     private static let homeControlActionNames = [
         "turn_on", "turn_off", "set_brightness", "dim", "brighten", "activate_scene"
     ]
@@ -67,6 +81,14 @@ extension CompatibleBrain: TextPlanner {
 
     private static let memoryActionNames = [
         "remember", "recall", "forget"
+    ]
+
+    private static let macControlActionNames = [
+        "system_status", "open_app"
+    ]
+
+    private static let libraryCategoryNames = [
+        "all", "media", "document"
     ]
 
     private static let maxResponseBytes = 262_144
@@ -138,12 +160,15 @@ extension CompatibleBrain: TextPlanner {
             allowedHomeTools.contains(step.action)
             || allowedMediaTools.contains(step.action)
             || allowedMemoryTools.contains(step.action)
+            || allowedMacTools.contains(step.action)
+            || allowedLibraryTools.contains(step.action)
         )
     }
 
     /// Enforces the compatible-mode hard safety boundary on a parsed plan:
     /// empty, all `.homeStatus` (unique, <= 6), all home writes (unique, <= 6, scenes standalone),
-    /// all low-risk media/volume actions, or a single local memory action — never desktop actions, and never mixing categories.
+    /// all low-risk media/volume actions, or a single local memory / safe Mac / library search action —
+    /// never desktop GUI actions, never dangerous system ops, and never mixing categories.
     public static func validateCompatiblePlan(_ plan: Plan) throws -> Plan {
         guard !plan.steps.isEmpty else { return plan }
         guard plan.steps.count <= maxQueryTargets else {
@@ -156,9 +181,14 @@ extension CompatibleBrain: TextPlanner {
             if step.action.desktop {
                 throw Problem.message("这边暂时还帮不了你直接操作电脑桌面。")
             }
+            if step.action.isMacDangerous {
+                throw Problem.message("这类高危系统操作当前不会自动执行。")
+            }
             guard allowedHomeTools.contains(step.action)
                     || allowedMediaTools.contains(step.action)
-                    || allowedMemoryTools.contains(step.action) else {
+                    || allowedMemoryTools.contains(step.action)
+                    || allowedMacTools.contains(step.action)
+                    || allowedLibraryTools.contains(step.action) else {
                 throw Problem.message("这个操作我暂时还办不到。")
             }
         }
@@ -166,12 +196,14 @@ extension CompatibleBrain: TextPlanner {
         let hasHomeWrite = plan.steps.contains { $0.action.household && $0.action != .homeStatus }
         let hasMedia = plan.steps.contains { allowedMediaTools.contains($0.action) }
         let hasMemory = plan.steps.contains { allowedMemoryTools.contains($0.action) }
-        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory].filter { $0 }.count
+        let hasMac = plan.steps.contains { allowedMacTools.contains($0.action) }
+        let hasLibrary = plan.steps.contains { allowedLibraryTools.contains($0.action) }
+        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory, hasMac, hasLibrary].filter { $0 }.count
         guard categoryCount <= 1 else {
-            throw Problem.message("请把查询、控制设备、媒体和记住事情分开说。")
+            throw Problem.message("请把查询、控制设备、媒体、本机操作和搜文件分开说。")
         }
-        if hasMemory && plan.steps.count > 1 {
-            throw Problem.message("记住或忘掉事情请一次说一条。")
+        if (hasMemory || hasMac || hasLibrary) && plan.steps.count > 1 {
+            throw Problem.message("这项操作请一次说一条。")
         }
         if hasHomeStatus || hasHomeWrite {
             let names = plan.steps.map(\.text)
@@ -262,9 +294,10 @@ extension CompatibleBrain: TextPlanner {
 
     private static let toolSystemBasePrefix = """
     调用工具必须使用标准 tool_calls，严禁在纯文本中输出工具名、参数或伪代码。
-    支持本机媒体与音量控制（\(mediaToolName)），以及本机长期记忆读写（\(memoryToolName)：remember=记住偏好/习惯/家庭信息，recall=回忆或查询已记住的事，forget=忘掉指定记忆），暂不支持直接操作电脑桌面。
+    支持本机媒体与音量控制（\(mediaToolName)）、本机长期记忆读写（\(memoryToolName)：remember=记住偏好/习惯/家庭信息，recall=回忆或查询已记住的事，forget=忘掉指定记忆）、Mac mini 常用安全操作（\(macControlToolName)：system_status=查本机磁盘内存与服务状态，open_app=打开常用观影或系统应用），以及只读搜索已添加的 NAS 影音与家庭文档（\(librarySearchToolName)）。
+    严禁执行关机、重启、删文件、任意命令或桌面点击；遇到这类要求直接用简短中文提醒暂不自动执行。
     若用户否定家居操作但同时要求媒体控制（如不关灯但暂停电影或调音量），忽略被否定的家居部分，只用 tool_calls 调用 \(mediaToolName)。
-    纯否定、取消（算了/别动）、假设（如果/假如）、转述引用（他说/她说）或控制电脑桌面时，严禁调用设备写操作或 \(memoryToolName) 的 remember，直接用简短自然中文口语回复。
+    纯否定、取消（算了/别动）、假设（如果/假如）、转述引用（他说/她说）时，严禁调用任何写操作或 \(memoryToolName) 的 remember，直接用简短自然中文口语回复。
     """
 
     private static let homeToolsSystemSuffix = """
@@ -437,6 +470,54 @@ extension CompatibleBrain: TextPlanner {
                     "parameters": memoryParameters
                 ]
             ])
+            let macControlParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": Self.macControlActionNames,
+                        "description": "system_status=只读查询 Mac mini 磁盘/内存/前台应用与服务健康；open_app=打开或切换常用白名单应用。"
+                    ],
+                    "app": [
+                        "type": "string",
+                        "description": "open_app 时必填，常用应用名如 Infuse、IINA、Safari、Chrome、音乐、电视、访达、系统设置。"
+                    ]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.macControlToolName,
+                    "description": "查询 Mac mini 运行状态，或安全打开/切换常用观影与系统应用。不支持关机、重启、删文件或命令行。",
+                    "parameters": macControlParameters
+                ]
+            ])
+            let librarySearchParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": [
+                    "query": [
+                        "type": "string",
+                        "description": "要查找的电影名、文件关键词或文档内容关键词。"
+                    ],
+                    "category": [
+                        "type": "string",
+                        "enum": Self.libraryCategoryNames,
+                        "description": "可选，all=全部，media=影音，document=文档。"
+                    ]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.librarySearchToolName,
+                    "description": "只读搜索用户在设置里添加的 NAS 或本机影音与家庭文档目录，自动屏蔽密钥与越界链接。",
+                    "parameters": librarySearchParameters
+                ]
+            ])
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
         }
@@ -470,6 +551,16 @@ extension CompatibleBrain: TextPlanner {
         let content: String?
         let query: String?
         let scope: String?
+    }
+
+    private struct MacControlArguments: Decodable {
+        let action: String
+        let app: String?
+    }
+
+    private struct LibrarySearchArguments: Decodable {
+        let query: String
+        let category: String?
     }
 
     private static func parseResponse(_ data: Data, fixtures: [String]?, allowTools: Bool) throws -> Plan {
@@ -609,6 +700,12 @@ extension CompatibleBrain: TextPlanner {
         case memoryToolName:
             let step = try parseMemoryArguments(argumentsText)
             return ([step], defaultMemoryReply(for: step))
+        case macControlToolName:
+            let step = try parseMacControlArguments(argumentsText)
+            return ([step], defaultMacReply(for: step))
+        case librarySearchToolName:
+            let step = try parseLibrarySearchArguments(argumentsText)
+            return ([step], defaultLibraryReply(for: step))
         default:
             throw Problem.message("这个操作我暂时还办不到。")
         }
@@ -803,6 +900,53 @@ extension CompatibleBrain: TextPlanner {
         return step
     }
 
+    private static func parseMacControlArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["action"] is String,
+              Set(rawObject.keys).isSubset(of: ["action", "app"]),
+              let decoded = try? JSONDecoder().decode(MacControlArguments.self, from: argumentsData) else {
+            throw Problem.message("没太听明白要在 Mac 上做什么，麻烦再说一遍。")
+        }
+        switch decoded.action {
+        case "system_status":
+            let extraApp = (decoded.app ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard extraApp.isEmpty else {
+                throw Problem.message("查本机状态不用指定应用，请再说一遍。")
+            }
+            return ToolCall(.macSystemStatus)
+        case "open_app":
+            let rawApp = (decoded.app ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolved = try MacAppCatalog.resolve(rawApp)
+            return ToolCall(.macOpenApp, text: resolved.canonicalName)
+        default:
+            throw Problem.message("这个本机操作当前不支持自动执行。")
+        }
+    }
+
+    private static func parseLibrarySearchArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["query"] is String,
+              Set(rawObject.keys).isSubset(of: ["query", "category"]),
+              let decoded = try? JSONDecoder().decode(LibrarySearchArguments.self, from: argumentsData) else {
+            throw Problem.message("没听清你要找什么电影或文档，麻烦再说一遍。")
+        }
+        let query = decoded.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, query.count <= 120, !containsIllegalControlCharacter(query) else {
+            throw Problem.message("没听清你要找什么电影或文档，麻烦再说一遍。")
+        }
+        guard !LibrarySearchEngine.containsPathTraversal(query) else {
+            throw Problem.message("搜索词包含越界路径字符，已安全拦截。")
+        }
+        let categoryRaw = decoded.category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let categoryRaw, !categoryRaw.isEmpty, !libraryCategoryNames.contains(categoryRaw) {
+            throw Problem.message("文件类型不太对，请再说一遍。")
+        }
+        let scope = (categoryRaw == nil || categoryRaw == "all" || categoryRaw?.isEmpty == true) ? nil : categoryRaw
+        return ToolCall(.librarySearch, text: query, scope: scope)
+    }
+
     private static func normalizedFixtures(_ fixtures: [String]?) throws -> [String]? {
         guard let fixtures, !fixtures.isEmpty else { return nil }
         var seen = Set<String>()
@@ -896,5 +1040,17 @@ extension CompatibleBrain: TextPlanner {
         case .memoryForget: return "好，这条我帮你在本地忘掉了。"
         default: return "好的。"
         }
+    }
+
+    private static func defaultMacReply(for step: ToolCall) -> String {
+        switch step.action {
+        case .macSystemStatus: return "我帮你看看 Mac mini 的运行状态。"
+        case .macOpenApp: return "好的，我来打开\(step.text)。"
+        default: return "好的。"
+        }
+    }
+
+    private static func defaultLibraryReply(for step: ToolCall) -> String {
+        "我帮你在已添加的目录里找找「\(step.text)」。"
     }
 }

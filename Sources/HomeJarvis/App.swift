@@ -250,6 +250,15 @@ private struct Console: View {
                     Button("确认控制设备") { Task { _ = await model.handle(.confirm(home.id)) } }
                 }.padding().disabled(model.busy)
             }
+            if case .macDangerous(let dangerous) = model.pending {
+                HStack {
+                    Label(dangerous.summary, systemImage: "exclamationmark.triangle")
+                    Spacer()
+                    Button("取消") { Task { _ = await model.handle(.cancel(dangerous.id)) } }
+                    Button("确认执行") { Task { _ = await model.handle(.confirm(dangerous.id)) } }
+                        .buttonStyle(.borderedProminent).tint(.red)
+                }.padding().disabled(model.busy)
+            }
             if case .desktop(let item) = model.pending {
                 VStack {
                     Image(decorative:item.frame.image,scale:1).resizable()

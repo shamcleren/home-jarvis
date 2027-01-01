@@ -262,6 +262,7 @@ final class RealtimeHub {
             parts.append("未开启桌面控制，若需控 Mac 请提示在 Mac 控制台开启「桌面控制」。")
         }
         parts.append("长期记忆：用户要求「记住/以后注意/忘掉某事」或查询以往记住的偏好事实时，调用 memory_manage（默认存家庭共享，个人私事标 personal）。")
+        parts.append("Mac mini 与 NAS：查本机磁盘内存与服务状态或打开常用应用调用 mac_control（system_status / open_app）；搜索已添加的 NAS 影音或家庭文档目录调用 library_search（仅只读）。")
         if !cachedMemoryPrompt.isEmpty {
             parts.append("已记住的长期信息：\n" + cachedMemoryPrompt)
         }
@@ -355,23 +356,45 @@ final class RealtimeHub {
 
         if let mac = try? RealtimeTool(
             name: "mac_control",
-            description: "打开 Mac 应用或执行窗口排布、切换标签、翻页、查看前台应用等操作。",
+            description: "查询 Mac mini 运行状态（system_status）、安全打开常用观影或系统应用（open_app），或执行窗口排布、切换标签、翻页等操作。",
             parameters: [
                 "type": "object",
                 "properties": [
                     "action": [
                         "type": "string",
-                        "enum": ["open_app"] + MacAction.allCases.map(\.rawValue)
+                        "enum": ["system_status", "open_app"] + MacAction.allCases.map(\.rawValue)
                     ],
                     "app": [
                         "type": "string",
-                        "description": "当 action=open_app 时必填，例如「腾讯视频」「计算器」「文本编辑」"
+                        "description": "当 action=open_app 时必填，例如「Infuse」「IINA」「Safari」「Chrome」「音乐」「电视」「访达」「系统设置」"
                     ]
                 ] as [String: Any],
                 "required": ["action"]
             ]
         ) {
             list.append(mac)
+        }
+
+        if let library = try? RealtimeTool(
+            name: "library_search",
+            description: "只读搜索用户在设置里添加的 NAS 或本机影音与家庭文档目录，自动屏蔽密钥与越界链接。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "query": [
+                        "type": "string",
+                        "description": "要查找的电影名、文件名或文档内容关键词"
+                    ],
+                    "category": [
+                        "type": "string",
+                        "enum": ["all", "media", "document"],
+                        "description": "可选，all=全部，media=影音，document=文档"
+                    ]
+                ] as [String: Any],
+                "required": ["query"]
+            ]
+        ) {
+            list.append(library)
         }
 
         if let slow = try? RealtimeTool(
@@ -1002,6 +1025,8 @@ final class RealtimeHub {
             return await executeMediaTool(args: args, turnID: turnID)
         case "mac_control":
             return await executeMacTool(args: args, turnID: turnID)
+        case "library_search":
+            return executeLibrarySearchTool(args: args, turnID: turnID)
         case "desktop_task":
             return startSlowDesktopTool(args: args, turnID: turnID)
         case "memory_manage":
@@ -1426,13 +1451,55 @@ final class RealtimeHub {
         guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
         let action = args["action"] as? String ?? ""
         let app = args["app"] as? String
-        emitToolStatus(turnID: turnID, label: action == "open_app" ? "打开\(app ?? "应用")…" : "调整窗口…", activity: .acting, completed: false)
+        let statusLabel: String
+        if action == "system_status" {
+            statusLabel = "查看 Mac mini 状态…"
+        } else if action == "open_app" {
+            statusLabel = "打开\(app ?? "应用")…"
+        } else {
+            statusLabel = "调整窗口…"
+        }
+        emitToolStatus(turnID: turnID, label: statusLabel, activity: action == "system_status" ? .looking : .acting, completed: false)
         do {
             let output = try await controller.performMacTool(action: action, app: app)
             emitToolStatus(turnID: turnID, label: output, activity: .acting, completed: true)
             return Self.json(["ok": true, "detail": output])
         } catch {
             return Self.json(["ok": false, "error": error.localizedDescription])
+        }
+    }
+
+    private func executeLibrarySearchTool(args: [String: Any], turnID: UUID) -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let category = args["category"] as? String
+        guard !query.isEmpty else {
+            return Self.json(["ok": false, "error": "请告诉我你要找什么电影或文档。"])
+        }
+        emitToolStatus(turnID: turnID, label: "搜索「\(query)」…", activity: .looking, completed: false)
+        let outcome = controller.performLibrarySearchTool(query: query, category: category)
+        let summary = outcome.spokenSummary
+        emitToolStatus(turnID: turnID, label: summary, activity: .looking, completed: true)
+        switch outcome {
+        case .blocked(let reason):
+            return Self.json(["ok": false, "error": reason])
+        case .matches(let hits, let truncated):
+            return Self.json([
+                "ok": true,
+                "summary": summary,
+                "truncated": truncated,
+                "hits": hits.map {
+                    [
+                        "root": $0.rootName,
+                        "path": $0.relativePath,
+                        "name": $0.fileName,
+                        "category": $0.category.label,
+                        "snippet": $0.snippet ?? ""
+                    ]
+                }
+            ])
+        default:
+            return Self.json(["ok": true, "summary": summary, "hits": []])
         }
     }
 

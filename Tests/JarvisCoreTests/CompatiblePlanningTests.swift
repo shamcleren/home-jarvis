@@ -121,15 +121,18 @@ private actor Signal {
         #expect(cloudPlan.steps.isEmpty)
 
         // Default fixtures parameter on CompatibleBrain.plan must be nil:
-        // exposes only restricted media_control + local memory (never home_status).
+        // exposes media_control, local memory, safe mac_control, and read-only library_search (never home_status).
         let directBrain = try makeBrain { request in
             let body = try decodeRequestBody(request)
             let tools = try #require(body["tools"] as? [JSONObject])
-            #expect(tools.count == 2)
-            let fn0 = try #require(tools[0]["function"] as? JSONObject)
-            let fn1 = try #require(tools[1]["function"] as? JSONObject)
-            #expect(fn0["name"] as? String == CompatibleBrain.mediaToolName)
-            #expect(fn1["name"] as? String == CompatibleBrain.memoryToolName)
+            #expect(tools.count == 4)
+            let names = tools.compactMap { ($0["function"] as? JSONObject)?["name"] as? String }
+            #expect(names == [
+                CompatibleBrain.mediaToolName,
+                CompatibleBrain.memoryToolName,
+                CompatibleBrain.macControlToolName,
+                CompatibleBrain.librarySearchToolName
+            ])
             return (try chatResponse(content: "直接调用正常。"), 200)
         }
         let directPlan = try await directBrain.plan("你好", context: [], state: "", mediaOnly: false)
@@ -149,11 +152,14 @@ private actor Signal {
             #expect(body["tool_choice"] as? String == "auto")
 
             let tools = try #require(body["tools"] as? [JSONObject])
-            #expect(tools.count == 2)
-            let fn = try #require(tools[0]["function"] as? JSONObject)
-            #expect(fn["name"] as? String == CompatibleBrain.mediaToolName)
-            let memFn = try #require(tools[1]["function"] as? JSONObject)
-            #expect(memFn["name"] as? String == CompatibleBrain.memoryToolName)
+            #expect(tools.count == 4)
+            let toolNames = tools.compactMap { ($0["function"] as? JSONObject)?["name"] as? String }
+            #expect(toolNames == [
+                CompatibleBrain.mediaToolName,
+                CompatibleBrain.memoryToolName,
+                CompatibleBrain.macControlToolName,
+                CompatibleBrain.librarySearchToolName
+            ])
 
             let rawText = String(decoding: try #require(request.httpBody), as: UTF8.self)
             #expect(!rawText.contains("客厅吸顶灯"))
@@ -231,7 +237,7 @@ private actor Signal {
             #expect(body["tool_choice"] as? String == "auto")
 
             let tools = try #require(body["tools"] as? [JSONObject])
-            #expect(tools.count == 4)
+            #expect(tools.count == 6)
             #expect(tools[0]["type"] as? String == "function")
             let function = try #require(tools[0]["function"] as? JSONObject)
             #expect(function["name"] as? String == CompatibleBrain.statusToolName)

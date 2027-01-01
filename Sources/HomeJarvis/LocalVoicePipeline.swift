@@ -341,6 +341,10 @@ final class LocalVoicePipeline {
         phase != .idle || activeTurnID != nil || activeTask != nil
     }
 
+    var isSpeechHealthy: Bool {
+        asrConfigError == nil && ttsConfigError == nil
+    }
+
     init(
         controller: Controller,
         appleTTS: any LocalTTSProvider = AppleSystemTTSProvider()
