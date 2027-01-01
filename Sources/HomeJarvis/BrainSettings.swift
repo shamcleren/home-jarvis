@@ -1996,10 +1996,99 @@ struct BrainPanel: View {
         }
     }
 
+    private var setupGuideReport: SetupGuide.Report {
+        let activeRole = familyMembers.first?.role ?? .owner
+        let haAddress = defaults.string(forKey: "jarvis.home.address")
+            ?? defaults.string(forKey: "home.address")
+            ?? ""
+        let haDevices = controller.catalog?.devices.count ?? 0
+        let snapshot = SetupGuide.Snapshot(
+            dataPolicy: dataPolicy,
+            allowLAN: allowLAN,
+            compatibleEnabled: mode == .compatible,
+            compatibleAddress: compatible.address,
+            compatibleModel: compatible.model,
+            cloudModelLabel: mode == .cloud ? model.label : nil,
+            localASREnabled: asrDraft.mode == .externalOpenAICompatible,
+            localASRAddress: asrDraft.address,
+            localTTSEnabled: ttsDraft.mode == .externalOpenAICompatible,
+            localTTSAddress: ttsDraft.address,
+            realtimeEnabled: realtimeEnabled,
+            homeAssistantAddress: haAddress,
+            homeDeviceCount: haDevices,
+            assistantName: personaAssistantName,
+            memberCount: familyMembers.count,
+            activeMemberRole: activeRole,
+            libraryRootCount: libraryRoots.count,
+            localVisionEnabled: localVisionEnabled,
+            wakeWordEnabled: wakeWordEnabled
+        )
+        return SetupGuide.evaluate(snapshot)
+    }
+
+    private var setupGuideSection: some View {
+        let report = setupGuideReport
+        return GroupBox("首次上手向导 / 环境体检") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(report.summaryText)
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("只读配置评估")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("下一步建议：\(report.nextStepTitle)")
+                        .font(.caption.weight(.semibold))
+                    Text(report.nextStepDetail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+
+                ForEach(report.checks) { item in
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(item.status.badge)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                item.status == .ready
+                                    ? Color.green.opacity(0.16)
+                                    : (item.status == .attention ? Color.orange.opacity(0.18) : Color.secondary.opacity(0.14)),
+                                in: Capsule()
+                            )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(item.title)：\(item.summary)")
+                                .font(.caption)
+                            if let hint = item.actionHint {
+                                Text(hint)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                Text("提示：如需检查本机端口（11434/11435/8080/8880）与应用签名状态，可在终端运行 Scripts/doctor.sh（纯只读、零副作用）。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("家庭助手 · 大脑设置").font(.title2.bold())
+
+                setupGuideSection
 
                 dataPolicySection
 

@@ -1,81 +1,79 @@
-# Home Jarvis · 家庭助手
+# Home Jarvis · 本地优先中文家庭 AI 助手
 
-在 Mac 菜单栏、按需呼出的零遮挡指令条和 iPhone 上用中文交谈，控制桌面、媒体和接入 Home Assistant 的灯光。控制台保留最近 30 轮的原文、执行进度、结果和用量。项目处于 V0.1 开发阶段，尚未发布安装包。
+简体中文 | [English](README.en.md)
 
-## 从 Mac 开始
+**Home Jarvis** 是一款纯原生 Swift 6（零第三方 Swift 依赖）、本地优先（Local-First）的中文家庭 AI 助手，面向 **Mac mini 家庭中枢 + iPhone 随身遥控 + 可选 NAS / Home Assistant 联动**。
 
-需要 macOS 26 或更高版本、完整 Xcode 和 Swift 6.2 或更高版本。当前开发环境为 Apple Silicon、macOS 27.3 和 Xcode 27.3。使用 Mac 输入文字即可起步。
+项目以 **Apache-2.0** 协议开源（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。
+
+---
+
+## 核心能力矩阵（v0.1 → v0.5.0）
+
+| 能力域 | 核心特性 | 验证口径 |
+| :--- | :--- | :--- |
+| **本地优先语音闭环与数据边界** | `DataPolicy`（本地 Local / 混合 Hybrid / 原生实时 Realtime）硬拦截外连；OpenAI 兼容本地 LLM + whisper-server ASR + Kokoro-FastAPI TTS | **Mac mini + iPhone 已真机断网验证（v0.2 / v0.3）** |
+| **本地语音快路径与流式播报** | 确定性安全快路径、KV 缓存前缀稳定、LLM SSE 边吐字边送 TTS 分句播报、中文音色预设 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.3.1 / v0.4.6） |
+| **可配置管家权限与执行核验** | 统一 `ExecutionPolicy`、默认自主执行（可切换每次确认）、Home Assistant 已发现设备范围、执行后状态回读核验 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.0） |
+| **拟人化人设与跨模型长期记忆** | 可配置中文管家称呼与风格、跨本地/云端共享长期记忆（共享/个人隔离）、控制台可视化增删改 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.2） |
+| **Mac mini 运维与 NAS 只读检索** | 安全受控的 Mac 媒体/系统运维与本机/NAS 只读影音文档检索（白名单根目录、零写风险） | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.3） |
+| **家庭日常工具与复合情景** | 家庭计时器、采购/待办清单、出门简报、自定义多步复合情景（如晚安/看电影） | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.4） |
+| **7×24 自启、多成员角色与脱敏审计** | `launchd` 服务托管脚本、家长/成员/儿童/访客角色护栏、脱敏本地动作与隐私审计台账 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.5） |
+| **多模态视觉与离线唤醒词** | 本地视觉模型（如 Ollama `qwen3-vl`）+ iPhone 拍照提问 UI、客厅离线唤醒词引擎 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.7） |
+| **首次上手向导、一键体检与开源打包** | 设置页 6 项只读就绪度向导、`Scripts/doctor.sh` 纯只读体检、`Scripts/package-dmg.sh` DMG 打包 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.5.0） |
+
+---
+
+## 快速开始
+
+### 1. 环境体检（纯只读、零副作用）
+
+```sh
+Scripts/doctor.sh
+```
+
+### 2. 构建并安装 macOS 中枢端
 
 ```sh
 Scripts/build.sh
-open /Applications/HomeJarvis.app
 ```
 
-构建会安装或更新应用程序目录中的 HomeJarvis.app。只编译可用 `Scripts/build.sh --build-only`。脚本优先选择 Apple Development 证书，也可用 `JARVIS_SIGN_IDENTITY` 指定。临时签名的构建更新后可能需要重新授权。
+如需仅构建不覆写 `/Applications/HomeJarvis.app`：
 
-1. 通过菜单栏打开「首次设置」，检查麦克风和 Apple 设备端普通话模型。点麦克风开口，再点一下发送。按 Esc 或录满 12 秒会取消。
-2. 先在播放器中播放一段视频，输入「暂停」。本地模式可以处理常用媒体命令。日常零遮挡驻留菜单栏，按 ⌥ 空格在顶部居中呼出快捷指令条（发送或失焦自动隐藏，也可在菜单栏开启右上角微缩停靠；回复提示条支持鼠标点击穿透且对录屏/视觉截屏隐身）。
-3. 在「大脑」中选择「云端模型」或下方的「兼容文字模式」。使用云端模型需自行配置密钥，日常和视觉模型可分别选择 GPT-6 Luna、GPT-6.1 Terra、GPT-6.3 Astra、Gemini 4 Helium 或 Gemini 4 Neon，实际可用性以本人账号试连为准。可按厂商设置每日 Token 预算，0 表示不限。预算依据已返回的用量判断，费用为估算值。
-4. 按需允许辅助功能与屏幕录制。可关闭自动执行或云端视觉。若录屏权限刚调整，退出应用再重新打开。点击「停止」或按 Esc 可停止后续动作，已经完成的动作不会自动撤销。
+```sh
+Scripts/build.sh --build-only
+```
 
-## 兼容文字模式（开发版）
+### 3. 安装 iPhone 随身遥控端（可选）
 
-1. 先启动已安装模型的 Ollama，或准备一个支持 OpenAI Chat Completions 的服务。打开 Mac「大脑」→「兼容文字模式」。
-2. 本机 Ollama 默认地址为 `http://127.0.0.1:11434/v1`，点击「发现本机模型」或手动填写模型名。其他服务填写 API 基础地址，不要加 `/chat/completions`。非本机地址要求 HTTPS。
-3. 本机无鉴权服务可不填 Key；需要鉴权时填写该端点的独立密钥。点「试连兼容服务」测试合成对话，再点「保存并启用」。试连通过不代表支持工具调用。
-4. 在 Mac 或已配对的 iPhone 输入文字。配置好 HA 后，可用「客厅灯开着吗？」测试只读查询。模型须支持 `home_status` 工具；普通文本回复不会当作操作指令。要恢复原有云端控制，切回「云端模型」并保存。
+```sh
+Scripts/install-phone.sh
+```
 
-启用后关闭 OpenAI Realtime 和云端视觉，iPhone 按住说话不走这条文字链路。兼容模型不能执行写操作。文字、近期对话和查询所需的设备别名会发送到指定服务；本机地址不保证后端不会转发数据。兼容服务的计费不包含在 OpenAI / Gemini 预算中。「使用本地模式」是无需模型的规则模式，与本机运行的兼容模型不同。
+### 4. 可选：打包可分发 DMG
 
-## 说话和追问
+```sh
+Scripts/package-dmg.sh --dry-run
+Scripts/package-dmg.sh --version 0.5.0
+```
 
-- 在 Mac 控制台或已配对的 iPhone 前台开启「免按键」。说「贾维斯」等它回答「我在」，或连着说「贾维斯，打开计算器」。喇叭按钮控制播报。
-- 回答后 8 秒内可以直接追问。说「谢谢」回到等待唤醒，说「结束对话」关闭免按键。超过追问时间可再次喊「贾维斯」。关闭 Mac 控制台或将 iPhone 遥控器切到后台也会退出。
-- 免按键需要设备端中文听写、语音识别和麦克风权限。等待唤醒时音频在本机识别，命中唤醒词或进入追问期后，设备端识别的临时文字会实时传给配对的 Mac。等到整句提交后才发给云端。执行和播报时，设备继续在本地识别打断口令。电视声音也可能被识别，请在合适的环境使用。
-- Mac 和配对手机共用最近两轮语境，闲置两分钟后不再引用。可以试「打开计算器，再打开文本编辑，放到左半屏」→「不对，改成右半屏」→「切回上一个应用」。执行过程中可以在 Mac 输入更正，也可在手机按住改口。
-
-### 边听边做与打断
-
-- 请将两端都更新至构建 10 或更高版本。启用「自动执行」与「桌面控制」后，明确说「打开腾讯视频搜索三体并播放」时，助手可提前打开播放器、聚焦搜索框。计算器、文本编辑等也支持提前切换。实际输入、提交和播放等到整句话确认后执行。上滑取消或断连会丢弃未提交的转写，助手会尝试恢复原窗口。
-- 执行或播报时说「贾维斯，停一下」。停止后可继续追问。也可以按手机上的「停止当前任务」、按住改口或在 Mac 按 Esc。取消只会阻止后续动作，不能撤回已经发送的按键或已提交的请求。
-- 在「桌面控制」和「云端视觉」开启时，说话和执行期间会在本地跟踪单个应用窗口。两端显示观察对象和采样进度。只有需要视觉定位或解读时才向模型发送选中的画面。任务结束后停止取样并释放缓存。
-- 「观影全屏」默认打开，也可以本次说「用小窗播放」。助手在确认独立视频窗口和画面变化后才会尝试全屏，搜索页和普通浏览器页面不会自动全屏。已验证腾讯视频，其他本地播放器需要能向系统报告当前视频文件。画面变化无法证明播放的是指定集数。全屏期间会收起悬浮条，按 ⌥ 空格可重新显示。
-
-## iPhone 家庭遥控
-
-用 Xcode 打开 [JarvisRemote](Phone/JarvisRemote.xcodeproj)，选择自己的开发团队、唯一 Bundle ID 和 iOS 17 或更高版本的 iPhone。也可在本机新建已忽略的 `Phone/Signing.local.xcconfig`，填写 `DEVELOPMENT_TEAM` 和 `PRODUCT_BUNDLE_IDENTIFIER` 后运行 `Scripts/install-phone.sh`。
-
-Mac 菜单栏选择「配对 iPhone」，手机选择「扫描 Mac 配对码」。允许相机和本地网络。两端在钥匙串保存配对，重启后可复用。Mac 默认在家庭局域网监听 TCP 8788。地址变化或重置配对后需要重扫。二维码相当于遥控凭证，请勿分享。
-
-底部按住说话，松开发送，上滑取消。点左侧键盘切换文字输入，右侧波形开启免按键。点示例可以编辑后发送。对话中点操作步数可查看执行明细、识别分数和用量。右上角菜单提供重新配对、播报设置和清空记录。
-
-构建 15 的「按住说话」需要在 Mac 启用 OpenAI Realtime 并配置密钥。音频经 TLS 送到 Mac，再由 Mac 流式转发给 OpenAI。松开提交，上滑放弃本轮；取消不能收回已经传输的音频。未启用实时语音时可使用文字或设备端免按键听写。可选的快捷指令入口使用独立的短期令牌和 HTTP 8787，仅限可信局域网中的媒体操作。
-
-## 控制范围
-
-- 播放和暂停使用系统媒体切换键，效果取决于接管媒体会话的应用。方向键步长由播放器决定。HDMI 输出可能不支持系统音量调节。
-- 可以按应用名切换窗口、调整位置、切换标签、翻页或查找。视觉定位仅读取选定窗口，可能受权限、弹窗或应用界面变化影响。发送或提交等敏感步骤需要核对。请避免在敏感窗口中测试。
-- 在「米家」连接 Home Assistant。在「设备清单」可查找 Xiaomi Home 的设备和实体、手动刷新、指定卧室和小房间的默认灯。启动后每 5 分钟同步，手工绑定优先。仅将支持的灯具和墙壁开关自动加入语音控制。支持 `light`、`switch`、`scene` 及指定的手机快捷指令。可问「客厅灯和厨房灯开着吗」→「那过道呢」。开关无法调光。场景被接受不代表所有设备都已达到目标状态。
-- **构建 15 的确认策略因入口而异。** 普通规划流程中，明确指定灯具和开关方向且本机核对一致时可直接执行，调光和场景需确认。Realtime 家居工具可能直接执行调光或场景，单项失败后也可能继续处理后续动作。请只绑定允许这样控制的设备。
-- 云端模式将转写文字（已配置的房间灯称呼会先在本地解析）、短期上下文、设备别名和目标应用名称发送给所选模型服务。使用云端视觉时还可能发送目标窗口图像。模型密钥与家庭服务令牌保存在 Mac 钥匙串。请保护好自己的 Mac、手机和家庭网络。
-
-## 开发验证
+### 5. 运行全量自动化回归测试
 
 ```sh
 Scripts/check.sh
 Scripts/phone.sh
+python3 -m unittest Tests/test_model_benchmark.py
 ```
 
-语音测试使用 macOS 的 Tingting 语音、ffmpeg 和设备端普通话模型。可选的 `JARVIS_VISION=1` 和 `JARVIS_TENCENT=1` 测试需要本机 Ollama、`qwen3-vl:4b-instruct` 和可用的本地视觉服务端口 12453。后者还需要腾讯视频已打开并允许读取窗口。家居自动化测试使用模拟设备。
+---
 
-## 架构演进与基准报告
+## 文档导航
 
-- **[产品全量功能总规划（v0.3.1 → v0.5.0）](Docs/ProductMasterPlan.md)**：11 大能力板块与 10 个分期版本的权威路线、真实代码现状与量化验收标准。
-- **[本地中文 TTS 选型与 16 GiB Mac mini 接入指南](Docs/LocalTTSGuide.md)**：16 GiB 机型内存预算、`Kokoro-82M`（已实测）与 `CosyVoice2` / `Qwen3-TTS (MLX-Audio)` / `Apple Enhanced` 对比及一键预设接入。
-- **[本地优先与开源路线图](Docs/LocalFirstRoadmap.md)**：v0.2–v0.5 的模型解耦、离线语音、统一执行权限和社区发布计划。完整离线语音是规划目标，并非当前版本能力。
-- **Realtime 实时语音架构**：详见 [Realtime 实时语音与混合中枢架构设计](Docs/RealtimeArchitecture.md)。
-- **[Benchmark 评测报告](Docs/BenchmarkReport.md)**：`Scripts/benchmark.sh` 覆盖语音与文字回合，分数用于同口径回归。脚本会使用已安装应用的服务配置，建议在隔离的测试环境运行。
-
-## 开源许可
-
-项目使用 [Apache License 2.0](LICENSE)，Mac 端与 iPhone 端全部采用原生 Swift 自研，无第三方源码或包依赖。
+- **真机终验手册**：[Docs/AcceptanceChecklist.md](Docs/AcceptanceChecklist.md)（Mac mini + iPhone 升级与逐模块验收清单）
+- **产品全量总规划**：[Docs/ProductMasterPlan.md](Docs/ProductMasterPlan.md)（v0.3.1 → v0.5.0 阶段状态与提交追踪）
+- **可复现评测说明**：[Docs/ReproducibleEvaluation.md](Docs/ReproducibleEvaluation.md)（评测矩阵、脚本与口径）
+- **历史评测报告**：[Docs/BenchmarkReport.md](Docs/BenchmarkReport.md)
+- **架构与选型文档**：
+  - [Docs/LocalFirstRoadmap.md](Docs/LocalFirstRoadmap.md)
+  - [Docs/RealtimeArchitecture.md](Docs/RealtimeArchitecture.md)
+  - [Docs/LocalTTSGuide.md](Docs/LocalTTSGuide.md)
