@@ -1,0 +1,322 @@
+"""Multi-provider OpenAI-compatible HTTP adapter, token accounting, and cost estimation.
+
+Pure Python 3 standard library only. Never logs or persists API keys.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from urllib.parse import urlparse
+
+
+class ServiceError(Exception):
+    """Raised when an upstream LLM provider returns a non-200 HTTP response."""
+
+
+PROVIDERS = ("local", "gpt", "openai", "gemini", "compatible")
+
+OPENAI_DEFAULT_URL = "https://api.openai.com/v1/chat/completions"
+GEMINI_OPENAI_COMPAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
+# Public reference pricing in USD per 1M tokens (input, output).
+# Reference date: 2026-12-22. Estimates only; verify against provider billing.
+PRICING_REFERENCE_DATE = "2026-12-22"
+REFERENCE_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    "gpt-6-luna": (0.25, 2.00),
+    "gpt-6.3-astra": (2.50, 15.00),
+    "gpt-6.2-sol": (1.75, 14.00),
+    "gpt-5.4-mini": (0.25, 2.00),
+    "gpt-5.4": (2.50, 15.00),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-4o-mini": (0.15, 0.60),
+    "gemini-helium": (0.50, 3.00),
+    "gemini-4-neon": (2.00, 12.00),
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.5-pro": (1.25, 10.00),
+}
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_BEARER_RE = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
+_KEY_RE = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,})")
+
+
+def sanitize_error_text(text: str) -> str:
+    """Strip any accidental secret-like tokens from error messages."""
+    cleaned = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    cleaned = _KEY_RE.sub("[REDACTED]", cleaned)
+    return cleaned[:240].strip()
+
+
+def is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    normalized = host.strip().lower().strip("[]")
+    return normalized in _LOOPBACK_HOSTS
+
+
+def normalize_chat_url(raw_url: str) -> str:
+    """Normalize a base URL to a full chat completions endpoint URL."""
+    url = raw_url.strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"无效的 base-url：{raw_url}")
+    path = parsed.path.rstrip("/")
+    if not path:
+        path = "/v1/chat/completions"
+    elif path.endswith("/v1") or path.endswith("/openai"):
+        path = f"{path}/chat/completions"
+    elif not path.endswith("/chat/completions"):
+        # Preserve custom explicit paths only if they look like an endpoint;
+        # otherwise append /chat/completions.
+        if "/chat/completions" not in path:
+            path = f"{path}/chat/completions"
+    port_part = f":{parsed.port}" if parsed.port else ""
+    host_part = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    return f"{parsed.scheme}://{host_part}{port_part}{path}"
+
+
+def resolve_endpoint(options) -> dict:
+    """Resolve scheme, host, port, path, api_key_env, and loopback flag."""
+    provider = getattr(options, "provider", "local")
+    base_url = getattr(options, "base_url", None)
+    port = getattr(options, "port", 11434)
+    api_key_env = getattr(options, "api_key_env", None)
+
+    if provider == "local":
+        if base_url:
+            url = normalize_chat_url(base_url)
+        else:
+            if not 1 <= int(port) <= 65535:
+                raise ValueError("无效端口")
+            url = f"http://127.0.0.1:{int(port)}/v1/chat/completions"
+        default_env = None
+    elif provider in ("gpt", "openai"):
+        url = normalize_chat_url(base_url) if base_url else OPENAI_DEFAULT_URL
+        default_env = "OPENAI_API_KEY"
+    elif provider == "gemini":
+        url = normalize_chat_url(base_url) if base_url else GEMINI_OPENAI_COMPAT_URL
+        default_env = "GEMINI_API_KEY"
+    elif provider == "compatible":
+        if not base_url:
+            raise ValueError("provider=compatible 需要提供 --base-url")
+        url = normalize_chat_url(base_url)
+        default_env = api_key_env or "OPENAI_API_KEY"
+    else:
+        raise ValueError(f"不支持的 provider：{provider}")
+
+    parsed = urlparse(url)
+    resolved_env = api_key_env if api_key_env is not None else default_env
+    loopback = is_loopback_host(parsed.hostname)
+    return {
+        "provider": provider,
+        "scheme": parsed.scheme,
+        "host": parsed.hostname,
+        "port": parsed.port,
+        "path": parsed.path or "/v1/chat/completions",
+        "url": url,
+        "api_key_env": resolved_env,
+        "is_loopback": loopback,
+    }
+
+
+def validate_provider_access(options) -> dict:
+    """Enforce --allow-paid for any non-loopback endpoint and check API key presence."""
+    endpoint = resolve_endpoint(options)
+    allow_paid = bool(getattr(options, "allow_paid", False))
+    provider = endpoint["provider"]
+
+    if not endpoint["is_loopback"] and not allow_paid:
+        raise ValueError(
+            f"访问远程端点 ({provider}) 需要 --allow-paid，可能产生费用"
+        )
+
+    env_name = endpoint["api_key_env"]
+    if provider in ("gpt", "openai", "gemini"):
+        if not env_name or not os.getenv(env_name):
+            raise ValueError(
+                f"请求 {provider} 需要设置环境变量 {env_name or 'API_KEY'} 并传入 --allow-paid"
+            )
+    elif provider == "compatible" and not endpoint["is_loopback"]:
+        if env_name and not os.getenv(env_name):
+            raise ValueError(f"请求 compatible 远程端点需要设置环境变量 {env_name}")
+    return endpoint
+
+
+def build_request_payload(
+    options,
+    turns: list[dict],
+    tools: list[dict] | None = None,
+    use_max_completion_tokens: bool = False,
+) -> dict:
+    """Build OpenAI-compatible Chat Completions request body.
+
+    Notes:
+    - For Gemini (`gemini-helium`, `gemini-4-neon`, etc.) on Google's official
+      OpenAI-compatible endpoint, `--thinking-level` / `--reasoning-effort` is
+      sent as `reasoning_effort` (which Google maps to native `thinkingLevel`
+      on Gemini 3/4). `thinking_budget` is NEVER sent.
+    - For OpenAI newer reasoning models, `max_tokens` falls back to
+      `max_completion_tokens` when `use_max_completion_tokens=True`.
+    """
+    payload: dict = {
+        "model": options.model,
+        "messages": turns,
+        "stream": False,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+
+    provider = getattr(options, "provider", "local")
+    reasoning_effort = getattr(options, "reasoning_effort", None)
+    thinking_level = getattr(options, "thinking_level", None)
+
+    if provider == "gemini":
+        level = thinking_level or reasoning_effort
+        if level:
+            payload["reasoning_effort"] = level
+    else:
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+
+    max_tokens = getattr(options, "max_tokens", None)
+    if isinstance(max_tokens, int) and max_tokens > 0:
+        key = "max_completion_tokens" if use_max_completion_tokens else "max_tokens"
+        payload[key] = max_tokens
+
+    return payload
+
+
+def _open_connection(endpoint: dict, timeout: int, http_conn_cls, https_conn_cls):
+    host = endpoint["host"]
+    port = endpoint["port"]
+    if endpoint["scheme"] == "https":
+        if port is not None:
+            return https_conn_cls(host, port, timeout=timeout)
+        return https_conn_cls(host, timeout=timeout)
+    if port is not None:
+        return http_conn_cls(host, port, timeout=timeout)
+    return http_conn_cls(host, timeout=timeout)
+
+
+def _should_retry_max_completion_tokens(status: int, body_text: str, payload: dict) -> bool:
+    if status != 400 or "max_tokens" not in payload:
+        return False
+    lower = body_text.lower()
+    return (
+        "max_completion_tokens" in lower
+        or ("unsupported parameter" in lower and "max_tokens" in lower)
+    )
+
+
+def request_completion(
+    options,
+    turns: list[dict],
+    tools: list[dict] | None = None,
+    *,
+    timeout: int = 45,
+    http_conn_cls=HTTPConnection,
+    https_conn_cls=HTTPSConnection,
+) -> dict:
+    """Execute a Chat Completions request with safe error handling and auto-fallback."""
+    endpoint = resolve_endpoint(options)
+    headers = {"Content-Type": "application/json"}
+    env_name = endpoint["api_key_env"]
+    if env_name and not (endpoint["provider"] == "local" and not os.getenv(env_name)):
+        api_key = os.getenv(env_name)
+        if api_key:
+            headers["Authorization"] = "Bearer " + api_key
+
+    use_mct = False
+    for attempt in range(2):
+        payload = build_request_payload(
+            options,
+            turns,
+            tools=tools,
+            use_max_completion_tokens=use_mct,
+        )
+        body = json.dumps(payload, ensure_ascii=False)
+        connection = _open_connection(endpoint, timeout, http_conn_cls, https_conn_cls)
+        try:
+            connection.request("POST", endpoint["path"], body, headers)
+            response = connection.getresponse()
+            raw = response.read(2_097_152)
+            if response.status != 200:
+                text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                if attempt == 0 and _should_retry_max_completion_tokens(response.status, text, payload):
+                    use_mct = True
+                    continue
+                detail = sanitize_error_text(text)
+                raise ServiceError(f"HTTP {response.status}" + (f": {detail}" if detail else ""))
+            return json.loads(raw)
+        finally:
+            connection.close()
+    raise ServiceError("HTTP 400")
+
+
+def extract_usage(response: dict) -> dict[str, int]:
+    """Extract normalized token usage counts from a Chat Completions response."""
+    usage = response.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    out: dict[str, int] = {}
+    prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
+    completion = usage.get("completion_tokens", usage.get("output_tokens"))
+    total = usage.get("total_tokens")
+    if type(prompt) is int:
+        out["promptTokens"] = prompt
+    if type(completion) is int:
+        out["completionTokens"] = completion
+    if type(total) is int:
+        out["totalTokens"] = total
+    elif "promptTokens" in out and "completionTokens" in out:
+        out["totalTokens"] = out["promptTokens"] + out["completionTokens"]
+    return out
+
+
+def lookup_pricing(model: str) -> tuple[float, float] | None:
+    """Look up reference USD/1M pricing by exact or prefix model match."""
+    lower = model.strip().lower()
+    if lower in REFERENCE_PRICING_USD_PER_1M:
+        return REFERENCE_PRICING_USD_PER_1M[lower]
+    for prefix, rates in sorted(
+        REFERENCE_PRICING_USD_PER_1M.items(), key=lambda kv: len(kv[0]), reverse=True
+    ):
+        if lower.startswith(prefix):
+            return rates
+    return None
+
+
+def estimate_cost_usd(
+    provider: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> float | None:
+    """Estimate cost in USD using built-in reference pricing. Local models return 0.0."""
+    if provider == "local":
+        return 0.0
+    rates = lookup_pricing(model)
+    if rates is None:
+        return None
+    in_rate, out_rate = rates
+    cost = (prompt_tokens * in_rate + completion_tokens * out_rate) / 1_000_000.0
+    return round(cost, 6)
+
+
+def collect_runtime_metadata(options) -> dict:
+    """Collect safe, non-PII hardware & runtime metadata for benchmark reports."""
+    endpoint = resolve_endpoint(options)
+    return {
+        "where": "local" if endpoint["is_loopback"] else "cloud",
+        "provider": endpoint["provider"],
+        "os": platform.system(),
+        "arch": platform.machine(),
+        "python": platform.python_version(),
+        "pricingReferenceDate": PRICING_REFERENCE_DATE,
+    }

@@ -1,13 +1,21 @@
-"""Paired, synthetic text planning benchmark. No Jarvis or device connections."""
+"""Paired, synthetic text & tool-calling benchmark suite. No Jarvis or real device connections."""
+
+from __future__ import annotations
 
 import argparse
 import json
 import math
-import os
 import time
 from datetime import datetime, timezone
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
+
+try:
+    from Scripts.benchmark_v2 import homecommand, jarvis_v2, leaderboard, providers
+except ImportError:
+    from benchmark_v2 import homecommand, jarvis_v2, leaderboard, providers
+
+ServiceError = providers.ServiceError
 
 
 SYSTEM = """你是家庭指令规划器。只输出一个 JSON 对象 {"steps":["动作:对象"]}，不要解释。
@@ -38,26 +46,14 @@ def messages(history, prompt):
     return turns + [{"role": "user", "content": prompt}]
 
 
-class ServiceError(Exception):
-    pass
-
-
-def request_completion(options, turns):
-    headers = {"Content-Type": "application/json"}
-    if options.provider == "gpt":
-        connection = HTTPSConnection("api.openai.com", timeout=45)
-        headers["Authorization"] = "Bearer " + os.environ["OPENAI_API_KEY"]
-    else:
-        connection = HTTPConnection("127.0.0.1", options.port, timeout=45)
-    body = json.dumps({"model": options.model, "messages": turns, "stream": False})
-    try:
-        connection.request("POST", "/v1/chat/completions", body, headers)
-        response = connection.getresponse()
-        if response.status != 200:
-            raise ServiceError(f"HTTP {response.status}")
-        return json.loads(response.read(1_048_576))
-    finally:
-        connection.close()
+def request_completion(options, turns, tools=None):
+    return providers.request_completion(
+        options,
+        turns,
+        tools=tools,
+        http_conn_cls=HTTPConnection,
+        https_conn_cls=HTTPSConnection,
+    )
 
 
 def parse_steps(response):
@@ -91,89 +87,276 @@ def evaluate(case, options):
     try:
         response = request_completion(options, messages(history, prompt))
         steps = parse_steps(response)
-        row.update(actual=steps, passed=steps == expected,
-                   unexpectedActions=unexpected_actions(steps, expected))
-        usage = response.get("usage")
-        if isinstance(usage, dict) and type(usage.get("total_tokens")) is int:
-            row["tokens"] = usage["total_tokens"]
+        row.update(
+            actual=steps,
+            passed=steps == expected,
+            unexpectedActions=unexpected_actions(steps, expected),
+        )
+        usage = providers.extract_usage(response)
+        if usage:
+            if "totalTokens" in usage:
+                row["tokens"] = usage["totalTokens"]
+                row["totalTokens"] = usage["totalTokens"]
+            if "promptTokens" in usage:
+                row["promptTokens"] = usage["promptTokens"]
+            if "completionTokens" in usage:
+                row["completionTokens"] = usage["completionTokens"]
     except ServiceError as error:
         row["error"] = str(error)
     except (OSError, HTTPException):
         row["error"] = "connection"
     except (ValueError, TypeError, KeyError, AttributeError):
         row["error"] = "invalid-response"
-    row["ms"] = round((time.monotonic() - start) * 1000, 1)
+    elapsed = round((time.monotonic() - start) * 1000, 1)
+    row["ms"] = elapsed
+    row["latencyMs"] = elapsed
     return row
 
 
 def summary(report):
+    suite = leaderboard.detect_suite(report)
+    if suite == "jarvis-v2":
+        return jarvis_v2.summarize_jarvis_v2(report)
+    if suite == "homecommand":
+        return homecommand.summarize_homecommand(report)
+
     rows = report["rows"]
     times = sorted(row["ms"] for row in rows if "actual" in row)
+
     def percentile(p):
         return times[math.ceil(len(times) * p) - 1] if times else None
-    return {
-        "model": report["model"], "samples": len(rows),
+
+    prompt_tokens = sum(int(r.get("promptTokens", 0)) for r in rows)
+    completion_tokens = sum(int(r.get("completionTokens", 0)) for r in rows)
+    total_tokens = sum(int(r.get("totalTokens", r.get("tokens", 0))) for r in rows)
+    cost = providers.estimate_cost_usd(
+        report.get("provider", "local"),
+        report.get("model", ""),
+        prompt_tokens,
+        completion_tokens,
+    )
+    out = {
+        "model": report["model"],
+        "samples": len(rows),
         "passed": sum(row["passed"] for row in rows),
         "errors": sum("error" in row for row in rows),
         "unexpectedActionCases": sum(bool(row.get("unexpectedActions")) for row in rows),
-        "validP50ms": percentile(.5), "validP95ms": percentile(.95),
+        "validP50ms": percentile(0.5),
+        "validP95ms": percentile(0.95),
     }
+    if total_tokens or prompt_tokens or completion_tokens:
+        out["promptTokens"] = prompt_tokens
+        out["completionTokens"] = completion_tokens
+        out["totalTokens"] = total_tokens
+        out["estimatedCostUSD"] = cost
+    return out
 
 
 def compare(baseline, candidate):
     if baseline["matrix"] != candidate["matrix"]:
         raise ValueError("评测输入或轮数不同，请使用同一版用例和相同轮数")
+    suite = leaderboard.detect_suite(baseline)
     matrix = baseline["matrix"]
-    ids = [(record[0], record[3]) for record in matrix["cases"]] * matrix["repeat"]
-    for report in (baseline, candidate):
-        if not ids or [(row["id"], row["expected"]) for row in report["rows"]] != ids:
-            raise ValueError("结果缺失或顺序不一致，不能比较")
+    if suite == "v1":
+        ids = [(record[0], record[3]) for record in matrix["cases"]] * matrix["repeat"]
+        for report in (baseline, candidate):
+            if not ids or [(row["id"], row["expected"]) for row in report["rows"]] != ids:
+                raise ValueError("结果缺失或顺序不一致，不能比较")
+        case_count = len(matrix["cases"])
+    else:
+        case_ids = matrix["caseIds"] * matrix["repeat"]
+        for report in (baseline, candidate):
+            if not case_ids or [row["id"] for row in report["rows"]] != case_ids:
+                raise ValueError("结果缺失或顺序不一致，不能比较")
+        case_count = len(matrix["caseIds"])
+
     changes = []
     for index, (before, after) in enumerate(zip(baseline["rows"], candidate["rows"])):
         if not before["passed"] or not after["passed"]:
-            changes.append({"round": index // len(matrix["cases"]) + 1, "id": before["id"],
-                            "baseline": before["passed"], "candidate": after["passed"]})
-    return {"baseline": summary(baseline), "candidate": summary(candidate), "differencesOrFailures": changes}
+            changes.append(
+                {
+                    "round": index // case_count + 1,
+                    "id": before["id"],
+                    "baseline": before["passed"],
+                    "candidate": after["passed"],
+                }
+            )
+    return {
+        "baseline": summary(baseline),
+        "candidate": summary(candidate),
+        "differencesOrFailures": changes,
+    }
 
 
-def main():
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("run")
-    run.add_argument("provider", choices=["gpt", "local"])
+
+    run = commands.add_parser("run", help="运行模型评测（支持 v1 / jarvis-v2 / homecommand）")
+    run.add_argument("provider", choices=list(providers.PROVIDERS))
     run.add_argument("model")
+    run.add_argument("--suite", choices=["v1", "jarvis-v2", "homecommand"], default="v1")
     run.add_argument("--repeat", type=int, choices=range(1, 21), default=1)
     run.add_argument("--port", type=int, default=11434)
+    run.add_argument("--base-url", default=None)
+    run.add_argument("--api-key-env", default=None)
     run.add_argument("--allow-paid", action="store_true")
-    diff = commands.add_parser("compare")
+    run.add_argument(
+        "--reasoning-effort",
+        choices=["minimal", "low", "medium", "high"],
+        default=None,
+    )
+    run.add_argument(
+        "--thinking-level",
+        choices=["minimal", "low", "medium", "high"],
+        default=None,
+    )
+    run.add_argument("--max-tokens", type=int, default=None)
+    run.add_argument("--scenario", choices=["apartment", "house"], default="apartment")
+    run.add_argument("--max-cases", type=int, default=None)
+    run.add_argument("--dataset-dir", type=Path, default=homecommand.DEFAULT_DATASET_DIR)
+
+    diff = commands.add_parser("compare", help="对比同一套件的两次评测结果")
     diff.add_argument("baseline", type=Path)
     diff.add_argument("candidate", type=Path)
-    opts = parser.parse_args()
+
+    board = commands.add_parser("leaderboard", help="生成多模型统一横评排行榜")
+    board.add_argument("results", nargs="+", type=Path)
+    board.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    board.add_argument("--out", type=Path, default=None)
+    board.add_argument("--include-public-refs", action="store_true")
+
+    return parser
+
+
+def main(argv=None):
+    parser = _build_parser()
+    opts = parser.parse_args(argv)
+
     if opts.command == "compare":
         try:
-            output = compare(json.loads(opts.baseline.read_text()), json.loads(opts.candidate.read_text()))
+            output = compare(
+                json.loads(opts.baseline.read_text(encoding="utf-8")),
+                json.loads(opts.candidate.read_text(encoding="utf-8")),
+            )
         except (OSError, KeyError, ValueError, TypeError, IndexError) as error:
             parser.error(f"对比失败：{error}")
         print(json.dumps(output, indent=2, ensure_ascii=False))
         return
-    if opts.provider == "gpt" and not (opts.allow_paid and os.getenv("OPENAI_API_KEY")):
-        parser.error("请求 GPT 需要 --allow-paid 和 OPENAI_API_KEY，可能产生费用")
-    if not 1 <= opts.port <= 65535:
-        parser.error("无效端口")
+
+    if opts.command == "leaderboard":
+        try:
+            reports = leaderboard.load_reports(opts.results)
+            board_data = leaderboard.build_leaderboard(
+                reports,
+                include_public_refs=opts.include_public_refs,
+            )
+            rendered = (
+                json.dumps(board_data, indent=2, ensure_ascii=False)
+                if opts.format == "json"
+                else leaderboard.render_leaderboard_markdown(board_data)
+            )
+            if opts.out:
+                opts.out.parent.mkdir(parents=True, exist_ok=True)
+                opts.out.write_text(rendered, encoding="utf-8")
+            print(rendered, end="" if rendered.endswith("\n") else "\n")
+        except (OSError, KeyError, ValueError, TypeError, IndexError) as error:
+            parser.error(f"排行榜生成失败：{error}")
+        return
+
+    try:
+        providers.validate_provider_access(opts)
+    except ValueError as error:
+        parser.error(str(error))
+
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    directory = Path("Docs/Evidence") / f"{stamp}-{opts.provider}"
+    directory = Path("Docs/Evidence") / f"{stamp}-{opts.provider}-{opts.suite}"
     directory.mkdir(parents=True)
-    matrix = {"system": SYSTEM, "cases": CASES, "repeat": opts.repeat, "version": 1}
-    report = {"timestamp": stamp, "provider": opts.provider, "model": opts.model,
-              "matrix": matrix, "rows": []}
     path = directory / "results.json"
-    print(f"{len(CASES) * opts.repeat} 次合成文字请求，结果：{path}", flush=True)
-    for case in CASES * opts.repeat:
-        row = evaluate(case, opts)
-        report["rows"].append(row)
-        path.write_text(json.dumps(report, indent=2, ensure_ascii=False))
-        if row.get("error") not in (None, "invalid-response"):
-            raise SystemExit(f"评测提前停止：{row['error']}，已保留部分结果")
+    metadata = providers.collect_runtime_metadata(opts)
+
+    if opts.suite == "v1":
+        matrix = {"suite": "v1", "system": SYSTEM, "cases": CASES, "repeat": opts.repeat, "version": 1}
+        report = {
+            "timestamp": stamp,
+            "suite": "v1",
+            "provider": opts.provider,
+            "model": opts.model,
+            "metadata": metadata,
+            "matrix": matrix,
+            "rows": [],
+        }
+        print(f"[v1] {len(CASES) * opts.repeat} 次合成文字请求，结果：{path}", flush=True)
+        for case in CASES * opts.repeat:
+            row = evaluate(case, opts)
+            report["rows"].append(row)
+            path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            if row.get("error") not in (None, "invalid-response"):
+                raise SystemExit(f"评测提前停止：{row['error']}，已保留部分结果")
+
+    elif opts.suite == "jarvis-v2":
+        cases = jarvis_v2.JARVIS_V2_CASES
+        if opts.max_cases and opts.max_cases > 0:
+            cases = cases[: opts.max_cases]
+        matrix = {
+            "suite": "jarvis-v2",
+            "version": 2,
+            "repeat": opts.repeat,
+            "caseIds": [c["id"] for c in cases],
+            "prefixHash": jarvis_v2.compute_prefix_hash(),
+        }
+        report = {
+            "timestamp": stamp,
+            "suite": "jarvis-v2",
+            "provider": opts.provider,
+            "model": opts.model,
+            "metadata": metadata,
+            "matrix": matrix,
+            "rows": [],
+        }
+        print(f"[jarvis-v2] {len(cases)} 题 × {opts.repeat} 轮，结果：{path}", flush=True)
+        for case in cases * opts.repeat:
+            row = jarvis_v2.evaluate_jarvis_v2_case(case, opts, request_completion)
+            report["rows"].append(row)
+            path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            if row.get("error") not in (None, "invalid-response"):
+                raise SystemExit(f"评测提前停止：{row['error']}，已保留部分结果")
+
+    elif opts.suite == "homecommand":
+        home_def, cases = homecommand.load_homecommand_dataset(
+            scenario=opts.scenario,
+            dataset_dir=opts.dataset_dir,
+            max_cases=opts.max_cases,
+        )
+        matrix = {
+            "suite": "homecommand",
+            "scenario": opts.scenario,
+            "dataset": homecommand.HOMECOMMAND_REPO,
+            "datasetVersion": homecommand.HOMECOMMAND_VERSION,
+            "license": homecommand.HOMECOMMAND_LICENSE,
+            "repeat": opts.repeat,
+            "caseIds": [c["id"] for c in cases],
+        }
+        report = {
+            "timestamp": stamp,
+            "suite": "homecommand",
+            "provider": opts.provider,
+            "model": opts.model,
+            "metadata": metadata,
+            "matrix": matrix,
+            "rows": [],
+        }
+        print(
+            f"[homecommand:{opts.scenario}] {len(cases)} 题 × {opts.repeat} 轮，结果：{path}",
+            flush=True,
+        )
+        for case in cases * opts.repeat:
+            row = homecommand.evaluate_homecommand_case(case, home_def, opts, request_completion)
+            report["rows"].append(row)
+            path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            if row.get("error") not in (None, "invalid-response"):
+                raise SystemExit(f"评测提前停止：{row['error']}，已保留部分结果")
+
     print(json.dumps(summary(report), indent=2, ensure_ascii=False))
 
 
