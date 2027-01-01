@@ -63,7 +63,7 @@ public struct CompatibleEndpoint: Equatable, Sendable {
 public struct CompatibleBrain: Sendable {
     /// Default output token cap: comfortably fits 1–2 tool_calls JSON or a concise 1–2 sentence Chinese reply
     /// while preventing runaway multi-sentence refusals that inflate LLM + TTS latency.
-    public static let defaultMaxTokens = 160
+    public static let defaultMaxTokens = 200
 
     public let endpoint: CompatibleEndpoint
     public let model: String

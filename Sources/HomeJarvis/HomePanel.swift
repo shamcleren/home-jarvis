@@ -5,15 +5,24 @@ import JarvisCore
 struct HomeOperation {
     let call:ToolCall
     let device:HomeBinding
+    let displayName:String
     let description:String
 
-    init(_ step:ToolCall,bindings:[HomeBinding]) throws {
+    init(_ step:ToolCall,bindings:[HomeBinding],displayName:String? = nil) throws {
         guard let item = bindings.first(where:{ $0.name == step.text }) else {
-            throw Problem.message("没有匹配的家居设备，请在「米家」中设置")
+            throw Problem.message("还没绑定\(step.text)，暂时没法控制它。")
         }
         call = step
         device = item
+        self.displayName = displayName ?? item.name
         description = try item.describe(step)
+    }
+
+    init(resolved: HomeResolvedStep) {
+        self.call = resolved.call
+        self.device = resolved.device
+        self.displayName = resolved.displayName
+        self.description = resolved.description
     }
 }
 
@@ -22,7 +31,15 @@ struct HomeApproval {
     let expires = ContinuousClock.now + .seconds(45)
     let items:[HomeOperation]
     let sentence:String
+    let prompt:String?
     var summary:String { items.map(\.description).joined(separator:"，") }
+    var confirmationPrompt:String { prompt ?? ("这会" + summary + "，确认执行吗？") }
+
+    init(items:[HomeOperation], sentence:String, prompt:String? = nil) {
+        self.items = items
+        self.sentence = sentence
+        self.prompt = prompt
+    }
 }
 
 enum HomeSettings {

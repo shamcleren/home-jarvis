@@ -198,20 +198,24 @@ private actor Signal {
         }
     }
 
-    @Test func homeWritePromptRefusesWithoutStatusLookup() async throws {
+    @Test func homeControlPromptExposesWhitelistedControlToolWithoutEngineeringJargon() async throws {
         let brain = try makeBrain { request in
             let body = try decodeRequestBody(request)
             let messages = try #require(body["messages"] as? [JSONObject])
             let system = try #require(messages[0]["content"] as? String)
             #expect(system.contains("开着吗、亮着吗、关着吗"))
-            #expect(system.contains("打开、关闭、调暗、调亮"))
-            #expect(system.contains("禁止调用 home_status 或任何其他工具"))
-            #expect(system.contains("兼容模式仅支持只读状态查询"))
-            return (try chatResponse(content: "兼容模式仅支持只读状态查询。"), 200)
+            #expect(system.contains(CompatibleBrain.homeControlToolName))
+            #expect(system.contains("已绑定设备"))
+            #expect(!system.contains("兼容模式仅支持只读状态查询"))
+            let call = functionToolCall(
+                name: CompatibleBrain.homeControlToolName,
+                arguments: #"{"action":"turn_on","target":"客厅灯"}"#
+            )
+            return (try chatResponse(content: NSNull(), finishReason: "tool_calls", toolCalls: [call]), 200)
         }
         let plan = try await brain.plan("打开客厅灯", context: [], state: "", mediaOnly: false, fixtures: ["客厅灯"])
-        #expect(plan.steps.isEmpty)
-        #expect(plan.reply == "兼容模式仅支持只读状态查询。")
+        #expect(plan.steps == [ToolCall(.homeOn, text: "客厅灯")])
+        #expect(!plan.reply.isEmpty)
     }
 
     @Test(arguments: ["tool_calls", "stop"])
@@ -223,7 +227,7 @@ private actor Signal {
             #expect(body["tool_choice"] as? String == "auto")
 
             let tools = try #require(body["tools"] as? [JSONObject])
-            #expect(tools.count == 2)
+            #expect(tools.count == 3)
             #expect(tools[0]["type"] as? String == "function")
             let function = try #require(tools[0]["function"] as? JSONObject)
             #expect(function["name"] as? String == CompatibleBrain.statusToolName)
@@ -236,7 +240,20 @@ private actor Signal {
             let items = try #require(namesProp["items"] as? JSONObject)
             #expect(items["enum"] as? [String] == ["厨房灯", "客厅灯"])
 
-            let mediaFn = try #require(tools[1]["function"] as? JSONObject)
+            let homeControlFn = try #require(tools[1]["function"] as? JSONObject)
+            #expect(homeControlFn["name"] as? String == CompatibleBrain.homeControlToolName)
+            let homeControlParams = try #require(homeControlFn["parameters"] as? JSONObject)
+            #expect(homeControlParams["additionalProperties"] as? Bool == false)
+            #expect(homeControlParams["required"] as? [String] == ["action", "target"])
+            let homeControlProps = try #require(homeControlParams["properties"] as? JSONObject)
+            let hcActionProp = try #require(homeControlProps["action"] as? JSONObject)
+            #expect(hcActionProp["enum"] as? [String] == [
+                "turn_on", "turn_off", "set_brightness", "dim", "brighten", "activate_scene"
+            ])
+            let hcTargetProp = try #require(homeControlProps["target"] as? JSONObject)
+            #expect(hcTargetProp["enum"] as? [String] == ["厨房灯", "客厅灯"])
+
+            let mediaFn = try #require(tools[2]["function"] as? JSONObject)
             #expect(mediaFn["name"] as? String == CompatibleBrain.mediaToolName)
             let mediaParams = try #require(mediaFn["parameters"] as? JSONObject)
             #expect(mediaParams["additionalProperties"] as? Bool == false)
@@ -724,23 +741,27 @@ private actor Signal {
     }
 
     @Test func validateCompatiblePlanEnforcesHardSafetyBoundariesAndConnectivityClassification() throws {
-        // Allowed plans: empty, read-only homeStatus, or low-risk media/volume.
+        // Allowed plans: empty, read-only homeStatus, whitelisted home writes (evaluated by ExecutionPolicy), or low-risk media/volume.
         _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "好。", steps: []))
         _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "查灯。", steps: [ToolCall(.homeStatus, text: "客厅灯")]))
+        _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "开灯。", steps: [ToolCall(.homeOn, text: "客厅灯")]))
+        _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "关灯。", steps: [ToolCall(.homeOff, text: "客厅灯")]))
+        _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "调光。", steps: [ToolCall(.homeBrightness, value: 50, text: "客厅灯")]))
+        _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "场景。", steps: [ToolCall(.homeScene, text: "观影模式")]))
         _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "暂停。", steps: [ToolCall(.pause)]))
         _ = try CompatibleBrain.validateCompatiblePlan(Plan(reply: "音量。", steps: [ToolCall(.systemVolume, value: 40)]))
 
-        // Forbidden plans: home writes, desktop actions, systemStatus, duplicate homeStatus, or mixed homeStatus + media.
+        // Forbidden plans: desktop actions, systemStatus, duplicate targets, scene mixed with write, or mixed categories.
         let forbiddenPlans: [Plan] = [
-            Plan(reply: "开灯", steps: [ToolCall(.homeOn, text: "客厅灯")]),
-            Plan(reply: "关灯", steps: [ToolCall(.homeOff, text: "客厅灯")]),
-            Plan(reply: "调光", steps: [ToolCall(.homeBrightness, value: 50, text: "客厅灯")]),
-            Plan(reply: "场景", steps: [ToolCall(.homeScene, text: "观影模式")]),
             Plan(reply: "打开", steps: [ToolCall(.openApp, text: "计算器")]),
             Plan(reply: "点击", steps: [ToolCall(.click, text: "播放")]),
             Plan(reply: "系统状态", steps: [ToolCall(.systemStatus)]),
             Plan(reply: "重复查询", steps: [ToolCall(.homeStatus, text: "客厅灯"), ToolCall(.homeStatus, text: "客厅灯")]),
-            Plan(reply: "混合", steps: [ToolCall(.homeStatus, text: "客厅灯"), ToolCall(.pause)])
+            Plan(reply: "重复控制", steps: [ToolCall(.homeOn, text: "客厅灯"), ToolCall(.homeOff, text: "客厅灯")]),
+            Plan(reply: "场景混写", steps: [ToolCall(.homeScene, text: "观影模式"), ToolCall(.homeOn, text: "客厅灯")]),
+            Plan(reply: "混合查写", steps: [ToolCall(.homeStatus, text: "客厅灯"), ToolCall(.homeOn, text: "厨房灯")]),
+            Plan(reply: "混合媒体", steps: [ToolCall(.homeStatus, text: "客厅灯"), ToolCall(.pause)]),
+            Plan(reply: "混合写媒体", steps: [ToolCall(.homeOn, text: "客厅灯"), ToolCall(.pause)])
         ]
         for plan in forbiddenPlans {
             #expect(throws: Problem.self) {

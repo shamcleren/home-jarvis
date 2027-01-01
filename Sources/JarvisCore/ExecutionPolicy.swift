@@ -1,0 +1,268 @@
+import Foundation
+
+/// Entry surface invoking the unified execution policy.
+public enum ExecutionEntry: String, Equatable, Sendable {
+    case standard
+    case realtime
+    case compatible
+}
+
+/// Unified risk tier shared across standard, Realtime, and compatible/local entry points.
+public enum ExecutionRiskLevel: String, Equatable, Sendable {
+    case readOnly
+    case lowRisk
+    case standardWrite
+    case highRiskWrite
+
+    public var requiresConfirmation: Bool {
+        self == .highRiskWrite
+    }
+}
+
+/// Explicit user confirmation or cancellation intent parsed from a follow-up utterance.
+public enum ConfirmationIntent: Equatable, Sendable {
+    case confirm
+    case cancel
+}
+
+/// A validated home action bound to a concrete whitelisted `HomeBinding`.
+public struct HomeResolvedStep: Equatable, Sendable {
+    public let call: ToolCall
+    public let device: HomeBinding
+    public let displayName: String
+    public let description: String
+
+    public init(call: ToolCall, device: HomeBinding, displayName: String, description: String) {
+        self.call = call
+        self.device = device
+        self.displayName = displayName
+        self.description = description
+    }
+}
+
+/// Outcome of the unified pre-execution safety and permission check.
+public enum ExecutionDecision: Equatable, Sendable {
+    case allow(risk: ExecutionRiskLevel, resolvedHome: [HomeResolvedStep])
+    case requireConfirmation(risk: ExecutionRiskLevel, prompt: String, resolvedHome: [HomeResolvedStep])
+    case deny(message: String)
+}
+
+/// Unified code-level whitelist verification, risk tiering, and confirmation policy
+/// shared across Standard (CloudBrain), OpenAI Realtime, and Compatible/Local paths.
+public enum ExecutionPolicy {
+    private static let confirmPhrases: Set<String> = [
+        "确认", "确认执行", "好的", "好", "好啊", "好呀", "好吧",
+        "执行", "执行吧", "可以", "行", "没问题", "嗯", "嗯嗯",
+        "是的", "对", "确定", "同意", "好的确认", "嗯确认", "可以执行"
+    ]
+
+    private static let cancelPhrases: Set<String> = [
+        "取消", "取消操作", "算了", "算了吧", "还是算了",
+        "不用", "不用了", "不要", "不要了", "不需要",
+        "别", "别执行", "别执行了", "别动", "不执行", "不确认", "停止"
+    ]
+
+    private static let sensitiveDeviceKeywords = [
+        "锁", "门锁", "门", "窗", "总闸", "电闸", "断路器",
+        "水阀", "燃气", "煤气", "报警", "警戒", "安防", "摄像",
+        "电源", "总开关", "插座", "空调", "热水器", "净水", "扫地"
+    ]
+
+    /// Parses a standalone confirmation or cancellation reply when a high-risk action is pending.
+    /// Compound utterances with extra instructions return `nil` so they are never misclassified.
+    public static func parseConfirmationIntent(_ raw: String) -> ConfirmationIntent? {
+        let compact = raw.filter { !$0.isWhitespace && !$0.isPunctuation }
+        guard !compact.isEmpty, compact.count <= 12 else { return nil }
+        if confirmPhrases.contains(compact) { return .confirm }
+        if cancelPhrases.contains(compact) { return .cancel }
+        return nil
+    }
+
+    private static let writeSuppressionMarkers = [
+        "他说", "她说", "刚才说", "刚说", "转述", "引用",
+        "如果", "假如", "要是", "万一",
+        "别打开", "别关闭", "别关掉", "别开启", "别调暗", "别调亮", "别切换",
+        "别开", "别关", "别调", "别切", "别动",
+        "不要打开", "不要关闭", "不要关掉", "不要开启",
+        "不要开", "不要关", "不要调", "不要切", "不要动",
+        "不用打开", "不用关闭", "不用关掉",
+        "不用开", "不用关", "不用调", "不用切",
+        "先别打开", "先别关闭", "先别关掉",
+        "先别开", "先别关", "先别调", "先别动",
+        "算了", "「", "」", "“", "”", "\""
+    ]
+
+    /// Code-level anti-accidental-write guard for household write actions:
+    /// even if a model hallucinates a write tool call on a negated, retracted, quoted, or hypothetical utterance,
+    /// household writes are suppressed with 0 HA requests.
+    public static func isWriteSuppressedByUtterance(_ raw: String) -> Bool {
+        let compact = raw.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return false }
+        if writeSuppressionMarkers.contains(where: compact.contains) {
+            return true
+        }
+        return false
+    }
+
+    /// Resolves a user/model-supplied device name strictly against the bound `HomeBinding` whitelist.
+    /// Never guesses or substitutes an unbound device.
+    public static func resolveBinding(
+        _ rawName: String,
+        in bindings: [HomeBinding],
+        rooms: [RoomLighting: String] = [:]
+    ) -> HomeBinding? {
+        let cleaned = rawName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "「", with: "")
+            .replacingOccurrences(of: "」", with: "")
+        guard !cleaned.isEmpty else { return nil }
+
+        if let exact = bindings.first(where: { $0.name == cleaned }) {
+            return exact
+        }
+
+        let compact = cleaned.filter { !$0.isWhitespace }
+        for room in RoomLighting.allCases {
+            guard let id = rooms[room], !id.isEmpty,
+                  let target = bindings.first(where: { $0.entity == id && !$0.isScene }) else { continue }
+            let roomWords: [String] = room == .bedroom
+                ? ["卧室", "卧室灯", "主卧", "主卧灯", "房间", "房间灯", "卧室主灯", "主卧主灯"]
+                : ["小房间", "小房间灯", "衣帽间", "衣帽间灯", "衣帽间主灯"]
+            if roomWords.contains(compact) {
+                return target
+            }
+        }
+
+        // Tolerate a single "的" particle ("客厅的灯" -> "客厅灯") only when it uniquely matches one binding.
+        let withoutDe = compact.replacingOccurrences(of: "的", with: "")
+        let matches = bindings.filter { $0.name.filter { !$0.isWhitespace } == withoutDe }
+        if matches.count == 1 { return matches[0] }
+        return nil
+    }
+
+    /// Returns true if the bound device is a sensitive non-lighting control that requires confirmation.
+    public static func isSensitiveDevice(_ device: HomeBinding, rooms: [RoomLighting: String] = [:]) -> Bool {
+        if device.isScene { return true }
+        if sensitiveDeviceKeywords.contains(where: { device.name.contains($0) }) {
+            return true
+        }
+        // Standard lights and room-mapped lighting switches are treated as regular lighting controls.
+        if !device.isSwitch { return false }
+        if rooms.values.contains(device.entity) { return false }
+        if device.name.contains("灯") || device.name.contains("开关") { return false }
+        return true
+    }
+
+    /// Evaluates a sequence of tool calls against the unified whitelist and risk-tier policy.
+    public static func evaluate(
+        _ steps: [ToolCall],
+        entry: ExecutionEntry,
+        bindings: [HomeBinding],
+        rooms: [RoomLighting: String] = [:],
+        displayNames: [String: String] = [:],
+        desktopEnabled: Bool = false
+    ) -> ExecutionDecision {
+        guard !steps.isEmpty else {
+            return .allow(risk: .readOnly, resolvedHome: [])
+        }
+        guard steps.allSatisfy(\.valid) else {
+            return .deny(message: "操作参数不完整，暂时没法执行。")
+        }
+
+        // 1. Desktop GUI actions: blocked in compatible mode; gated by desktopEnabled elsewhere.
+        if steps.contains(where: { $0.action.desktop }) {
+            if entry == .compatible {
+                return .deny(message: "当前暂不支持控制电脑桌面。")
+            }
+            guard desktopEnabled else {
+                return .deny(message: "请先在 Mac 控制台开启「桌面控制」。")
+            }
+            return .allow(risk: .highRiskWrite, resolvedHome: [])
+        }
+
+        // 2. Household actions: strict code-level whitelist verification + unified risk tiering.
+        if steps.contains(where: { $0.action.household }) {
+            var resolved = [HomeResolvedStep]()
+            resolved.reserveCapacity(steps.count)
+
+            for step in steps {
+                guard step.action.household else {
+                    return .deny(message: "请把家居控制和其他操作分开说。")
+                }
+                let rawTarget = step.text
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "「", with: "")
+                    .replacingOccurrences(of: "」", with: "")
+                guard let device = resolveBinding(rawTarget, in: bindings, rooms: rooms) else {
+                    let label = rawTarget.isEmpty ? "这台设备" : rawTarget
+                    return .deny(message: "还没绑定\(label)，暂时没法控制它。")
+                }
+                let normalizedCall = ToolCall(step.action, value: step.value, text: device.name)
+                let description: String
+                do {
+                    description = try device.describe(normalizedCall)
+                } catch {
+                    return .deny(message: error.localizedDescription)
+                }
+                let display = displayNames[device.name] ?? device.name
+                resolved.append(HomeResolvedStep(
+                    call: normalizedCall,
+                    device: device,
+                    displayName: display,
+                    description: description
+                ))
+            }
+
+            let writeSteps = resolved.filter { $0.call.action != .homeStatus }
+            if writeSteps.isEmpty {
+                return .allow(risk: .readOnly, resolvedHome: resolved)
+            }
+
+            // Phone shortcut scenes are forwarded to iPhone for explicit user confirmation there.
+            if writeSteps.allSatisfy({ $0.device.phoneName != nil }) {
+                return .allow(risk: .standardWrite, resolvedHome: resolved)
+            }
+
+            // High-risk writes require explicit confirmation across ALL three entry points:
+            // - Batch writes (2+ home write steps)
+            // - Scene activations
+            // - Sensitive non-lighting devices
+            let isBatchWrite = writeSteps.count >= 2
+            let hasScene = writeSteps.contains { $0.call.action == .homeScene || $0.device.isScene }
+            let hasSensitive = writeSteps.contains { isSensitiveDevice($0.device, rooms: rooms) }
+
+            if isBatchWrite || hasScene || hasSensitive {
+                let prompt = confirmationPrompt(for: writeSteps)
+                return .requireConfirmation(risk: .highRiskWrite, prompt: prompt, resolvedHome: resolved)
+            }
+
+            return .allow(risk: .standardWrite, resolvedHome: resolved)
+        }
+
+        // 3. Low-risk local media playback and system-audio controls.
+        if steps.allSatisfy({ $0.action == .systemStatus }) {
+            return .allow(risk: .readOnly, resolvedHome: [])
+        }
+        if steps.allSatisfy({ CompatibleBrain.allowedMediaTools.contains($0.action) || $0.action == .systemStatus }) {
+            return .allow(risk: .lowRisk, resolvedHome: [])
+        }
+
+        return .deny(message: "这个操作暂时不支持。")
+    }
+
+    /// Generates a concise, natural Mandarin confirmation prompt for high-risk home writes.
+    public static func confirmationPrompt(for writeSteps: [HomeResolvedStep]) -> String {
+        guard !writeSteps.isEmpty else { return "确认执行这个操作吗？" }
+        if writeSteps.count == 1, let only = writeSteps.first {
+            if only.call.action == .homeScene || only.device.isScene {
+                return "这会切换到「\(only.displayName)」场景，确认执行吗？"
+            }
+            return "这会\(only.description)，确认执行吗？"
+        }
+        let names = writeSteps.map(\.displayName)
+        if names.count == 2 {
+            return "这会同时调整\(names[0])和\(names[1])，确认执行吗？"
+        }
+        return "这会同时调整\(names[0])、\(names[1])等 \(names.count) 台设备，确认执行吗？"
+    }
+}

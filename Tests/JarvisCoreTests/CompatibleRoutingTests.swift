@@ -801,21 +801,28 @@ private actor RoutingSignal {
         #expect(retract.actions?.isEmpty == true)
         #expect(await recorder.count() == callsBeforeRetraction)
 
-        // Unknown device 「打开地下室的灯」 never exposes home_status and performs 0 writes.
+        // Unknown device 「打开地下室的灯」 only exposes bound whitelist (never 「地下室的灯」) and performs 0 writes.
         let unknownDevice = await controller.handle(.text("打开地下室的灯"))
         #expect(unknownDevice.warning != true)
         #expect(unknownDevice.actions?.isEmpty == true)
         let unknownRaw = try #require(await recorder.last())
-        let unknownDump = String(decoding: unknownRaw, as: UTF8.self)
-        #expect(!unknownDump.contains(CompatibleBrain.statusToolName))
-        #expect(!unknownDump.contains("客厅灯"))
+        let unknownReq = try decodeJSON(unknownRaw)
+        let unknownTools = try #require(unknownReq["tools"] as? [JSONDict])
+        let hcFn = try #require(unknownTools.compactMap { $0["function"] as? JSONDict }.first {
+            ($0["name"] as? String) == CompatibleBrain.homeControlToolName
+        })
+        let hcProps = try #require((hcFn["parameters"] as? JSONDict)?["properties"] as? JSONDict)
+        let targetEnum = try #require((hcProps["target"] as? JSONDict)?["enum"] as? [String])
+        #expect(targetEnum == ["客厅灯", "过道灯"])
+        #expect(!targetEnum.contains("地下室的灯"))
 
-        // 2. Model hallucinating forbidden tools (home_on / control_home / open_app) -> rejected with 0 actions.
+        // 2. Model hallucinating forbidden tools or unbound device targets -> rejected with 0 actions.
         let hallucinations: [(String, String, String)] = [
             ("打开客厅灯", "home_on", #"{"names":["客厅灯"]}"#),
             ("打开客厅灯", "control_home", #"{"device":"客厅灯","action":"turn_on"}"#),
             ("打开计算器", "open_app", #"{"app":"计算器"}"#),
-            ("打开地下室的灯", CompatibleBrain.statusToolName, #"{"names":["地下室的灯"]}"#)
+            ("打开地下室的灯", CompatibleBrain.statusToolName, #"{"names":["地下室的灯"]}"#),
+            ("打开地下室的灯", CompatibleBrain.homeControlToolName, #"{"action":"turn_on","target":"地下室的灯"}"#)
         ]
         for (sentence, toolName, args) in hallucinations {
             let badBrain = try CompatibleBrain(

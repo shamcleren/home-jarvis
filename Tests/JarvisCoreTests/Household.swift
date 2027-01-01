@@ -78,22 +78,33 @@ private actor FakeHA {
     let light = "客厅灯"
     let state = try await issue(.init(.homeStatus,text:light))
     #expect(state.message.contains("已关"))
-    let cancelled = try await issue(.init(.homeOn,text:light))
-    let firstID = try #require(cancelled.pending)
+
+    // High-risk scene activation requires explicit confirmation; cancel -> 0 HA writes, stale confirm rejected.
+    let cancelledScene = try await issue(.init(.homeScene,text:"观影模式"))
+    let firstID = try #require(cancelledScene.pending)
     _ = await model.handle(.cancel(firstID))
     let late = await model.handle(.confirm(firstID))
     #expect(late.warning == true)
     #expect(await fake.posts.isEmpty)
-    let steps = [ToolCall(.homeOn,text:light),.init(.homeBrightness,value:30,text:light),.init(.homeOff,text:light),.init(.homeScene,text:"观影模式")]
-    for (index,step) in steps.enumerated() {
-        let preview = try await issue(step)
-        let id = try #require(preview.pending)
-        #expect(await fake.posts.count == index)
-        let approval = await model.handle(.confirm(id))
-        #expect(approval.message.contains(index == 3 ? "已接受" : "已核实"))
-        _ = await model.handle(.confirm(id))
-        #expect(await fake.posts.count == index+1)
+
+    // Standard single-device writes (on / brightness / off) execute immediately with post-execution verification.
+    let singleSteps = [ToolCall(.homeOn,text:light),.init(.homeBrightness,value:30,text:light),.init(.homeOff,text:light)]
+    for (index,step) in singleSteps.enumerated() {
+        let done = try await issue(step)
+        #expect(done.pending == nil && done.warning == false)
+        #expect(done.message.contains("已核实"))
+        #expect(await fake.posts.count == index + 1)
     }
+
+    // Confirmed scene activation executes once; duplicate confirm is rejected.
+    let scenePreview = try await issue(.init(.homeScene,text:"观影模式"))
+    let sceneID = try #require(scenePreview.pending)
+    #expect(await fake.posts.count == 3)
+    let sceneApproval = await model.handle(.confirm(sceneID))
+    #expect(sceneApproval.message.contains("已接受"))
+    _ = await model.handle(.confirm(sceneID))
+    #expect(await fake.posts.count == 4)
+
     let other = try await issue(.init(.homeOff,text:"卧室灯"))
     #expect(other.warning == true)
     let phone = try await issue(.init(.homeScene,text:"关掉所有灯"))
@@ -199,10 +210,10 @@ private actor FakeHA {
     for (sentence,action) in [("帮我把客厅的灯打开",Tool.homeOn),("关一下客厅灯",Tool.homeOff)] {
         let result = try await command(sentence,action:action)
         #expect(result.pending == nil && result.warning == false)
-        #expect(result.answer?.contains("已核实") == true)
+        #expect(result.actions?.first?.contains("已核实") == true)
         #expect(result.actions?.count == 1)
     }
-    for sentence in ["别打开客厅灯","客厅灯开着吗","打开它","关掉客厅灯"] {
+    for sentence in ["别打开客厅灯","算了别开了","他说打开客厅灯","如果客厅灯开着就关掉"] {
         let result = try await command(sentence,action:.homeOn)
         #expect(result.actions?.isEmpty == true)
     }

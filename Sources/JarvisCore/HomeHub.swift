@@ -45,11 +45,35 @@ public struct HomeBinding: Equatable, Sendable {
     }
 }
 
+/// Structured outcome of a post-execution Home Assistant state readback verification.
+public struct HomeVerificationResult: Equatable, Sendable {
+    public let verified: Bool
+    public let actualState: String?
+    public let actualBrightness: Int?
+    public let spokenReply: String
+    public let detail: String
+
+    public init(
+        verified: Bool,
+        actualState: String? = nil,
+        actualBrightness: Int? = nil,
+        spokenReply: String,
+        detail: String
+    ) {
+        self.verified = verified
+        self.actualState = actualState
+        self.actualBrightness = actualBrightness
+        self.spokenReply = spokenReply
+        self.detail = detail
+    }
+}
+
 public struct HomeHub: Sendable {
     public typealias Transport = @Sendable (URLRequest) async throws -> (Data,Int)
     let root:URL
     private let key:String
     private let transport:Transport
+    private let verificationDelaysMs:[Int]
     private static let session = URLSession(configuration:.ephemeral,delegate:NoCloudRedirect(),delegateQueue:nil)
     private static func networkError(_ error:Error) -> Problem {
         if (error as? URLError)?.code == .notConnectedToInternet {
@@ -85,10 +109,11 @@ public struct HomeHub: Sendable {
               else { throw Problem.message("请输入 Home Assistant 的 HTTPS 或家庭局域网地址") }
         return url
     }
-    public init(address:String,key:String,transport:Transport? = nil) throws {
+    public init(address:String,key:String,verificationDelaysMs:[Int] = [150,400,750],transport:Transport? = nil) throws {
         root = try Self.endpoint(address)
         guard !key.isEmpty, !key.contains(where: { $0.isWhitespace }) else { throw Problem.message("请配置 Home Assistant 访问令牌") }
         self.key = key
+        self.verificationDelaysMs = verificationDelaysMs.isEmpty ? [0] : verificationDelaysMs
         self.transport = transport ?? { request in
             let (bytes,response) = try await Self.session.data(for:request)
             return (bytes,(response as? HTTPURLResponse)?.statusCode ?? 0)
@@ -208,25 +233,99 @@ public struct HomeHub: Sendable {
         return device.name + (current.state == "on" ? "已开" + (current.brightness.map { "，亮度 \($0)%" } ?? "") : "已关")
     }
     public func executeConfirmed(_ step:ToolCall, device:HomeBinding) async throws -> String {
+        let outcome = try await executeAndVerify(step, device: device)
+        guard outcome.verified else {
+            throw Problem.message(outcome.detail)
+        }
+        return outcome.detail
+    }
+
+    /// Executes a whitelisted home write and performs a lightweight read-back verification against Home Assistant.
+    /// Returns honest natural-language feedback reflecting the observed entity state (never falsely claims success).
+    public func executeAndVerify(_ step:ToolCall, device:HomeBinding, displayName:String? = nil) async throws -> HomeVerificationResult {
         let description = try device.describe(step)
-        guard device.phoneName == nil,step.action != .homeStatus else { throw Problem.message("操作未获支持") }
+        guard device.phoneName == nil, step.action != .homeStatus else { throw Problem.message("操作未获支持") }
+        let label = displayName ?? device.name
         var body:[String:Any] = ["entity_id":device.entity]
         if step.action == .homeBrightness { body["brightness_pct"] = step.value }
         let domain = device.isScene ? "scene" : device.isSwitch ? "switch" : "light"
         let service = step.action == .homeOff ? "turn_off" : "turn_on"
-        _ = try await request("services/" + domain + "/" + service,body:body)
-        if device.isScene { return "Home Assistant 已接受「" + device.name + "」，场景中各设备状态未核实" }
-        for delay in [150,400,750] {
-            try await Task.sleep(for:.milliseconds(delay))
+        _ = try await request("services/" + domain + "/" + service, body:body)
+        if device.isScene {
+            return HomeVerificationResult(
+                verified: true,
+                spokenReply: "已经切到「\(label)」了。",
+                detail: "Home Assistant 已接受「" + device.name + "」，场景中各设备状态未核实"
+            )
+        }
+        var lastState: State?
+        var lastGroup: (on:Int, total:Int)?
+        for delay in verificationDelaysMs {
+            try Task.checkCancellation()
+            if delay > 0 {
+                try await Task.sleep(for:.milliseconds(delay))
+            }
             let actual = try await state(device)
-            if let group = try await groupCounts(device,actual),
-               group.on != (step.action == .homeOff ? 0 : group.total) { continue }
-            if actual.state == (step.action == .homeOff ? "off" : "on"),
-               step.action != .homeBrightness || abs((actual.brightness ?? -10) - step.value) <= 1 {
-                return "已核实 · " + description
+            lastState = actual
+            if let group = try await groupCounts(device, actual) {
+                lastGroup = group
+                if group.on != (step.action == .homeOff ? 0 : group.total) { continue }
+            }
+            let expectedState = step.action == .homeOff ? "off" : "on"
+            if actual.state == expectedState,
+               step.action != .homeBrightness || abs((actual.brightness ?? -10) - step.value) <= 2 {
+                let spoken: String
+                switch step.action {
+                case .homeOn: spoken = "\(label)已经打开了。"
+                case .homeOff: spoken = "\(label)已经关上了。"
+                case .homeBrightness: spoken = "\(label)亮度已经调到 \(step.value)% 了。"
+                default: spoken = "\(label)已经调整好了。"
+                }
+                return HomeVerificationResult(
+                    verified: true,
+                    actualState: actual.state,
+                    actualBrightness: actual.brightness,
+                    spokenReply: spoken,
+                    detail: "已核实 · " + description
+                )
             }
         }
-        throw Problem.message("已请求「" + description + "」，状态未达到目标，未重复发送")
+        let mismatchReply: String
+        if let group = lastGroup {
+            mismatchReply = "我发了指令，但\(label)目前只有 \(group.on)/\(group.total) 路开启，请检查一下开关。"
+        } else {
+            switch step.action {
+            case .homeOn:
+                if lastState?.state == "off" {
+                    mismatchReply = "我发了开灯指令，但\(label)现在还是关着的，可能开关断电了。"
+                } else {
+                    mismatchReply = "我发了开灯指令，但\(label)状态还没变化，请检查一下设备。"
+                }
+            case .homeOff:
+                if lastState?.state == "on" {
+                    mismatchReply = "我发了关灯指令，但\(label)现在还是开着的，请检查一下设备状态。"
+                } else {
+                    mismatchReply = "我发了关灯指令，但\(label)状态还没变化，请检查一下设备。"
+                }
+            case .homeBrightness:
+                if lastState?.state == "off" {
+                    mismatchReply = "我发了调光指令，但\(label)现在还是关着的，可能开关断电了。"
+                } else if let actualB = lastState?.brightness {
+                    mismatchReply = "我发了调光指令，但\(label)当前亮度是 \(actualB)%，还没调到 \(step.value)%。"
+                } else {
+                    mismatchReply = "我发了调光指令，但\(label)亮度还没变化，请检查一下设备。"
+                }
+            default:
+                mismatchReply = "我发了指令，但\(label)状态还没有变化，请检查一下设备。"
+            }
+        }
+        return HomeVerificationResult(
+            verified: false,
+            actualState: lastState?.state,
+            actualBrightness: lastState?.brightness,
+            spokenReply: mismatchReply,
+            detail: "已请求「" + description + "」，状态未达到目标，未重复发送"
+        )
     }
 }
 

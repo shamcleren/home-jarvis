@@ -403,7 +403,8 @@ private actor SwitchHouse {
     #expect(result.actions == ["灯甲已关","灯乙已关"])
     let preview = await controller.handle(.conversation("那它们呢"))
     let cancel = try #require(preview.pending)
-    #expect(preview.answer?.contains("打开灯甲，打开灯乙") == true)
+    #expect(preview.answer?.contains("灯甲") == true && preview.answer?.contains("灯乙") == true)
+    #expect(preview.answer?.contains("确认") == true)
     _ = await controller.handle(.cancel(cancel))
     for text in ["重叠","重复","混合","缺失"] {
         let error = await controller.handle(.text(text))

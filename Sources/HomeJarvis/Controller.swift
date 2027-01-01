@@ -682,7 +682,6 @@ final class Controller {
         }
         guard job == nil else { return Feedback("正在处理上一条指令",warning:true) }
         if case .dictation(let id) = request {
-            guard pending == nil else { return Feedback("请先处理待确认的操作",warning:true) }
             activeTurn = id
         }
         let task = Task { @MainActor in
@@ -821,22 +820,92 @@ final class Controller {
         func executeHome(_ home:HomeApproval) async throws -> Feedback {
             guard ContinuousClock.now < home.expires, let hub,
                   home.items.allSatisfy({ bindings.contains($0.device) }) else {
-                throw Problem.message("家居确认已失效")
+                throw Problem.message("确认已失效，请重新说一遍。")
             }
             reportStep("我先看看设备在不在线…",activity:.looking)
             try await hub.validateBatch(home.items.map(\.device))
+            var spokenReplies = [String]()
             for item in home.items {
                 try Task.checkCancellation()
                 guard session == generation, bindings.contains(item.device), ContinuousClock.now < home.expires
-                else { throw Problem.message("家居确认已失效") }
+                else { throw Problem.message("操作已取消，未继续执行。") }
                 let phrase = item.call.action == .homeBrightness ? "我来把" : "我来"
                 reportStep(phrase + item.description + "…")
-                let outcome = try await hub.executeConfirmed(item.call,device:item.device)
+                let outcome = try await hub.executeAndVerify(item.call, device: item.device, displayName: item.displayName)
                 guard session == generation else { return Feedback("已停止",warning:true) }
-                reportStep(outcome,true)
+                reportStep(outcome.detail, true)
+                if !outcome.verified {
+                    // Fail-Fast: stop immediately and never execute subsequent write steps.
+                    let prefix = spokenReplies.isEmpty ? "" : spokenReplies.joined()
+                    return reply(prefix + outcome.spokenReply, warning: true)
+                }
+                spokenReplies.append(outcome.spokenReply)
             }
             remember(home.sentence + " → " + home.summary,channel:channel)
-            return reply(actions.joined(separator:"，"))
+            return reply(spokenReplies.isEmpty ? actions.joined(separator:"，") : spokenReplies.joined())
+        }
+        func dispatchHomeSteps(
+            _ steps: [ToolCall],
+            entry: ExecutionEntry,
+            targets: HomeTargets?,
+            sentence: String
+        ) async throws -> Feedback {
+            guard !shortcut else { throw Problem.message("请使用原生遥控器") }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            var displayMap = [String: String]()
+            if let targets {
+                for device in bindings {
+                    displayMap[device.name] = targets.displayName(device)
+                }
+            }
+            let decision = ExecutionPolicy.evaluate(
+                steps,
+                entry: entry,
+                bindings: bindings,
+                rooms: rooms,
+                displayNames: displayMap,
+                desktopEnabled: desktopEnabled
+            )
+            switch decision {
+            case .deny(let message):
+                return reply(message, warning: true)
+            case .allow(let risk, let resolved):
+                let ops = resolved.map(HomeOperation.init(resolved:))
+                guard let first = ops.first else {
+                    return reply("好的。")
+                }
+                if risk == .readOnly {
+                    return try await readHomeStatuses(ops, targets: targets, sentence: sentence)
+                }
+                if ExecutionPolicy.isWriteSuppressedByUtterance(sentence) {
+                    return reply("好的，先不动设备。")
+                }
+                if let name = first.device.phoneName {
+                    guard request != nil else { return reply("请从已配对的 iPhone 发起「" + first.device.name + "」，并在手机上确认") }
+                    phoneScene = name
+                    return reply("待手机确认 · " + first.description + "。请核对快捷指令「" + name + "」")
+                }
+                guard hub != nil else { throw Problem.message("请在「米家」中连接 Home Assistant") }
+                let approval = HomeApproval(items: ops, sentence: sentence)
+                return try await executeHome(approval)
+            case .requireConfirmation(_, let prompt, let resolved):
+                if ExecutionPolicy.isWriteSuppressedByUtterance(sentence) {
+                    return reply("好的，先不动设备。")
+                }
+                let writeOps = resolved.filter { $0.call.action != .homeStatus }.map(HomeOperation.init(resolved:))
+                if let first = writeOps.first, let name = first.device.phoneName {
+                    guard request != nil else { return reply("请从已配对的 iPhone 发起「" + first.device.name + "」，并在手机上确认") }
+                    phoneScene = name
+                    return reply("待手机确认 · " + first.description + "。请核对快捷指令「" + name + "」")
+                }
+                guard let hub else { throw Problem.message("请在「米家」中连接 Home Assistant") }
+                try await hub.validateBatch(writeOps.map(\.device))
+                guard session == generation else { return Feedback("已停止", warning: true) }
+                let approval = HomeApproval(items: writeOps, sentence: sentence, prompt: prompt)
+                present(.home(approval))
+                return reply(prompt)
+            }
         }
         do {
             switch request {
@@ -862,7 +931,7 @@ final class Controller {
                     try await prepare(action.remaining)
                 }
             case .audio, .live, .dictation, .text, .conversation, nil:
-                pending = nil
+                let activePending = pending
                 var sentence = text
                 let utterance: Utterance?
                 switch request {
@@ -923,9 +992,43 @@ final class Controller {
                 }
                 guard session == generation else { return Feedback("已停止",warning:true) }
                 guard !sentence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    pending = nil
                     return reply("没有听清，请重说")
                 }
-                guard sentence.count <= 240 else { return reply("请用 240 字以内的短句") }
+                guard sentence.count <= 240 else {
+                    pending = nil
+                    return reply("请用 240 字以内的短句")
+                }
+                // Handle spoken/typed confirmation or cancellation for an active pending high-risk action
+                // before clearing pending and starting a new planning turn.
+                if let activePending {
+                    if let intent = ExecutionPolicy.parseConfirmationIntent(sentence) {
+                        pending = nil
+                        switch intent {
+                        case .cancel:
+                            conversations[channel] = nil
+                            return reply("好的，已取消。")
+                        case .confirm:
+                            switch activePending {
+                            case .home(let home):
+                                return try await executeHome(home)
+                            case .desktop(let action):
+                                guard desktopEnabled else { throw Problem.message("确认已失效") }
+                                try await Desktop.execute(action)
+                                reportStep("已发出 · " + action.summary, true)
+                                status = "已发出动作，请核对目标窗口"
+                                if !action.remaining.isEmpty {
+                                    try await Task.sleep(for: .milliseconds(800))
+                                    guard generation == session else { return Feedback("已停止", warning: true) }
+                                    try await prepare(action.remaining)
+                                }
+                                return reply(status)
+                            }
+                        }
+                    }
+                    // A new unrelated instruction supersedes the previous pending confirmation.
+                    pending = nil
+                }
                 expandThisTurn = !shortcut && compatibleBrain == nil && desktopEnabled && automatic && Media.shouldExpand(sentence,enabled:movieFullScreen)
                 if !shortcut, compatibleBrain == nil, desktopEnabled, cloudVision, live.opened == nil, LiveSpeech.refersToScreen(sentence),
                    let foreground, foreground.processIdentifier != getpid() {
@@ -943,7 +1046,7 @@ final class Controller {
                     }
                     let previous = recent(channel)
                     let readOnlyBindings = bindings.filter { !$0.isScene && $0.phoneName == nil }
-                    let targets = try HomeTargets(sentence, bindings: readOnlyBindings, rooms: rooms,
+                    let targets = try HomeTargets(sentence, bindings: bindings, rooms: rooms,
                         afterQuery: lastWasHomeQuery && !previous.isEmpty)
                     if let fastMatch = CompatibleFastPath.match(sentence, targets: targets, bindings: bindings) {
                         lastTurnUsedFastPath = true
@@ -985,12 +1088,21 @@ final class Controller {
                         thought = thinkingPhrase()
                     }
                     reportStep(thought, activity: .thinking)
-                    let fixtures = targets.allowedNames
+                    // Focused fixtures take precedence; otherwise expose bound home inventory only when the utterance mentions household concepts.
+                    let fixtures: [String]?
+                    if let focusedNames = targets.allowedNames, !focusedNames.isEmpty {
+                        fixtures = focusedNames
+                    } else if Self.mentionsHousehold(sentence, bindings: bindings) {
+                        let allBound = bindings.map { targets.displayName($0) }
+                        fixtures = allBound.isEmpty ? nil : allBound
+                    } else {
+                        fixtures = nil
+                    }
                     let state: String
                     if let fixtures, !fixtures.isEmpty {
-                        state = "仅支持对话、只读状态查询与低风险媒体控制，可查询目标：" + fixtures.map { "「\($0)」" }.joined(separator: "、")
+                        state = "已绑定家庭设备：" + fixtures.map { "「\($0)」" }.joined(separator: "、")
                     } else {
-                        state = "仅支持对话与低风险媒体控制"
+                        state = "支持对话与低风险媒体控制"
                     }
                     let proposal: Plan
                     do {
@@ -1034,16 +1146,23 @@ final class Controller {
                         remember(sentence + " → " + plain.reply, channel: channel)
                         return reply(plain.reply)
                     }
-                    // Only resolve home aliases for homeStatus steps; compound sentences like
-                    // 「先别关客厅灯，暂停电影」 focus a fixture in HomeTargets while executing only `.pause`.
-                    let resolvedPlan: Plan
-                    if validatedProposal.steps.allSatisfy({ $0.action == .homeStatus }) {
-                        resolvedPlan = try CompatibleBrain.validateCompatiblePlan(
-                            targets.resolve(validatedProposal)
-                        ).checked(mediaOnly: false, desktop: false)
-                    } else {
-                        resolvedPlan = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                    if validatedProposal.steps.allSatisfy({ $0.action.household }) {
+                        let resolvedPlan: Plan
+                        if targets.focused {
+                            resolvedPlan = try CompatibleBrain.validateCompatiblePlan(
+                                targets.resolve(validatedProposal)
+                            ).checked(mediaOnly: false, desktop: false)
+                        } else {
+                            resolvedPlan = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        }
+                        return try await dispatchHomeSteps(
+                            resolvedPlan.steps,
+                            entry: .compatible,
+                            targets: targets,
+                            sentence: sentence
+                        )
                     }
+                    let resolvedPlan = try validatedProposal.checked(mediaOnly: false, desktop: false)
                     switch try verifyCompatibleExecution(
                         resolvedPlan.steps,
                         sentence: sentence,
@@ -1125,25 +1244,12 @@ final class Controller {
                         else { live.restore(); target = prior; keepPreview = true; reportStep("已取消提前切换",true) }
                     }
                     if let step = plan.steps.first, step.action.household {
-                        let items = try plan.steps.map { try HomeOperation($0,bindings:bindings) }
-                        guard !shortcut, let first = items.first else { throw Problem.message("请使用原生遥控器") }
-                        if let name = first.device.phoneName {
-                            guard request != nil else { return reply("请从已配对的 iPhone 发起「" + first.device.name + "」，并在手机上确认") }
-                            phoneScene = name
-                            return reply("待手机确认 · " + first.description + "。请核对快捷指令「" + name + "」")
-                        }
-                        guard let hub else { throw Problem.message("请在「米家」中连接 Home Assistant") }
-                        if step.action == .homeStatus {
-                            return try await readHomeStatuses(items, targets: targets, sentence: sentence)
-                        }
-                        let approval = HomeApproval(items:items,sentence:sentence)
-                        if targets?.allowsImmediateLighting(plan.steps) == true {
-                            return try await executeHome(approval)
-                        }
-                        try await hub.validateBatch(items.map(\.device))
-                        guard session == generation else { return Feedback("已停止",warning:true) }
-                        present(.home(approval))
-                        return reply("请确认是否" + approval.summary)
+                        return try await dispatchHomeSteps(
+                            plan.steps,
+                            entry: .standard,
+                            targets: targets,
+                            sentence: sentence
+                        )
                     }
                     var selectedThisTurn = false
                     let ownFront = foreground?.processIdentifier == getpid()
@@ -1243,6 +1349,53 @@ final class Controller {
         fixtures: [String]?
     ) async throws -> Plan {
         try await planner.plan(text, context: context, state: state, mediaOnly: mediaOnly, fixtures: fixtures)
+    }
+
+    private static func mentionsHousehold(_ sentence: String, bindings: [HomeBinding]) -> Bool {
+        if bindings.contains(where: { !$0.name.isEmpty && sentence.contains($0.name) }) {
+            return true
+        }
+        let keywords = ["灯", "开关", "场景", "模式", "亮度", "调暗", "调亮", "全屋", "卧室", "主卧", "客厅", "厨房", "过道", "衣帽间", "小房间", "米家", "家电"]
+        return keywords.contains(where: sentence.contains)
+    }
+
+    func stageHomeApproval(items: [HomeOperation], sentence: String, prompt: String) -> HomeApproval {
+        let approval = HomeApproval(items: items, sentence: sentence, prompt: prompt)
+        present(.home(approval))
+        return approval
+    }
+
+    func cancelPendingFromRealtime() -> Bool {
+        guard pending != nil else { return false }
+        pending = nil
+        status = "已取消"
+        return true
+    }
+
+    func confirmPendingHomeFromRealtime() async throws -> (spoken: String, details: [String], warning: Bool)? {
+        guard case .home(let home) = pending else { return nil }
+        pending = nil
+        guard ContinuousClock.now < home.expires, let hub,
+              home.items.allSatisfy({ bindings.contains($0.device) }) else {
+            throw Problem.message("确认已失效，请重新说一遍。")
+        }
+        try await hub.validateBatch(home.items.map(\.device))
+        var spokenReplies = [String]()
+        var details = [String]()
+        for item in home.items {
+            try Task.checkCancellation()
+            guard bindings.contains(item.device), ContinuousClock.now < home.expires else {
+                throw Problem.message("操作已取消，未继续执行。")
+            }
+            let outcome = try await hub.executeAndVerify(item.call, device: item.device, displayName: item.displayName)
+            details.append(outcome.detail)
+            if !outcome.verified {
+                let prefix = spokenReplies.isEmpty ? "" : spokenReplies.joined()
+                return (prefix + outcome.spokenReply, details, true)
+            }
+            spokenReplies.append(outcome.spokenReply)
+        }
+        return (spokenReplies.joined(), details, false)
     }
 
     private enum CompatibleExecutionKind {

@@ -250,7 +250,7 @@ final class RealtimeHub {
         if !roomLines.isEmpty {
             parts.append("房间映射：" + roomLines.joined(separator: "，") + "（说卧室/主卧/房间或小房间/衣帽间时用对应标准别名调 control_home）。")
         }
-        parts.append("查询/控制米家调用 control_home（operations 可一次组合多设备查/控）；媒体和音量调用 media_control。")
+        parts.append("查询/控制米家调用 control_home（operations 可一次组合多设备查/控）；媒体和音量调用 media_control。若 control_home 返回 requires_confirmation=true，请用简短自然中文复述并询问用户确认；用户回答确认或取消时调用 confirm_pending。")
         if controller.desktopEnabled {
             parts.append("打开应用和窗口操作调用 mac_control。")
             if controller.cloudVision {
@@ -312,6 +312,24 @@ final class RealtimeHub {
             ]
         ) {
             list.append(home)
+        }
+
+        if let confirmTool = try? RealtimeTool(
+            name: "confirm_pending",
+            description: "在已有待确认的高危家居操作时，根据用户明确回复执行确认或取消。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "decision": [
+                        "type": "string",
+                        "enum": ["confirm", "cancel"],
+                        "description": "confirm 表示用户明确确认执行，cancel 表示用户取消"
+                    ]
+                ] as [String: Any],
+                "required": ["decision"]
+            ]
+        ) {
+            list.append(confirmTool)
         }
 
         if let media = try? RealtimeTool(
@@ -672,6 +690,23 @@ final class RealtimeHub {
             activeTurnID = turnID
             activeTurnSourceLink = link.id
 
+            if let controller, let activePending = controller.pending,
+               let intent = ExecutionPolicy.parseConfirmationIntent(trimmed) {
+                let req: Request = intent == .confirm ? .confirm(activePending.id) : .cancel(activePending.id)
+                let reply = await controller.handle(req) { update in
+                    link.send(.toolStatus(
+                        turnID: turnID,
+                        label: update.message,
+                        activity: update.activity ?? .acting,
+                        completed: false,
+                        observing: update.observing
+                    ))
+                }
+                activeTurnID = nil
+                link.send(.turnDone(turnID: turnID, feedback: reply))
+                return
+            }
+
             if isRealtimeReady {
                 turnUserTranscript[turnID] = trimmed
                 turnAssistantTranscript[turnID] = ""
@@ -961,6 +996,8 @@ final class RealtimeHub {
         switch call.name {
         case "control_home":
             return await executeHomeTool(args: args, turnID: turnID)
+        case "confirm_pending":
+            return await executeConfirmPendingTool(args: args, turnID: turnID)
         case "media_control":
             return await executeMediaTool(args: args, turnID: turnID)
         case "mac_control":
@@ -1106,30 +1143,35 @@ final class RealtimeHub {
         broadcast(.toolStatus(turnID: turnID, label: label, activity: activity, completed: completed, observing: observing))
     }
 
-    private func resolveHomeBinding(_ rawName: String, in bindings: [HomeBinding], rooms: [RoomLighting: String]) -> HomeBinding? {
-        let cleaned = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "「", with: "")
-            .replacingOccurrences(of: "」", with: "")
-        if let exact = bindings.first(where: { $0.name == cleaned }) {
-            return exact
-        }
-        let compact = cleaned.filter { !$0.isWhitespace }
-        // Room aliases
-        for room in RoomLighting.allCases {
-            guard let id = rooms[room], !id.isEmpty,
-                  let target = bindings.first(where: { $0.entity == id && !$0.isScene }) else { continue }
-            let roomWords: [String] = room == .bedroom
-                ? ["卧室", "卧室灯", "主卧", "主卧灯", "房间", "房间灯", "卧室主灯", "主卧主灯"]
-                : ["小房间", "小房间灯", "衣帽间", "衣帽间灯", "衣帽间主灯"]
-            if roomWords.contains(compact) {
-                return target
+    private func executeConfirmPendingTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let decision = (args["decision"] as? String ?? "").lowercased()
+        switch decision {
+        case "cancel":
+            let cancelled = controller.cancelPendingFromRealtime()
+            emitToolStatus(turnID: turnID, label: cancelled ? "已取消待确认操作" : "当前没有待确认操作", activity: .acting, completed: true)
+            return Self.json(["ok": true, "cancelled": cancelled, "spoken": cancelled ? "好的，已取消。" : "当前没有待确认的操作。"])
+        case "confirm":
+            do {
+                guard let outcome = try await controller.confirmPendingHomeFromRealtime() else {
+                    return Self.json(["ok": false, "error": "当前没有待确认的家居操作，或确认已过期。"])
+                }
+                for detail in outcome.details {
+                    emitToolStatus(turnID: turnID, label: detail, activity: .acting, completed: true)
+                }
+                return Self.json([
+                    "ok": !outcome.warning,
+                    "verified": !outcome.warning,
+                    "spoken": outcome.spoken,
+                    "details": outcome.details
+                ])
+            } catch {
+                emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .acting, completed: true)
+                return Self.json(["ok": false, "error": error.localizedDescription])
             }
+        default:
+            return Self.json(["ok": false, "error": "不支持的确认参数：\(decision)"])
         }
-        // Tolerate minor "的" particle ("客厅的灯" -> "客厅灯") only if exact single match exists.
-        let withoutDe = compact.replacingOccurrences(of: "的", with: "")
-        let matches = bindings.filter { $0.name.filter { !$0.isWhitespace } == withoutDe }
-        if matches.count == 1 { return matches[0] }
-        return nil
     }
 
     private func executeHomeTool(args: [String: Any], turnID: UUID) async -> String {
@@ -1145,26 +1187,22 @@ final class RealtimeHub {
         let rooms = controller.rooms
         let allAliases = bindings.map(\.name)
 
-        // Pre-resolve every target before mutating any device.
-        struct ParsedOp {
-            let op: String
-            let device: HomeBinding
-            let call: ToolCall
-        }
-        var parsed = [ParsedOp]()
-        var writeDevices = [HomeBinding]()
+        // Pre-parse every requested operation and handle phone shortcut hints separately.
+        var toolCalls = [ToolCall]()
+        var rawOps = [String]()
         var results = [[String: Any]]()
 
         for item in ops {
             let op = (item["op"] as? String ?? "").lowercased()
             let name = item["device"] as? String ?? ""
-            guard let binding = resolveHomeBinding(name, in: bindings, rooms: rooms) else {
+            guard let binding = ExecutionPolicy.resolveBinding(name, in: bindings, rooms: rooms) else {
                 let candidates = allAliases.filter { alias in
                     !name.isEmpty && (alias.contains(name) || name.contains(alias))
                 }
+                let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
                 return Self.json([
                     "ok": false,
-                    "error": "未找到名为「\(name)」的已绑定设备，请向用户澄清，不要自行代换。",
+                    "error": "还没绑定\(clean.isEmpty ? "这台设备" : clean)，暂时没法控制它。",
                     "candidates": candidates.isEmpty ? Array(allAliases.prefix(10)) : candidates
                 ])
             }
@@ -1200,36 +1238,41 @@ final class RealtimeHub {
             default:
                 return Self.json(["ok": false, "error": "不支持的家居动作：\(op)"])
             }
-            do {
-                _ = try binding.describe(call)
-            } catch {
-                return Self.json(["ok": false, "device": binding.name, "error": error.localizedDescription])
-            }
-            parsed.append(ParsedOp(op: op, device: binding, call: call))
-            if op != "status" && op != "scene" {
-                writeDevices.append(binding)
-            }
+            toolCalls.append(call)
+            rawOps.append(op)
         }
 
-        if parsed.isEmpty {
+        if toolCalls.isEmpty {
             return Self.json(["ok": true, "results": results])
         }
+
+        // Unified code-level whitelist & risk-tier evaluation (no Realtime bypass for high-risk writes).
+        let decision = ExecutionPolicy.evaluate(
+            toolCalls,
+            entry: .realtime,
+            bindings: bindings,
+            rooms: rooms,
+            desktopEnabled: controller.desktopEnabled
+        )
+
+        let resolvedSteps: [HomeResolvedStep]
+        var requiresConfirmationPrompt: String?
+        switch decision {
+        case .deny(let message):
+            return Self.json(["ok": false, "error": message])
+        case .allow(_, let resolved):
+            resolvedSteps = resolved
+        case .requireConfirmation(_, let prompt, let resolved):
+            resolvedSteps = resolved
+            requiresConfirmationPrompt = prompt
+        }
+
         guard let hub = controller.hub else {
             return Self.json(["ok": false, "error": "尚未在 Mac「米家」面板连接 Home Assistant"])
         }
 
-        if writeDevices.count > 1 {
-            do {
-                emitToolStatus(turnID: turnID, label: "核对目标设备在线状态…", activity: .looking, completed: false)
-                try await hub.validateBatch(writeDevices)
-            } catch {
-                return Self.json(["ok": false, "error": error.localizedDescription])
-            }
-        }
-
-        // Run read-only status queries in parallel to eliminate N*RTT latency on multi-device queries,
-        // while keeping state-mutating operations strictly ordered for safety.
-        let statusEntries = parsed.enumerated().filter { $0.element.op == "status" }
+        // Execute any read-only status queries first (in parallel if > 1).
+        let statusEntries = resolvedSteps.enumerated().filter { $0.element.call.action == .homeStatus }
         var statusResults = [Int: (ok: Bool, detail: String)]()
         if statusEntries.count > 1 {
             let names = statusEntries.map(\.element.device.name).joined(separator: "、")
@@ -1251,34 +1294,79 @@ final class RealtimeHub {
                 }
             }
         }
-
-        for (index, entry) in parsed.enumerated() {
-            do {
-                if entry.op == "status" {
-                    if let precomputed = statusResults[index] {
-                        if precomputed.ok {
-                            emitToolStatus(turnID: turnID, label: precomputed.detail, activity: .looking, completed: true)
-                            results.append(["device": entry.device.name, "op": "status", "ok": true, "detail": precomputed.detail])
-                        } else {
-                            emitToolStatus(turnID: turnID, label: "\(entry.device.name)：\(precomputed.detail)", activity: .looking, completed: true)
-                            results.append(["device": entry.device.name, "op": "status", "ok": false, "error": precomputed.detail])
-                        }
-                    } else {
-                        emitToolStatus(turnID: turnID, label: "查询\(entry.device.name)…", activity: .looking, completed: false)
-                        let state = try await hub.check(entry.device)
-                        emitToolStatus(turnID: turnID, label: state, activity: .looking, completed: true)
-                        results.append(["device": entry.device.name, "op": "status", "ok": true, "detail": state])
-                    }
+        for (index, entry) in statusEntries {
+            if let precomputed = statusResults[index] {
+                if precomputed.ok {
+                    emitToolStatus(turnID: turnID, label: precomputed.detail, activity: .looking, completed: true)
+                    results.append(["device": entry.device.name, "op": "status", "ok": true, "detail": precomputed.detail])
                 } else {
-                    let desc = try entry.device.describe(entry.call)
-                    emitToolStatus(turnID: turnID, label: desc + "…", activity: .acting, completed: false)
-                    let outcome = try await hub.executeConfirmed(entry.call, device: entry.device)
-                    emitToolStatus(turnID: turnID, label: outcome, activity: .acting, completed: true)
-                    results.append(["device": entry.device.name, "op": entry.op, "ok": true, "detail": outcome])
+                    emitToolStatus(turnID: turnID, label: "\(entry.device.name)：\(precomputed.detail)", activity: .looking, completed: true)
+                    results.append(["device": entry.device.name, "op": "status", "ok": false, "error": precomputed.detail])
+                }
+            } else {
+                do {
+                    emitToolStatus(turnID: turnID, label: "查询\(entry.device.name)…", activity: .looking, completed: false)
+                    let state = try await hub.check(entry.device)
+                    emitToolStatus(turnID: turnID, label: state, activity: .looking, completed: true)
+                    results.append(["device": entry.device.name, "op": "status", "ok": true, "detail": state])
+                } catch {
+                    emitToolStatus(turnID: turnID, label: "\(entry.device.name)：\(error.localizedDescription)", activity: .looking, completed: true)
+                    results.append(["device": entry.device.name, "op": "status", "ok": false, "error": error.localizedDescription])
+                }
+            }
+        }
+
+        // High-risk writes (batch 2+ devices, scenes, sensitive devices) MUST stage pending confirmation — 0 HA writes!
+        if let prompt = requiresConfirmationPrompt {
+            let writeResolved = resolvedSteps.filter { $0.call.action != .homeStatus }
+            let writeOps = writeResolved.map(HomeOperation.init(resolved:))
+            do {
+                emitToolStatus(turnID: turnID, label: "核对目标设备在线状态…", activity: .looking, completed: false)
+                try await hub.validateBatch(writeOps.map(\.device))
+            } catch {
+                return Self.json(["ok": false, "error": error.localizedDescription, "results": results])
+            }
+            let sentence = turnUserTranscript[turnID] ?? prompt
+            let approval = controller.stageHomeApproval(items: writeOps, sentence: sentence, prompt: prompt)
+            emitToolStatus(turnID: turnID, label: "待确认 · \(approval.summary)", activity: .acting, completed: true)
+            broadcast(.pending(id: approval.id, summary: prompt))
+            return Self.json([
+                "ok": true,
+                "requires_confirmation": true,
+                "pending_id": approval.id.uuidString,
+                "prompt": prompt,
+                "results": results,
+                "message": "该操作需要用户二次确认，尚未执行。请用自然简短中文询问用户：\(prompt)"
+            ])
+        }
+
+        // Standard single-device write: execute with post-execution state verification & Fail-Fast.
+        let writeEntries = resolvedSteps.enumerated().filter { $0.element.call.action != .homeStatus }
+        for (index, entry) in writeEntries {
+            if Task.isCancelled {
+                return Self.json(["ok": false, "error": "操作已取消", "results": results])
+            }
+            let opName = index < rawOps.count ? rawOps[index] : entry.call.action.rawValue
+            do {
+                emitToolStatus(turnID: turnID, label: entry.description + "…", activity: .acting, completed: false)
+                let outcome = try await hub.executeAndVerify(entry.call, device: entry.device, displayName: entry.displayName)
+                emitToolStatus(turnID: turnID, label: outcome.detail, activity: .acting, completed: true)
+                results.append([
+                    "device": entry.device.name,
+                    "op": opName,
+                    "ok": outcome.verified,
+                    "verified": outcome.verified,
+                    "detail": outcome.detail,
+                    "spoken": outcome.spokenReply
+                ])
+                if !outcome.verified {
+                    // Fail-Fast: stop immediately on failed verification.
+                    break
                 }
             } catch {
                 emitToolStatus(turnID: turnID, label: "\(entry.device.name)：\(error.localizedDescription)", activity: .acting, completed: true)
-                results.append(["device": entry.device.name, "op": entry.op, "ok": false, "error": error.localizedDescription])
+                results.append(["device": entry.device.name, "op": opName, "ok": false, "error": error.localizedDescription])
+                break
             }
         }
         let allOK = results.allSatisfy { ($0["ok"] as? Bool) == true }
