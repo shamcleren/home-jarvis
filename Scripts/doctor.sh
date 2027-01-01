@@ -25,12 +25,12 @@ check_port() {
     local label="$2"
     if command -v lsof >/dev/null 2>&1; then
         if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
-            print_ok "本机端口 $port 已监听（$label）"
+            print_ok "本机端口 ${port} 已监听（${label}）"
             return
         fi
     elif command -v nc >/dev/null 2>&1; then
         if nc -z 127.0.0.1 "$port" >/dev/null 2>&1; then
-            print_ok "本机端口 $port 已监听（$label）"
+            print_ok "本机端口 ${port} 已监听（${label}）"
             return
         fi
     fi
@@ -45,7 +45,7 @@ printf "========================================\n"
 macos_ver="$(sw_vers -productVersion 2>/dev/null || echo '未知')"
 macos_build="$(sw_vers -buildVersion 2>/dev/null || echo '')"
 if [[ "$macos_ver" != "未知" ]]; then
-    print_ok "macOS 版本：$macos_ver${macos_build:+ ($macos_build)}"
+    print_ok "macOS 版本：${macos_ver}${macos_build:+ (${macos_build})}"
 else
     print_warn "未能读取 macOS 版本"
 fi
@@ -53,14 +53,14 @@ fi
 # 2. Xcode / Swift 工具链
 if [[ -d /Applications/Xcode.app/Contents/Developer ]]; then
     xcode_ver="$(DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -version 2>/dev/null | head -n 1 || echo '已安装')"
-    print_ok "Xcode 工具链：$xcode_ver"
+    print_ok "Xcode 工具链：${xcode_ver}"
 else
     print_warn "未检测到 /Applications/Xcode.app（如需编译 iOS 端或打包应用请安装 Xcode）"
 fi
 
 if command -v swift >/dev/null 2>&1; then
     swift_ver="$(swift --version 2>/dev/null | head -n 1 || echo '可用')"
-    print_ok "Swift 编译器：$swift_ver"
+    print_ok "Swift 编译器：${swift_ver}"
 else
     print_warn "未检测到 swift 命令"
 fi
@@ -68,7 +68,7 @@ fi
 # 3. ffmpeg（音频转码与本地语音回归依赖）
 if command -v ffmpeg >/dev/null 2>&1; then
     ffmpeg_ver="$(ffmpeg -version 2>/dev/null | head -n 1 | awk '{print $1, $2, $3}' || echo '可用')"
-    print_ok "ffmpeg：$ffmpeg_ver"
+    print_ok "ffmpeg：${ffmpeg_ver}"
 else
     print_warn "未检测到 ffmpeg（运行 Scripts/check.sh 或本地语音转码前建议安装：brew install ffmpeg）"
 fi
