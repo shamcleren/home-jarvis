@@ -31,6 +31,7 @@ VOICE_TURN = re.compile(
     r"voice_turn path=(?P<path>\S+) ack=(?P<ack>\S+) asr_ms=(?P<asr>-?\d+) plan_ms=(?P<plan>-?\d+) "
     r"llm_ttft_ms=(?P<ttft>-?\d+) first_audio_ms=(?P<first>-?\d+) tts_ttfb_ms=(?P<ttfb>-?\d+) "
     r"tts_total_ms=(?P<tts_total>-?\d+) e2e_ms=(?P<e2e>-?\d+) canceled=(?P<canceled>\S+)"
+    r"(?: tts_cache_hit=(?P<tts_cache_hit>\S+))?"
 )
 
 # 与 ExecutionPolicy.writeSuppressionMarkers / CompatibleFastPath 的否定防护保持同一口径（启发式，仅用于验收统计）。
@@ -54,6 +55,7 @@ class VoiceTurn:
     first_audio_ms: int
     e2e_ms: int
     canceled: bool
+    tts_cache_hit: bool = False
 
 
 @dataclass
@@ -84,6 +86,7 @@ def parse_voice_turns(text: str) -> list[VoiceTurn]:
             first_audio_ms=int(match.group("first")),
             e2e_ms=int(match.group("e2e")),
             canceled=match.group("canceled") == "true",
+            tts_cache_hit=match.group("tts_cache_hit") == "true",
         ))
     return turns
 
@@ -182,6 +185,7 @@ def build_report(turns: list[VoiceTurn], audit: AuditStats, args: argparse.Names
         "voice": {
             "turns": len(turns),
             "canceled": sum(1 for t in turns if t.canceled),
+            "tts_cache_hits": sum(1 for t in live if t.tts_cache_hit),
             "fast": {"samples": len(fast), "p50_ms": percentile(fast, 50), "p95_ms": fast_p95},
             "llm": {"samples": len(llm), "p50_ms": percentile(llm, 50), "p95_ms": llm_p95},
         },

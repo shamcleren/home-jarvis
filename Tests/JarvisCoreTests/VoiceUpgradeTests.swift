@@ -479,7 +479,8 @@ private final class LinkCapture: @unchecked Sendable {
         controller.bindings = bindings
         controller.confirmationMode = .autonomous
 
-        // Case A: Slow tool turn (LLM takes 120ms, ackDelayMs = 25ms) -> speaks ack first, then verified result in FIFO order.
+        // Case A: Slow LLM turn (LLM takes 120ms, ackDelayMs = 25ms) with pre-cached Ack phrases ->
+        //         speaks cached ack at 0ms (0 extra live TTS calls during LLM inference), then verified result in FIFO order.
         let slowBrain = try CompatibleBrain(
             endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
             model: "gemma4:12b"
@@ -497,10 +498,14 @@ private final class LinkCapture: @unchecked Sendable {
         pipeline.ackDelayMs = 25
         pipeline.configure(
             asrMode: .appleOnDevice,
-            externalASR: FixedASR(text: "帮我关一下客厅灯"),
+            externalASR: FixedASR(text: "有点刺眼，你帮我把客厅灯关一下"),
             ttsMode: .appleSystem,
             externalTTS: nil
         )
+        // Prewarm core Ack phrases into LocalTTSAudioCache before the turn starts.
+        let prewarmed = await pipeline.prewarmAckPhrases()
+        #expect(prewarmed == AckFirstVoicePolicy.corePrewarmPhrases.count)
+        let prewarmClausesCount = await spoken1.clauses.count
 
         let capture1 = LinkCapture()
         let turn1 = UUID()
@@ -512,12 +517,12 @@ private final class LinkCapture: @unchecked Sendable {
             try await Task.sleep(for: .milliseconds(25))
         }
 
-        let clauses1 = await spoken1.clauses
+        let liveClauses1 = Array((await spoken1.clauses).dropFirst(prewarmClausesCount))
         #expect(pipeline.lastTurnMetrics?.ackSpoken == true)
-        #expect(clauses1.count >= 2, "应先播过渡语再播核验结果，实际：\(clauses1)")
-        let ack1 = clauses1[0]
-        #expect(AckFirstVoicePolicy.phrasesByCategory[.homeControl]?.contains(ack1) == true)
-        #expect(clauses1.last?.contains("客厅灯已经关上了") == true)
+        #expect(pipeline.lastTurnMetrics?.ttsCacheHit == true)
+        // Ack came from 0ms cache (0 extra TTS calls during LLM), only the final verified reply hit live TTS!
+        #expect(liveClauses1.count == 1, "缓存命中过渡语不应触发实时 TTS，仅最终结果触发 1 次合成，实际：\(liveClauses1)")
+        #expect(liveClauses1.last?.contains("客厅灯已经关上了") == true)
         #expect(capture1.audioChunks.count >= 2)
 
         // Case B: 0ms fast-path media command ("继续播放视频") -> skips ack completely.

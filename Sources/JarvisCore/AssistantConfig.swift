@@ -713,7 +713,7 @@ public enum AckIntentCategory: String, Equatable, Sendable {
 /// Provides ultra-short, natural, non-repetitive spoken acknowledgements for async local voice turns.
 /// Hard safety rule: NEVER claims completion ("已打开/已关闭/已执行") and NEVER enters conversation memory.
 public final class AckFirstVoicePolicy: @unchecked Sendable {
-    public static let defaultDelayMs: Int = 350
+    public static let defaultDelayMs: Int = 500
 
     public static let phrasesByCategory: [AckIntentCategory: [String]] = [
         .homeStatus: [
@@ -736,6 +736,15 @@ public final class AckFirstVoicePolicy: @unchecked Sendable {
             "稍等，我想想。",
             "嗯，我看看。"
         ]
+    ]
+
+    /// 4 core ultra-short ack phrases (one per category) eligible for background serial pre-synthesis
+    /// into `LocalTTSAudioCache` so live LLM turns never compete for MPS GPU with Ollama.
+    public static let corePrewarmPhrases: [String] = [
+        "嗯，我想一下。",
+        "好，我帮你看一下。",
+        "好，马上帮你弄。",
+        "好，我来帮你处理一下。"
     ]
 
     /// Forbidden completion words that MUST never appear in any ack phrase.
@@ -773,6 +782,23 @@ public final class AckFirstVoicePolicy: @unchecked Sendable {
     /// Picks the next ultra-short ack phrase for `category`, guaranteed never to repeat `lastPhrase` consecutively.
     public func nextPhrase(for category: AckIntentCategory) -> String {
         let pool = Self.phrasesByCategory[category] ?? Self.phrasesByCategory[.general]!
+        return lock.withLock {
+            let candidates = pool.filter { $0 != lastPhrase }
+            let usable = candidates.isEmpty ? pool : candidates
+            let chosen = usable[cursor % usable.count]
+            cursor &+= 1
+            lastPhrase = chosen
+            return chosen
+        }
+    }
+
+    /// Picks a cached ack phrase for `category` (preferring non-repeating phrases in the same category,
+    /// then any cached core phrase). Returns `nil` when nothing is cached so callers skip issuing a new
+    /// TTS HTTP request while Ollama is occupying GPU memory.
+    public func nextCachedPhrase(for category: AckIntentCategory, isCached: (String) -> Bool) -> String? {
+        let categoryPool = (Self.phrasesByCategory[category] ?? Self.phrasesByCategory[.general]!).filter(isCached)
+        let pool = categoryPool.isEmpty ? Self.corePrewarmPhrases.filter(isCached) : categoryPool
+        guard !pool.isEmpty else { return nil }
         return lock.withLock {
             let candidates = pool.filter { $0 != lastPhrase }
             let usable = candidates.isEmpty ? pool : candidates

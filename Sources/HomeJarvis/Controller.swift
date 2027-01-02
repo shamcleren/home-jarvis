@@ -350,6 +350,7 @@ final class Controller {
     @ObservationIgnored private(set) var lastTurnUsedFastPath = false
     @ObservationIgnored private(set) var lastTurnRoute: AuditRoute = .fastPath
     @ObservationIgnored private(set) var lastTurnUsedHomeAssistant = false
+    @ObservationIgnored private(set) var lastCompatibleLLMActiveAt: ContinuousClock.Instant?
 
     var activeModelLabel: String {
         compatibleBrain?.model ?? brain?.model.label ?? "本地模式"
@@ -2134,7 +2135,14 @@ final class Controller {
                         catalog: catalog,
                         roomAliases: roomAliases
                     )
-                    if let fastMatch = CompatibleFastPath.match(normalizedSentence, targets: targets, bindings: activeBindings) {
+                    if let fastMatch = CompatibleFastPath.match(
+                        normalizedSentence,
+                        targets: targets,
+                        bindings: activeBindings,
+                        rooms: rooms,
+                        catalog: catalog,
+                        roomAliases: roomAliases
+                    ) {
                         lastTurnUsedFastPath = true
                         switch fastMatch {
                         case .homeStatus(let statusSteps):
@@ -2167,6 +2175,42 @@ final class Controller {
                             }
                         }
                     }
+                    // Pre-LLM strict deterministic fast path for unambiguous household control & whitelisted Mac app launch:
+                    // 100% routed through ExecutionPolicy.evaluate + HomeHub.executeAndVerify / MacControlService.
+                    if let preLLMControl = CompatibleFastPath.matchStrictPreLLMHomeControl(
+                        sentence,
+                        targets: targets,
+                        bindings: activeBindings,
+                        rooms: rooms,
+                        catalog: catalog,
+                        roomAliases: roomAliases
+                    ) {
+                        lastTurnUsedFastPath = true
+                        lastTurnRoute = .fastPath
+                        switch preLLMControl {
+                        case .control(let steps):
+                            return try await dispatchHomeSteps(
+                                steps,
+                                entry: .compatible,
+                                targets: targets,
+                                sentence: sentence
+                            )
+                        case .unbound(let deviceName, _):
+                            let honest = CompatibleResponseGuard.unboundDeviceReply(
+                                deviceName: deviceName,
+                                availableBindings: activeBindings
+                            )
+                            return reply(honest, warning: true)
+                        }
+                    }
+                    if let preLLMApp = CompatibleFastPath.matchStrictPreLLMMacOpenApp(
+                        sentence,
+                        bindings: activeBindings
+                    ) {
+                        lastTurnUsedFastPath = true
+                        lastTurnRoute = .fastPath
+                        return try await executeMacOrLibrarySteps([preLLMApp], entry: .compatible, sentence: sentence)
+                    }
                     let thought: String
                     if targets.statusFollowUp, let name = targets.allowedNames?.first {
                         thought = "好，我也看看" + name + "…"
@@ -2184,7 +2228,7 @@ final class Controller {
                         && !ExecutionPolicy.isWriteSuppressedByUtterance(sentence)
                         && (Self.mentionsHousehold(normalizedSentence, bindings: activeBindings)
                             || actionIntent == .homeStatusQuery
-                            || lastWasHomeQuery)
+                            || (lastWasHomeQuery && Self.isLikelyHomeFollowUp(normalizedSentence)))
                     async let memoryTask = memoryStore.promptContext(member: currentMember, maxItems: 6, maxChars: 360)
                     async let snapshotTask: String? = {
                         guard shouldFetchSnapshot, let activeHub else { return nil }
@@ -2207,6 +2251,7 @@ final class Controller {
                     let useStreamingTransport = onAssistantDelta != nil
                     let streamingDeltaHandler: (@Sendable (String) async -> Void)? = actionIntent == nil ? onAssistantDelta : nil
                     lastTurnRoute = .localLLM
+                    lastCompatibleLLMActiveAt = .now
                     let proposal: Plan
                     do {
                         proposal = try await planText(
@@ -2791,8 +2836,23 @@ final class Controller {
         if bindings.contains(where: { !$0.name.isEmpty && sentence.contains($0.name) }) {
             return true
         }
-        let keywords = ["灯", "开关", "场景", "模式", "亮度", "调暗", "调亮", "全屋", "卧室", "主卧", "房间", "客厅", "厨房", "过道", "衣帽间", "小房间", "米家", "家电"]
+        let keywords = [
+            "灯", "开关", "场景", "模式", "亮度", "调暗", "调亮", "全屋",
+            "卧室", "主卧", "房间", "客厅", "厨房", "过道", "衣帽间", "小房间",
+            "书房", "阳台", "卫生间", "玄关", "餐厅", "米家", "家电", "简报", "家里"
+        ]
         return keywords.contains(where: sentence.contains)
+    }
+
+    private static func isLikelyHomeFollowUp(_ sentence: String) -> Bool {
+        let compact = sentence.filter { !$0.isWhitespace }
+        guard compact.count <= 20 else { return false }
+        let markers = ["那", "呢", "它", "还有", "其他", "其余", "都", "全", "关了", "开了", "亮着", "关着", "确定"]
+        return markers.contains(where: compact.contains)
+    }
+
+    func markCompatibleLLMActiveNow() {
+        lastCompatibleLLMActiveAt = .now
     }
 
     /// Computes read-only `home_status` targets for deterministic live HA verification when a status/follow-up

@@ -16,18 +16,25 @@ def _audit(summary, actions=(), outbound="none", verified=True, canceled=False, 
     }, ensure_ascii=False)
 
 
-def _turn(path, first, canceled=False):
-    return (f"2027-01-01 10:00:00.000 I HomeJarvis[1:2] [local.homejarvis:voice-latency] voice_turn path={path} "
+def _turn(path, first, canceled=False, tts_cache_hit=None, level="N"):
+    suffix = "" if tts_cache_hit is None else f" tts_cache_hit={'true' if tts_cache_hit else 'false'}"
+    return (f"2027-01-01 10:00:00.000 {level} HomeJarvis[1:2] [local.homejarvis:voice-latency] voice_turn path={path} "
             f"ack=false asr_ms=200 plan_ms=10 llm_ttft_ms=-1 first_audio_ms={first} tts_ttfb_ms=90 "
-            f"tts_total_ms=400 e2e_ms={first + 300} canceled={'true' if canceled else 'false'}")
+            f"tts_total_ms=400 e2e_ms={first + 300} canceled={'true' if canceled else 'false'}{suffix}")
 
 
 class AcceptanceReportTests(unittest.TestCase):
     def test_parses_voice_turn_lines_and_percentiles(self):
-        text = "\n".join([_turn("fast", 500), _turn("fast", 900), _turn("llm", 1500), _turn("fast", 100, True)])
+        text = "\n".join([
+            _turn("fast", 500, tts_cache_hit=True, level="N"),
+            _turn("fast", 900, tts_cache_hit=False, level="N"),
+            _turn("llm", 1500, tts_cache_hit=None, level="I"),  # legacy line without tts_cache_hit
+            _turn("fast", 100, True, tts_cache_hit=True, level="N"),
+        ])
         turns = acc.parse_voice_turns(text)
         self.assertEqual(len(turns), 4)
         self.assertEqual([t.path for t in turns], ["fast", "fast", "llm", "fast"])
+        self.assertEqual([t.tts_cache_hit for t in turns], [True, False, False, True])
         self.assertTrue(turns[3].canceled)
         self.assertEqual(acc.percentile([100, 200, 300, 400], 95), 400)
         self.assertEqual(acc.percentile([100, 200, 300, 400], 50), 200)

@@ -47,7 +47,9 @@ public enum SpokenChineseNormalizer {
             (#"灯[头偷兜](?=(?:全|全部|一起|一块|一并|一下|都)?(?:关|开|熄|灭|亮|调))"#, "灯都"),
             // Whisper homophone "宽了(吗/没)" / "宽掉" in explicit lighting/room context (never alters "宽带/宽度/宽敞").
             (#"((?:灯|开关|卧室|主卧|客厅|厨房|房间|全屋)[^，,。？！?!]{0,4})宽了(吗|没)"#, "$1关了$2"),
-            (#"((?:灯|开关|卧室|主卧|客厅|厨房|房间|全屋)[^，,。？！?!]{0,4})宽(掉|上)"#, "$1关$2")
+            (#"((?:灯|开关|卧室|主卧|客厅|厨房|房间|全屋)[^，,。？！?!]{0,4})宽(掉|上)"#, "$1关$2"),
+            // Whisper homophone "关调" -> "关掉" in explicit lighting/room context.
+            (#"((?:灯|开关|卧室|主卧|客厅|厨房|房间|全屋)[^，,。？！?!]{0,6})关调"#, "$1关掉")
         ]
         return specs.compactMap { pattern, template in
             guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
@@ -149,7 +151,23 @@ public enum CompatibleFastPath {
         "在线吗", "的状态", "状态"
     ]
 
-    private static let preSuffixModifiers = ["是不是", "现在", "目前", "是否", "还", "都"]
+    private static let preSuffixModifiers = ["是不是", "现在", "目前", "是否", "全部", "全", "还", "都"]
+
+    private static let strictPreLLMRetractionMarkers = [
+        "不对", "不是", "改成", "换成", "还是", "或者", "不如", "先别", "别先", "取消", "没有", "没", "的话"
+    ]
+
+    private static let strictPreLLMQuestionMarkers = [
+        "吗", "呢", "嘛", "么", "？", "?", "有没有", "是不是", "开没开", "关没关", "亮没亮", "什么", "怎么", "为什么", "哪些", "哪几", "哪"
+    ]
+
+    private static let strictPreLLMSecondaryIntentMarkers = [
+        "电影", "视频", "音乐", "歌", "播", "看", "搜索", "搜", "查", "提醒", "倒计时", "闹钟", "天气", "屏幕", "文件", "音量", "声音", "静音", "暂停", "播放"
+    ]
+
+    private static let strictPreLLMAppForbiddenMarkers = [
+        "电影", "视频", "音乐", "歌", "播", "看", "搜索", "搜", "查", "提醒", "倒计时", "闹钟", "天气", "屏幕", "文件", "音量", "声音", "静音", "暂停", "播放"
+    ]
 
     private static let wholeHomeStatusExactPhrases: Set<String> = [
         "家里现在是什么情况", "家里现在什么情况", "家里是什么情况", "家里什么情况",
@@ -284,7 +302,10 @@ public enum CompatibleFastPath {
     public static func match(
         _ sentence: String,
         targets: HomeTargets,
-        bindings: [HomeBinding]
+        bindings: [HomeBinding],
+        rooms: [RoomLighting: String] = [:],
+        catalog: HomeCatalog? = nil,
+        roomAliases: [String: [String]] = [:]
     ) -> Match? {
         let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 240,
@@ -305,13 +326,20 @@ public enum CompatibleFastPath {
             return nil
         }
 
-        // 2. Single-intent read-only home status query (whole-home colloquial or 100% exact bound device match).
+        // 2. Single-intent read-only home status query (whole-home colloquial or exact/room bound device match).
         let readOnlyBindings = bindings.filter { !$0.isScene && $0.phoneName == nil }
         if !readOnlyBindings.isEmpty {
             if let wholeHomeCalls = matchWholeHomeStatus(trimmed, readOnlyBindings: readOnlyBindings) {
                 return .homeStatus(wholeHomeCalls)
             }
-            if let statusCalls = matchHomeStatus(targets.current, targets: targets, readOnlyBindings: readOnlyBindings) {
+            if let statusCalls = matchHomeStatus(
+                rawSentence: trimmed,
+                targets: targets,
+                readOnlyBindings: readOnlyBindings,
+                rooms: rooms,
+                catalog: catalog,
+                roomAliases: roomAliases
+            ) {
                 return .homeStatus(statusCalls)
             }
         }
@@ -335,6 +363,128 @@ public enum CompatibleFastPath {
         let selected = Array(readOnlyBindings.prefix(maxHomeTargets))
         guard !selected.isEmpty else { return nil }
         return selected.map { ToolCall(.homeStatus, text: $0.name) }
+    }
+
+    /// Ultra-strict Pre-LLM fast-path matcher for unambiguous, single-clause household control
+    /// (turn on/off, room multi-light batch, whole-home, exclusion, dim/brighten/set brightness).
+    ///
+    /// Rejects EVERY negation, cancellation, retraction, quoted/reported speech, conditional,
+    /// multi-clause utterance, compound secondary intent, or status question so ambiguous turns
+    /// fall through safely to `CompatibleBrain` (or read-only status query).
+    public static func matchStrictPreLLMHomeControl(
+        _ sentence: String,
+        targets: HomeTargets,
+        bindings: [HomeBinding],
+        rooms: [RoomLighting: String] = [:],
+        catalog: HomeCatalog? = nil,
+        roomAliases: [String: [String]] = [:]
+    ) -> DeterministicHomeControl? {
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 120,
+              !trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            return nil
+        }
+        let normalizedSentence = SpokenChineseNormalizer.normalize(trimmed)
+        let compactForExactScene = normalizedSentence
+            .filter { !$0.isWhitespace }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。.!！"))
+        if bindings.contains(where: { ($0.isScene || $0.phoneName != nil) && $0.name == compactForExactScene }) {
+            return nil
+        }
+        guard !hasMultiClausePunctuation(trimmed), !hasMultiClausePunctuation(normalizedSentence) else {
+            return nil
+        }
+        guard !hasMultiClauseChineseSpaceSplit(trimmed), !hasMultiClauseChineseSpaceSplit(normalizedSentence) else {
+            return nil
+        }
+
+        for candidateText in [trimmed, normalizedSentence] {
+            guard !ExecutionPolicy.isWriteSuppressedByUtterance(candidateText) else { return nil }
+            if quoteOrHypotheticalMarkers.contains(where: candidateText.contains) { return nil }
+            if negationOrCompoundMarkers.contains(where: candidateText.contains) { return nil }
+            if strictPreLLMRetractionMarkers.contains(where: candidateText.contains) { return nil }
+            if strictPreLLMQuestionMarkers.contains(where: candidateText.contains) { return nil }
+            if strictPreLLMSecondaryIntentMarkers.contains(where: candidateText.contains) { return nil }
+            if statusSuffixes.contains(where: { $0 != "的状态" && $0 != "状态" && candidateText.contains($0) }) { return nil }
+        }
+        if let intent = CompatibleResponseGuard.detectActionIntent(trimmed, bindings: bindings),
+           intent == .homeStatusQuery || intent == .inspectRequest {
+            return nil
+        }
+
+        return parseSingleHomeControlClause(
+            normalizedSentence,
+            targets: targets,
+            bindings: bindings,
+            rooms: rooms,
+            catalog: catalog,
+            roomAliases: roomAliases
+        )
+    }
+
+    /// Ultra-strict Pre-LLM fast-path matcher for explicit single-clause whitelisted Mac app launch
+    /// (e.g. "打开腾讯视频", "打开Safari", "启动Chrome", "打开系统设置").
+    public static func matchStrictPreLLMMacOpenApp(_ sentence: String, bindings: [HomeBinding]) -> ToolCall? {
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 80,
+              !trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            return nil
+        }
+        let normalizedSentence = SpokenChineseNormalizer.normalize(trimmed)
+        let compactForExactScene = normalizedSentence
+            .filter { !$0.isWhitespace }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。.!！"))
+        if bindings.contains(where: { ($0.isScene || $0.phoneName != nil) && $0.name == compactForExactScene }) {
+            return nil
+        }
+        guard !hasMultiClausePunctuation(trimmed), !hasMultiClausePunctuation(normalizedSentence) else {
+            return nil
+        }
+        guard !hasMultiClauseChineseSpaceSplit(trimmed), !hasMultiClauseChineseSpaceSplit(normalizedSentence) else {
+            return nil
+        }
+        for candidateText in [trimmed, normalizedSentence] {
+            guard !ExecutionPolicy.isWriteSuppressedByUtterance(candidateText) else { return nil }
+            if quoteOrHypotheticalMarkers.contains(where: candidateText.contains) { return nil }
+            if negationOrCompoundMarkers.contains(where: candidateText.contains) { return nil }
+            if strictPreLLMRetractionMarkers.contains(where: candidateText.contains) { return nil }
+            if strictPreLLMQuestionMarkers.contains(where: candidateText.contains) { return nil }
+        }
+        return parseDeterministicMacOpenApp(normalizedSentence, bindings: bindings)
+    }
+
+    private static func hasMultiClausePunctuation(_ raw: String) -> Bool {
+        let core = raw.trimmingCharacters(in: CharacterSet(charactersIn: "。.!！ \t\n"))
+        guard !core.isEmpty else { return false }
+        return core.contains(where: { "，,；;。.!！?？\n".contains($0) })
+    }
+
+    /// Detects space-separated multi-clause Mandarin utterances (e.g. "我看你没有打开啊 你把客厅灯关了")
+    /// while permitting normal spaces around ASCII numbers/percent/letters (e.g. "卧室灯调到 50%", "打开 Safari").
+    private static func hasMultiClauseChineseSpaceSplit(_ raw: String) -> Bool {
+        let chars = Array(raw)
+        guard chars.count >= 3 else { return false }
+        func isCJK(_ ch: Character) -> Bool {
+            ch.unicodeScalars.allSatisfy { scalar in
+                (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value)
+            }
+        }
+        var i = 0
+        while i < chars.count {
+            if chars[i].isWhitespace {
+                var left = i - 1
+                while left >= 0 && chars[left].isWhitespace { left -= 1 }
+                var right = i + 1
+                while right < chars.count && chars[right].isWhitespace { right += 1 }
+                if left >= 0 && right < chars.count && isCJK(chars[left]) && isCJK(chars[right]) {
+                    return true
+                }
+                i = right
+            } else {
+                i += 1
+            }
+        }
+        return false
     }
 
     /// Deterministic fallback parser for explicit whitelisted Mac app launch when a local LLM fails to emit `mac_control`.
@@ -381,7 +531,7 @@ public enum CompatibleFastPath {
         return ToolCall(.macOpenApp, text: app.canonicalName)
     }
 
-    /// Deterministic fallback parser for explicit single-device household switch/light control when a local LLM
+    /// Deterministic fallback parser for explicit single-device / room-batch household switch/light control when a local LLM
     /// fails to emit `tool_calls`. Strictly enforces anti-accidental-write safety boundaries (negation, quote,
     /// hypothetical, retraction, compound instructions).
     public static func parseDeterministicHomeControl(
@@ -408,15 +558,28 @@ public enum CompatibleFastPath {
             if statusSuffixes.contains(where: { $0 != "的状态" && $0 != "状态" && candidateText.contains($0) }) { return nil }
         }
 
-        // Split on clause separators (whitespace or punctuation) and inspect the trailing imperative clause
-        // (e.g. "我看你没有打开啊 你把客厅灯关了" -> "你把客厅灯关了").
+        // Split on clause separators (punctuation or multi-clause whitespace) and inspect the trailing imperative clause
+        // (e.g. "我看你没有打开啊 你把客厅灯关了" -> "你把客厅灯关了"), while preserving single-clause strings like "卧室灯调到 50%".
         let rawClauses = normalizedSentence
-            .components(separatedBy: CharacterSet(charactersIn: " \t\n，,。！!；;"))
+            .components(separatedBy: CharacterSet(charactersIn: "，,。！!；;\n"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !rawClauses.isEmpty else { return nil }
 
-        let candidates = rawClauses.count == 1 ? [rawClauses[0]] : [rawClauses.last!, normalizedSentence]
+        var candidates = [String]()
+        if rawClauses.count == 1 {
+            let single = rawClauses[0]
+            if hasMultiClauseChineseSpaceSplit(single) {
+                let spaceParts = single.split(whereSeparator: \.isWhitespace).map(String.init)
+                if let last = spaceParts.last, !last.isEmpty {
+                    candidates.append(last)
+                }
+            }
+            candidates.append(single)
+        } else {
+            candidates.append(rawClauses.last!)
+            candidates.append(normalizedSentence)
+        }
         for clause in candidates {
             if let parsed = parseSingleHomeControlClause(
                 clause,
@@ -463,7 +626,7 @@ public enum CompatibleFastPath {
         var strippedTail = true
         while strippedTail {
             strippedTail = false
-            for suffix in tailParticles where compact.hasSuffix(suffix) {
+            for suffix in tailParticles where compact.hasSuffix(suffix) && compact.count > suffix.count {
                 compact.removeLast(suffix.count)
                 strippedTail = true
                 break
@@ -471,50 +634,236 @@ public enum CompatibleFastPath {
         }
         guard !compact.isEmpty else { return nil }
 
-        let onVerbs = ["打开", "开启", "点亮", "开一下", "开了", "开"]
-        let offVerbs = ["关闭", "关掉", "关上", "熄灭", "关一下", "关了", "关"]
+        // 0. Brightness controls: explicit percentage ("卧室灯调到50%", "把客厅灯亮度调到五十")
+        //    or relative dim/brighten ("把客厅灯调亮一点", "把客厅灯调暗一点").
+        if let brightnessParsed = parseBrightnessClause(
+            compact,
+            targets: targets,
+            bindings: bindings,
+            rooms: rooms,
+            catalog: catalog,
+            roomAliases: roomAliases
+        ) {
+            return brightnessParsed
+        }
+
+        let onVerbs = [
+            "全部打开", "全部开启", "全部点亮", "全部开了", "全部开",
+            "全都打开", "全都开启", "全都点亮", "全都开了", "全都开",
+            "全打开", "全开启", "全点亮", "全开了", "全开",
+            "都打开", "都开启", "都点亮", "都开了", "都开",
+            "打开", "开启", "点亮", "开一下", "开了", "开"
+        ]
+        let offVerbs = [
+            "全部关闭", "全部关掉", "全部关上", "全部熄灭", "全部关了", "全部关",
+            "全都关闭", "全都关掉", "全都关上", "全都熄灭", "全都关了", "全都关",
+            "全关闭", "全关掉", "全关上", "全熄灭", "全关了", "全关",
+            "都关闭", "都关掉", "都关上", "都熄灭", "都关了", "都关",
+            "关闭", "关掉", "关上", "熄灭", "关一下", "关了", "关"
+        ]
 
         var action: Tool?
         var rawTarget: String?
 
-        // Pattern 1: "把<target><verb>" / "将<target><verb>" (e.g. "把客厅灯关了", "把房间的灯都关掉")
+        // Pattern 1: "把<target><verb>" / "将<target><verb>" (e.g. "把客厅灯关了", "把小房间的灯都关掉", "把卧室灯全关")
         if compact.hasPrefix("把") || compact.hasPrefix("将") {
             let body = String(compact.dropFirst())
-            if let verb = offVerbs.first(where: { body.hasSuffix($0) }) {
+            if let verb = offVerbs.first(where: { body.hasSuffix($0) && body.count > $0.count }) {
                 action = .homeOff
                 rawTarget = String(body.dropLast(verb.count))
-            } else if let verb = onVerbs.first(where: { body.hasSuffix($0) }) {
+            } else if let verb = onVerbs.first(where: { body.hasSuffix($0) && body.count > $0.count }) {
                 action = .homeOn
                 rawTarget = String(body.dropLast(verb.count))
             }
         }
 
-        // Pattern 2: "<verb><target>" (e.g. "打开阳台灯", "关掉客厅灯")
+        // Pattern 2: "<verb><target>" (e.g. "打开阳台灯", "关掉客厅灯", "打开卧室灯")
         if action == nil {
-            if let verb = offVerbs.first(where: { compact.hasPrefix($0) && $0.count >= 2 }) {
+            if let verb = offVerbs.first(where: { compact.hasPrefix($0) && $0.count >= 2 && compact.count > $0.count }) {
                 action = .homeOff
                 rawTarget = String(compact.dropFirst(verb.count))
-            } else if let verb = onVerbs.first(where: { compact.hasPrefix($0) && $0.count >= 2 }) {
+            } else if let verb = onVerbs.first(where: { compact.hasPrefix($0) && $0.count >= 2 && compact.count > $0.count }) {
                 action = .homeOn
                 rawTarget = String(compact.dropFirst(verb.count))
             }
         }
 
-        // Pattern 3: "<target><verb>" (e.g. "厨房灯关掉", "卧室的灯都关了")
+        // Pattern 3: "<target><verb>" (e.g. "小房间的灯全关了", "小房间的灯全关", "客厅灯全打开", "全屋的灯关了", "除了客厅以外的灯都关了")
         if action == nil {
-            if let verb = offVerbs.first(where: { compact.hasSuffix($0) && $0.count >= 2 }) {
+            if let verb = offVerbs.first(where: { compact.hasSuffix($0) && $0.count >= 2 && compact.count > $0.count }) {
                 action = .homeOff
                 rawTarget = String(compact.dropLast(verb.count))
-            } else if let verb = onVerbs.first(where: { compact.hasSuffix($0) && $0.count >= 2 }) {
+            } else if let verb = onVerbs.first(where: { compact.hasSuffix($0) && $0.count >= 2 && compact.count > $0.count }) {
                 action = .homeOn
                 rawTarget = String(compact.dropLast(verb.count))
             }
         }
 
-        guard let resolvedAction = action, var targetName = rawTarget?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !targetName.isEmpty else {
+        // Pattern 4: "<room>关灯" / "<room>开灯" (e.g. "客厅关灯", "小房间关灯", "全屋关灯")
+        if action == nil {
+            if compact.hasSuffix("关灯") && compact.count > 2 {
+                let prefix = String(compact.dropLast(2))
+                action = .homeOff
+                rawTarget = prefix + "灯"
+            } else if compact.hasSuffix("开灯") && compact.count > 2 {
+                let prefix = String(compact.dropLast(2))
+                action = .homeOn
+                rawTarget = prefix + "灯"
+            }
+        }
+
+        guard let resolvedAction = action, let candidateTarget = rawTarget else {
             return nil
         }
+
+        return resolveControlTargets(
+            rawTarget: candidateTarget,
+            action: resolvedAction,
+            brightness: 0,
+            targets: targets,
+            bindings: bindings,
+            rooms: rooms,
+            catalog: catalog,
+            roomAliases: roomAliases
+        )
+    }
+
+    private static func parseBrightnessClause(
+        _ compact: String,
+        targets: HomeTargets,
+        bindings: [HomeBinding],
+        rooms: [RoomLighting: String],
+        catalog: HomeCatalog?,
+        roomAliases: [String: [String]]
+    ) -> DeterministicHomeControl? {
+        var body = compact
+        if body.hasPrefix("把") || body.hasPrefix("将") {
+            body.removeFirst()
+        }
+        guard !body.isEmpty else { return nil }
+
+        // Relative brighten / dim (e.g. "客厅灯调亮一点", "把客厅灯调暗一点", "卧室灯亮度调低一点")
+        let brightenSuffixes = [
+            "亮度调亮一点点", "亮度调亮一点", "亮度调亮一些", "亮度调亮些", "亮度调亮",
+            "亮度调高一点点", "亮度调高一点", "亮度调高一些", "亮度调高些", "亮度调高",
+            "调亮一点点", "调亮一点", "调亮一些", "调亮些", "调亮",
+            "调高一点点", "调高一点", "调高一些", "调高些",
+            "亮一点点", "亮一点", "亮一些"
+        ]
+        let dimSuffixes = [
+            "亮度调暗一点点", "亮度调暗一点", "亮度调暗一些", "亮度调暗些", "亮度调暗",
+            "亮度调低一点点", "亮度调低一点", "亮度调低一些", "亮度调低些", "亮度调低",
+            "调暗一点点", "调暗一点", "调暗一些", "调暗些", "调暗",
+            "调低一点点", "调低一点", "调低一些", "调低些",
+            "暗一点点", "暗一点", "暗一些"
+        ]
+
+        if let suffix = brightenSuffixes.first(where: { body.hasSuffix($0) && body.count > $0.count }) {
+            let targetPart = String(body.dropLast(suffix.count))
+            return resolveControlTargets(
+                rawTarget: targetPart,
+                action: .homeBrightness,
+                brightness: 80,
+                targets: targets,
+                bindings: bindings,
+                rooms: rooms,
+                catalog: catalog,
+                roomAliases: roomAliases
+            )
+        }
+        if let suffix = dimSuffixes.first(where: { body.hasSuffix($0) && body.count > $0.count }) {
+            let targetPart = String(body.dropLast(suffix.count))
+            return resolveControlTargets(
+                rawTarget: targetPart,
+                action: .homeBrightness,
+                brightness: 30,
+                targets: targets,
+                bindings: bindings,
+                rooms: rooms,
+                catalog: catalog,
+                roomAliases: roomAliases
+            )
+        }
+
+        // Explicit brightness level ("卧室灯调到50%", "把客厅灯亮度调到五十", "卧室灯亮度设为80%")
+        let levelVerbs = ["亮度调到", "亮度调成", "亮度调至", "亮度设为", "亮度设置为", "调到", "调成", "调至", "设为", "设置为"]
+        for verb in levelVerbs {
+            guard let range = body.range(of: verb) else { continue }
+            let targetPart = String(body[..<range.lowerBound])
+            let levelPart = String(body[range.upperBound...])
+            guard !targetPart.isEmpty, let level = parseBrightnessPercent(levelPart) else { continue }
+            let action: Tool = level == 0 ? .homeOff : .homeBrightness
+            return resolveControlTargets(
+                rawTarget: targetPart,
+                action: action,
+                brightness: level == 0 ? 0 : level,
+                targets: targets,
+                bindings: bindings,
+                rooms: rooms,
+                catalog: catalog,
+                roomAliases: roomAliases
+            )
+        }
+        return nil
+    }
+
+    private static func parseBrightnessPercent(_ raw: String) -> Int? {
+        var s = raw.trimmingCharacters(in: CharacterSet(charactersIn: " %％的亮度了呢吧啊"))
+        if s.hasPrefix("百分之") {
+            s.removeFirst("百分之".count)
+        }
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: " %％"))
+        guard !s.isEmpty else { return nil }
+        if s == "一半" || s == "半" { return 50 }
+        if let numeric = Int(s), (0...100).contains(numeric) {
+            return numeric
+        }
+        let digitMap: [Character: Int] = [
+            "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+            "五": 5, "六": 6, "七": 7, "八": 8, "九": 9
+        ]
+        if s == "一百" || s == "满" || s == "最亮" { return 100 }
+        if s == "十" { return 10 }
+        if let single = s.first, s.count == 1, let v = digitMap[single] {
+            return v
+        }
+        if s.contains("十") {
+            let parts = s.split(separator: "十", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let tens: Int
+            if parts[0].isEmpty {
+                tens = 1
+            } else if parts[0].count == 1, let t = digitMap[parts[0].first!] {
+                tens = t
+            } else {
+                return nil
+            }
+            let ones: Int
+            if parts[1].isEmpty {
+                ones = 0
+            } else if parts[1].count == 1, let o = digitMap[parts[1].first!] {
+                ones = o
+            } else {
+                return nil
+            }
+            let value = tens * 10 + ones
+            return (0...100).contains(value) ? value : nil
+        }
+        return nil
+    }
+
+    private static func resolveControlTargets(
+        rawTarget: String,
+        action: Tool,
+        brightness: Int,
+        targets: HomeTargets,
+        bindings: [HomeBinding],
+        rooms: [RoomLighting: String],
+        catalog: HomeCatalog?,
+        roomAliases: [String: [String]]
+    ) -> DeterministicHomeControl? {
+        var targetName = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetName.isEmpty else { return nil }
         if targetName.hasPrefix("一下") { targetName.removeFirst(2) }
         // Strip pre-verb adverbs left on the tail of "<target>" (e.g. "房间的灯都" -> "房间的灯", "厨房灯全部" -> "厨房灯").
         let preVerbAdverbs = ["全部都", "全都", "也都", "统统", "一并", "一块", "一起", "全部", "全", "都", "也"]
@@ -528,54 +877,92 @@ public enum CompatibleFastPath {
             }
         }
         if targetName.hasSuffix("的") { targetName.removeLast() }
-        guard !targetName.isEmpty, targetName.count <= 24 else { return nil }
+        guard !targetName.isEmpty, targetName.count <= 28 else { return nil }
 
         // Must look like a household fixture or match a known binding (avoid matching apps like "腾讯视频").
         let normalizedTarget = normalizeFixturePhrase(targetName)
-        let resolvedDevices = ExecutionPolicy.resolveTargets(
-            normalizedTarget,
-            in: bindings,
-            rooms: rooms,
-            catalog: catalog,
-            roomAliases: roomAliases
-        )
-        let nonSceneResolved = resolvedDevices.filter { !$0.isScene }
-        if !nonSceneResolved.isEmpty {
-            return .control(nonSceneResolved.map { ToolCall(resolvedAction, text: $0.name) })
-        }
-        if normalizedTarget != targetName {
-            let fallbackResolved = ExecutionPolicy.resolveTargets(
-                targetName,
+
+        // Direct or room/whole-home/exclusion resolution.
+        for candidate in (normalizedTarget == targetName ? [normalizedTarget] : [normalizedTarget, targetName]) {
+            let resolved = ExecutionPolicy.resolveTargets(
+                candidate,
                 in: bindings,
                 rooms: rooms,
                 catalog: catalog,
                 roomAliases: roomAliases
             ).filter { !$0.isScene }
-            if !fallbackResolved.isEmpty {
-                return .control(fallbackResolved.map { ToolCall(resolvedAction, text: $0.name) })
+            if !resolved.isEmpty {
+                guard resolved.count <= maxHomeTargets else { return nil }
+                return .control(resolved.map { ToolCall(action, value: brightness, text: $0.name) })
+            }
+        }
+
+        // Coordinated subjects like "客厅灯和厨房灯" or "客厅和厨房的灯" (all parts must resolve cleanly).
+        let rawParts = splitCoordinatedParts(targetName)
+        if rawParts.count >= 2 && rawParts.count <= maxHomeTargets {
+            let sharedLightSuffix: Bool = {
+                guard let last = rawParts.last else { return false }
+                let cleanLast = normalizeFixturePhrase(last)
+                return cleanLast.hasSuffix("灯") && cleanLast.count > 1
+            }()
+            var collected = [HomeBinding]()
+            var seenEntities = Set<String>()
+            var allResolved = true
+            for part in rawParts {
+                guard !part.isEmpty else { allResolved = false; break }
+                let normalizedPart = normalizeFixturePhrase(part)
+                var partResolved = ExecutionPolicy.resolveTargets(
+                    normalizedPart,
+                    in: bindings,
+                    rooms: rooms,
+                    catalog: catalog,
+                    roomAliases: roomAliases
+                ).filter { !$0.isScene }
+                if partResolved.isEmpty && sharedLightSuffix && !normalizedPart.hasSuffix("灯") {
+                    partResolved = ExecutionPolicy.resolveTargets(
+                        normalizedPart + "灯",
+                        in: bindings,
+                        rooms: rooms,
+                        catalog: catalog,
+                        roomAliases: roomAliases
+                    ).filter { !$0.isScene }
+                }
+                guard !partResolved.isEmpty else { allResolved = false; break }
+                for device in partResolved where seenEntities.insert(device.entity).inserted {
+                    collected.append(device)
+                }
+            }
+            if allResolved && !collected.isEmpty && collected.count <= maxHomeTargets {
+                return .control(collected.map { ToolCall(action, value: brightness, text: $0.name) })
             }
         }
 
         // Also check displayName mapping from HomeTargets.
         for device in bindings where !device.isScene {
             if targets.displayName(device) == normalizedTarget || targets.displayName(device) == targetName {
-                return .control([ToolCall(resolvedAction, text: device.name)])
+                return .control([ToolCall(action, value: brightness, text: device.name)])
             }
         }
 
-        // Unbound household fixture (e.g. "阳台灯", "书房灯"): only classify as unbound if it clearly names
-        // a specific qualified fixture (not a bare generic pronoun like "灯" / "那个灯" / "开关").
+        // Unbound household fixture (e.g. "阳台灯", "书房灯", "地下室灯"): only classify as unbound if it clearly names
+        // a specific qualified fixture (not a bare generic pronoun or quantifier like "灯" / "那个灯" / "两盏灯" / "这几盏灯").
         let genericUnqualifiedFixtures: Set<String> = [
             "灯", "电灯", "灯光", "开关", "那盏灯", "这盏灯", "那个灯", "这个灯", "那灯", "这灯"
         ]
-        guard !genericUnqualifiedFixtures.contains(normalizedTarget) else {
+        guard !genericUnqualifiedFixtures.contains(normalizedTarget),
+              !isGenericQuantifiedFixture(normalizedTarget) else {
             return nil
         }
         let fixtureEndings = ["灯", "开关", "台灯", "吊灯", "筒灯", "射灯", "吸顶灯", "灯带", "夜灯"]
         guard fixtureEndings.contains(where: { normalizedTarget.hasSuffix($0) }) else {
             return nil
         }
-        return .unbound(deviceName: normalizedTarget, action: resolvedAction)
+        return .unbound(deviceName: normalizedTarget, action: action)
+    }
+
+    private static func isGenericQuantifiedFixture(_ target: String) -> Bool {
+        let pattern = #"^(?:这|那|一|两|二|三|四|五|六|七|八|九|十|几|多|某|每|其他|其余|剩下)?(?:一|两|二|三|四|五|几|多)?(?:个|盏|台|只|排|组|路|边)?(?:电|主|小|大)?(?:灯|灯光|开关)$"#
+        return target.range(of: pattern, options: .regularExpression) != nil
     }
 
     private static func passesSafetyGate(_ text: String) -> Bool {
@@ -679,9 +1066,44 @@ public enum CompatibleFastPath {
     }
 
     private static func matchHomeStatus(
+        rawSentence: String,
+        targets: HomeTargets,
+        readOnlyBindings: [HomeBinding],
+        rooms: [RoomLighting: String],
+        catalog: HomeCatalog?,
+        roomAliases: [String: [String]]
+    ) -> [ToolCall]? {
+        let candidate = targets.statusFollowUp ? targets.current : rawSentence
+        if let calls = parseHomeStatusLine(
+            candidate,
+            targets: targets,
+            readOnlyBindings: readOnlyBindings,
+            rooms: rooms,
+            catalog: catalog,
+            roomAliases: roomAliases
+        ) {
+            return calls
+        }
+        if candidate != targets.current {
+            return parseHomeStatusLine(
+                targets.current,
+                targets: targets,
+                readOnlyBindings: readOnlyBindings,
+                rooms: rooms,
+                catalog: catalog,
+                roomAliases: roomAliases
+            )
+        }
+        return nil
+    }
+
+    private static func parseHomeStatusLine(
         _ normalized: String,
         targets: HomeTargets,
-        readOnlyBindings: [HomeBinding]
+        readOnlyBindings: [HomeBinding],
+        rooms: [RoomLighting: String],
+        catalog: HomeCatalog?,
+        roomAliases: [String: [String]]
     ) -> [ToolCall]? {
         var compact = normalized.filter { !$0.isWhitespace }
             .trimmingCharacters(in: CharacterSet(charactersIn: "？?。.!！"))
@@ -714,11 +1136,15 @@ public enum CompatibleFastPath {
         // Must be clearly framed as a status query (not a bare device name).
         guard hadStatusSuffix || hadQueryPrefix else { return nil }
 
-        // Strip optional pre-suffix modifiers like "现在", "目前", "还", "是不是", "是否".
+        // Strip optional pre-suffix modifiers like "现在", "目前", "还", "是不是", "是否", "全部", "全", "都".
+        var hadPluralModifier = false
         var stripped = true
         while stripped {
             stripped = false
             for modifier in preSuffixModifiers where compact.hasSuffix(modifier) {
+                if ["全部", "全", "都"].contains(modifier) {
+                    hadPluralModifier = true
+                }
                 compact.removeLast(modifier.count)
                 stripped = true
                 break
@@ -765,21 +1191,42 @@ public enum CompatibleFastPath {
         for part in rawParts {
             guard !part.isEmpty else { return nil }
             let normalizedPart = normalizeFixturePhrase(part)
-            let device: HomeBinding?
-            if let exact = lookup[normalizedPart] {
-                device = exact
-            } else if sharedLightSuffix && !normalizedPart.hasSuffix("灯"),
+            var resolvedList = [HomeBinding]()
+            if !hadPluralModifier, let exact = lookup[normalizedPart] {
+                resolvedList = [exact]
+            } else if !hadPluralModifier, sharedLightSuffix && !normalizedPart.hasSuffix("灯"),
                       let expanded = lookup[normalizedPart + "灯"] {
-                device = expanded
+                resolvedList = [expanded]
             } else {
-                device = nil
+                let roomTargets = ExecutionPolicy.resolveTargets(
+                    normalizedPart,
+                    in: readOnlyBindings,
+                    rooms: rooms,
+                    catalog: catalog,
+                    roomAliases: roomAliases
+                )
+                if !roomTargets.isEmpty {
+                    resolvedList = roomTargets
+                } else if sharedLightSuffix && !normalizedPart.hasSuffix("灯") {
+                    resolvedList = ExecutionPolicy.resolveTargets(
+                        normalizedPart + "灯",
+                        in: readOnlyBindings,
+                        rooms: rooms,
+                        catalog: catalog,
+                        roomAliases: roomAliases
+                    )
+                } else if let exact = lookup[normalizedPart] {
+                    resolvedList = [exact]
+                }
             }
-            guard let resolved = device, seenEntities.insert(resolved.entity).inserted else {
-                return nil
+            guard !resolvedList.isEmpty else { return nil }
+            for resolved in resolvedList where seenEntities.insert(resolved.entity).inserted {
+                matched.append(resolved)
+                guard matched.count <= maxHomeTargets else { return nil }
             }
-            matched.append(resolved)
         }
 
+        guard !matched.isEmpty else { return nil }
         return matched.map { ToolCall(.homeStatus, text: $0.name) }
     }
 
@@ -1009,10 +1456,10 @@ public enum CompatibleResponseGuard {
     public static func unboundDeviceReply(deviceName: String, availableBindings: [HomeBinding]) -> String {
         let usable = availableBindings.filter { !$0.isScene && $0.phoneName == nil }.map(\.name)
         if usable.isEmpty {
-            return "家里还没绑定「\(deviceName)」，目前也没有可控制的已绑定设备。"
+            return "家里还没绑定\(deviceName)，目前也没有可控制的已绑定设备。"
         }
         let preview = usable.prefix(6).joined(separator: "、")
-        return "家里还没找到「\(deviceName)」，目前可以控制的设备有：\(preview)。"
+        return "家里还没绑定\(deviceName)，目前可以控制的设备有：\(preview)。"
     }
 
     /// Formats an honest error message when a fabricated zero-tool reply or unexecuted action intent is intercepted at runtime.

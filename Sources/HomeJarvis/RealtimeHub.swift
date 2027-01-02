@@ -36,6 +36,10 @@ final class RealtimeHub {
     private var responseInFlight = false
     private var pendingAudioFrames = [Data]()
     private var prewarmTask: Task<Void, Never>?
+    private var localLLMPrewarmTask: Task<Void, Never>?
+    private var lastLocalLLMPrewarmAt: ContinuousClock.Instant?
+    var autoLocalPrewarmEnabled: Bool = !LocalVoicePipeline.isRunningTests
+    var localLLMPrewarmDebounceSeconds: TimeInterval = 8 * 60
     private var completedTurnOrder = [UUID]()
     private var slowTask: Task<Void, Never>?
     private var slowTaskToken = UUID()
@@ -133,6 +137,8 @@ final class RealtimeHub {
             session?.disconnect()
             session = nil
         } else if let session {
+            localLLMPrewarmTask?.cancel()
+            localLLMPrewarmTask = nil
             Task { @MainActor in
                 try? await session.updateSession(
                     model: model,
@@ -142,6 +148,9 @@ final class RealtimeHub {
                     tools: self.buildTools()
                 )
             }
+        } else {
+            localLLMPrewarmTask?.cancel()
+            localLLMPrewarmTask = nil
         }
         broadcast(.ready(model: readyModelLabel, realtimeEnabled: isRealtimeReady, localVoiceEnabled: isLocalVoiceReady))
     }
@@ -185,6 +194,8 @@ final class RealtimeHub {
         lastAudioItemID = nil
         prewarmTask?.cancel()
         prewarmTask = nil
+        localLLMPrewarmTask?.cancel()
+        localLLMPrewarmTask = nil
         slowTask?.cancel()
         slowTask = nil
         pendingAudioFrames.removeAll()
@@ -203,7 +214,14 @@ final class RealtimeHub {
         controller?.showCode = false
         controller?.lastPhoneContact = Date()
         link.send(.ready(model: readyModelLabel, realtimeEnabled: isRealtimeReady, localVoiceEnabled: isLocalVoiceReady))
-        triggerBackgroundPrewarm()
+        if isRealtimeReady {
+            triggerBackgroundPrewarm()
+        } else if isLocalVoiceReady {
+            localVoicePipeline.onPhoneConnected()
+            if autoLocalPrewarmEnabled {
+                triggerLocalLLMPrewarmIfNeeded()
+            }
+        }
 
         for await frame in link.incoming {
             controller?.lastPhoneContact = Date()
@@ -659,6 +677,70 @@ final class RealtimeHub {
             guard let self else { return }
             _ = try? await self.ensureSession()
             await self.flushPendingAudioIfConnected()
+        }
+    }
+
+    /// Background non-blocking prewarm for local compatible LLM KV prefix when iPhone connects.
+    /// Debounced by `localLLMPrewarmDebounceSeconds` (default 8 min), skipped during active turns,
+    /// and strictly obeys `DataPolicy`.
+    func triggerLocalLLMPrewarmIfNeeded(force: Bool = false) {
+        guard localLLMPrewarmTask == nil else { return }
+        localLLMPrewarmTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.localLLMPrewarmTask = nil }
+            _ = await self.runLocalLLMPrewarmIfNeeded(force: force)
+        }
+    }
+
+    /// Runs a single debounced local compatible LLM KV-prefix prewarm. Returns `true` if prewarm executed.
+    @discardableResult
+    func runLocalLLMPrewarmIfNeeded(force: Bool = false) async -> Bool {
+        guard !isRealtimeReady,
+              isLocalVoiceReady,
+              let controller,
+              let compatibleBrain = controller.compatibleBrain,
+              !localVoicePipeline.isActive,
+              !controller.busy else {
+            return false
+        }
+        guard compatibleBrain.endpoint.isAllowed(by: controller.dataPolicy, allowLAN: controller.allowLAN) else {
+            return false
+        }
+        if !force {
+            let mostRecentActivity: ContinuousClock.Instant? = {
+                switch (lastLocalLLMPrewarmAt, controller.lastCompatibleLLMActiveAt) {
+                case let (a?, b?): return a > b ? a : b
+                case let (a?, nil): return a
+                case let (nil, b?): return b
+                case (nil, nil): return nil
+                }
+            }()
+            if let last = mostRecentActivity,
+               last.duration(to: .now) < .seconds(localLLMPrewarmDebounceSeconds) {
+                return false
+            }
+        }
+
+        let stableFixtures = Controller.stableCompatibleFixtures(
+            bindings: controller.effectiveHomeBindings,
+            rooms: controller.rooms
+        )
+        let currentMember = controller.activeMember?.memoryMemberKey ?? (controller.memberName.isEmpty ? nil : controller.memberName)
+        let memoryContext = await controller.memoryStore.promptContext(member: currentMember, maxItems: 6, maxChars: 360)
+        guard !Task.isCancelled, !localVoicePipeline.isActive, !controller.busy else {
+            return false
+        }
+        lastLocalLLMPrewarmAt = .now
+        do {
+            try await compatibleBrain.prewarmKVPrefix(
+                fixtures: stableFixtures,
+                persona: controller.persona,
+                memoryContext: memoryContext
+            )
+            controller.markCompatibleLLMActiveNow()
+            return true
+        } catch {
+            return false
         }
     }
 

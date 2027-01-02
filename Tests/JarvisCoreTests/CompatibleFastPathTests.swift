@@ -188,12 +188,19 @@ private actor FastPathCallCounter {
         #expect(audioCalls == [ToolCall(.muteSystem)])
         #expect(await llmCalls.count == 0)
 
-        // 3. Write request falls back to LLM with 0 HA writes and lastTurnUsedFastPath == false.
+        // 3. Unambiguous single-light write hits Pre-LLM safe fast path (0 LLM calls, real ExecutionPolicy + HA write).
         let r4 = await controller.handle(.text("打开客厅灯"))
         #expect(r4.warning != true)
+        #expect(controller.lastTurnUsedFastPath)
+        #expect(await llmCalls.count == 0)
+        #expect(await ha.posts == ["/api/services/light/turn_on"])
+
+        // 4. Conditional/ambiguous write falls back to LLM with 0 additional HA writes and lastTurnUsedFastPath == false.
+        let r5 = await controller.handle(.text("如果太暗就打开客厅灯"))
+        #expect(r5.warning != true)
         #expect(!controller.lastTurnUsedFastPath)
         #expect(await llmCalls.count == 1)
-        #expect(await ha.posts.isEmpty)
+        #expect(await ha.posts.count == 1)
     }
 
     // MARK: - P0 Real-Device Anti-Hallucination, Tool Dispatch, KV Prefix & Audit Regression Tests
@@ -374,15 +381,16 @@ private actor FastPathCallCounter {
         #expect(r2.answer?.contains("客厅灯") == true)
         #expect(await capture.all().isEmpty)
 
-        // Case 3: Unbound device "阳台灯" -> fabricated "阳台灯已打开。" is blocked; honest unbound error lists real devices.
+        // Case 3: Unbound device "阳台灯" -> Pre-LLM fast path blocks with honest unbound error, 0 LLM calls, 0 HA writes.
         let r3 = await controller.handle(.text("那你给我打开阳台灯吧"))
         #expect(r3.warning == true)
+        #expect(controller.lastTurnUsedFastPath)
         #expect(r3.answer?.contains("阳台灯") == true)
         #expect(r3.answer?.contains("客厅灯") == true)
         #expect(r3.answer?.contains("已打开") != true)
         #expect((r3.actions ?? []).isEmpty)
 
-        // Case 4: "我看你没有打开啊 你把客厅灯关了" -> fabricated reply intercepted & deterministically executed + verified on HA!
+        // Case 4: Multi-clause "我看你没有打开啊 你把客厅灯关了" -> reaches LLM, fabricated reply intercepted & deterministically executed + verified on HA!
         let r4 = await controller.handle(.text("我看你没有打开啊 你把客厅灯关了"))
         #expect(r4.warning != true)
         #expect(r4.answer?.contains("客厅灯") == true)
@@ -390,19 +398,20 @@ private actor FastPathCallCounter {
         #expect(await ha.states["switch.ke_ting_deng"] == "off")
         #expect(!(r4.actions ?? []).isEmpty)
 
-        // Case 5: "你打开腾讯视频" -> fabricated reply intercepted & deterministically launches whitelisted app via MacControl!
+        // Case 5: "你打开腾讯视频" -> Pre-LLM fast path deterministically launches whitelisted app via MacControl (0 LLM calls)!
         let r5 = await controller.handle(.text("你打开腾讯视频"))
         #expect(r5.warning != true)
+        #expect(controller.lastTurnUsedFastPath)
         #expect(openedApps == ["腾讯视频"])
         #expect(!(r5.actions ?? []).isEmpty)
 
-        // Case 6: Plain chitchat still works and shares byte-identical KV-cache system + tools prefix with turns 3, 4, 5!
+        // Case 6: Plain chitchat still works and shares byte-identical KV-cache system + tools prefix with Case 4!
         let r6 = await controller.handle(.text("今天过得怎么样"))
         #expect(r6.warning != true)
         #expect(r6.answer == "今天心情不错。")
 
         let captured = await capture.all()
-        #expect(captured.count == 4)
+        #expect(captured.count == 2)
         var systemPrompts = [String]()
         var serializedTools = [Data]()
         for raw in captured {

@@ -1050,7 +1050,9 @@ struct LocalVoicePipelineTests {
         #expect(!fullMetrics.canceled)
         #expect(fullMetrics.asrMs >= 0 && fullMetrics.planMs >= 0 && fullMetrics.ttsTTFBMs >= 0 && fullMetrics.ttsTotalMs >= 0 && fullMetrics.e2eMs >= 0)
 
-        // 2. Interrupt right after first sentence chunks start: second sentence is never synthesized and 0 stale bytes leak.
+        // 2. Clear TTS cache so turnCut exercises live multi-sentence streaming; interrupt right after first sentence chunks start:
+        //    second sentence is never synthesized and 0 stale bytes leak.
+        controller.realtimeHub.localVoicePipeline.ttsCache.removeAll()
         let callsBeforeInterrupt = await ttsCalls.count
         let chunksBeforeInterrupt = audioChunks
         interrupted = false

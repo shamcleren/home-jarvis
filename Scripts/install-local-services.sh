@@ -14,15 +14,23 @@ LAUNCH_AGENTS_DIR="${HOME_JARVIS_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
 LOG_DIR="${HOME_JARVIS_LOG_DIR:-$HOME/Library/Logs/HomeJarvis}"
 
 LLM_LABEL="local.homejarvis.llama-server"
+OLLAMA_LABEL="local.homejarvis.ollama"
 ASR_LABEL="local.homejarvis.whisper-server"
 TTS_LABEL="local.homejarvis.kokoro-tts"
 APP_LABEL="local.homejarvis.app"
 
+LLM_BACKEND="${HOME_JARVIS_LLM_BACKEND:-llama-server}"
 LLM_BIN="${HOME_JARVIS_LLM_BIN:-$SPEECH_ROOT/bin/llama-server}"
 LLM_MODEL="${HOME_JARVIS_LLM_MODEL:-$SPEECH_ROOT/models/llm.gguf}"
 LLM_PORT="${HOME_JARVIS_LLM_PORT:-11434}"
 LLM_CTX="${HOME_JARVIS_LLM_CTX:-4096}"
 LLM_CACHE_REUSE="${HOME_JARVIS_LLM_CACHE_REUSE:-256}"
+
+# Recommended Ollama low-memory / high-KV-hit settings (16 GiB Apple Silicon, strictly 127.0.0.1)
+OLLAMA_BIN="${HOME_JARVIS_OLLAMA_BIN:-/opt/homebrew/bin/ollama}"
+OLLAMA_FLASH_ATTENTION="${HOME_JARVIS_OLLAMA_FLASH_ATTENTION:-1}"
+OLLAMA_KV_CACHE_TYPE="${HOME_JARVIS_OLLAMA_KV_CACHE_TYPE:-q8_0}"
+OLLAMA_KEEP_ALIVE="${HOME_JARVIS_OLLAMA_KEEP_ALIVE:-30m}"
 
 WHISPER_BIN="${HOME_JARVIS_WHISPER_BIN:-$SPEECH_ROOT/bin/whisper-server}"
 WHISPER_MODEL="${HOME_JARVIS_WHISPER_MODEL:-$SPEECH_ROOT/models/ggml-whisper.bin}"
@@ -54,10 +62,15 @@ Options:
   --speech-root <dir>      Root directory for local binaries/models (default: $HOME/.local/share/home-jarvis/speech)
   --agents-dir <dir>       Target LaunchAgents directory (default: $HOME/Library/LaunchAgents)
   --log-dir <dir>          Log directory (default: $HOME/Library/Logs/HomeJarvis)
-  --llm-bin <path>         Path to llama-server binary
-  --llm-model <path>       Path to GGUF model file
-  --llm-port <port>        Loopback port for llama-server (default: 11434)
-  --cache-reuse <n>        llama-server --cache-reuse value, 0 to disable (default: 256)
+  --llm-backend <backend>       LLM daemon backend: llama-server (default) or ollama
+  --llm-bin <path>              Path to llama-server binary
+  --llm-model <path>            Path to GGUF model file
+  --llm-port <port>             Loopback port for LLM service (default: 11434)
+  --cache-reuse <n>             llama-server --cache-reuse value, 0 to disable (default: 256)
+  --ollama-bin <path>           Path to ollama binary (default: /opt/homebrew/bin/ollama)
+  --ollama-flash-attention <0|1> Ollama OLLAMA_FLASH_ATTENTION (default: 1)
+  --ollama-kv-cache-type <type> Ollama OLLAMA_KV_CACHE_TYPE (default: q8_0)
+  --ollama-keep-alive <dur>     Ollama OLLAMA_KEEP_ALIVE (default: 30m)
   --whisper-bin <path>     Path to whisper-server binary
   --whisper-model <path>   Path to whisper GGML model file
   --whisper-port <port>    Loopback port for whisper-server (default: 8080)
@@ -92,6 +105,10 @@ while [[ $# -gt 0 ]]; do
       LOG_DIR="$2"
       shift 2
       ;;
+    --llm-backend)
+      LLM_BACKEND="$2"
+      shift 2
+      ;;
     --llm-bin)
       LLM_BIN="$2"
       shift 2
@@ -106,6 +123,22 @@ while [[ $# -gt 0 ]]; do
       ;;
     --cache-reuse)
       LLM_CACHE_REUSE="$2"
+      shift 2
+      ;;
+    --ollama-bin)
+      OLLAMA_BIN="$2"
+      shift 2
+      ;;
+    --ollama-flash-attention)
+      OLLAMA_FLASH_ATTENTION="$2"
+      shift 2
+      ;;
+    --ollama-kv-cache-type)
+      OLLAMA_KV_CACHE_TYPE="$2"
+      shift 2
+      ;;
+    --ollama-keep-alive)
+      OLLAMA_KEEP_ALIVE="$2"
       shift 2
       ;;
     --whisper-bin)
@@ -203,6 +236,45 @@ ${cache_block}  </array>
   <string>$(xml_escape "$LOG_DIR/llama-server.stdout.log")</string>
   <key>StandardErrorPath</key>
   <string>$(xml_escape "$LOG_DIR/llama-server.stderr.log")</string>
+</dict>
+</plist>
+EOF
+}
+
+render_ollama_plist() {
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$(xml_escape "$OLLAMA_LABEL")</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(xml_escape "$OLLAMA_BIN")</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OLLAMA_HOST</key>
+    <string>127.0.0.1:$(xml_escape "$LLM_PORT")</string>
+    <key>OLLAMA_FLASH_ATTENTION</key>
+    <string>$(xml_escape "$OLLAMA_FLASH_ATTENTION")</string>
+    <key>OLLAMA_KV_CACHE_TYPE</key>
+    <string>$(xml_escape "$OLLAMA_KV_CACHE_TYPE")</string>
+    <key>OLLAMA_KEEP_ALIVE</key>
+    <string>$(xml_escape "$OLLAMA_KEEP_ALIVE")</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>$(xml_escape "$LOG_DIR/ollama.stdout.log")</string>
+  <key>StandardErrorPath</key>
+  <string>$(xml_escape "$LOG_DIR/ollama.stderr.log")</string>
 </dict>
 </plist>
 EOF
@@ -372,9 +444,19 @@ status_one() {
   printf '%-34s plist=%-10s launchd=%-11s probe=%s\n' "$label" "$plist_state" "$launch_state" "$port_state"
 }
 
+ACTIVE_LLM_LABEL="$LLM_LABEL"
+ACTIVE_LLM_RENDER="render_llm_plist"
+if [[ "$LLM_BACKEND" == "ollama" ]]; then
+  ACTIVE_LLM_LABEL="$OLLAMA_LABEL"
+  ACTIVE_LLM_RENDER="render_ollama_plist"
+elif [[ "$LLM_BACKEND" != "llama-server" ]]; then
+  echo "Unknown --llm-backend: $LLM_BACKEND (expected llama-server or ollama)" >&2
+  exit 2
+fi
+
 case "$ACTION" in
   install)
-    install_one "$LLM_LABEL" render_llm_plist
+    install_one "$ACTIVE_LLM_LABEL" "$ACTIVE_LLM_RENDER"
     install_one "$ASR_LABEL" render_whisper_plist
     install_one "$TTS_LABEL" render_kokoro_plist
     if [[ "$INCLUDE_APP" -eq 1 ]]; then
@@ -382,7 +464,7 @@ case "$ACTION" in
     fi
     ;;
   uninstall)
-    uninstall_one "$LLM_LABEL"
+    uninstall_one "$ACTIVE_LLM_LABEL"
     uninstall_one "$ASR_LABEL"
     uninstall_one "$TTS_LABEL"
     if [[ "$INCLUDE_APP" -eq 1 ]]; then
@@ -390,7 +472,7 @@ case "$ACTION" in
     fi
     ;;
   status)
-    status_one "$LLM_LABEL" "$LLM_PORT"
+    status_one "$ACTIVE_LLM_LABEL" "$LLM_PORT"
     status_one "$ASR_LABEL" "$WHISPER_PORT"
     status_one "$TTS_LABEL" "$KOKORO_PORT"
     if [[ "$INCLUDE_APP" -eq 1 ]]; then

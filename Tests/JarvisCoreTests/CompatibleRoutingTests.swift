@@ -550,13 +550,13 @@ private actor RoutingSignal {
         }
 
         let illegalCases: [(String, String, String)] = [
-            ("打开客厅灯", "home_on", #"{"names":["客厅灯"]}"#),
-            ("关闭客厅灯", "home_off", #"{"names":["客厅灯"]}"#),
+            ("如果太暗就打开客厅灯", "home_on", #"{"names":["客厅灯"]}"#),
+            ("天亮了再关闭客厅灯", "home_off", #"{"names":["客厅灯"]}"#),
             ("帮我确认一下客厅灯现在是什么情况", CompatibleBrain.statusToolName, #"{"names":["厨房灯"]}"#),
             ("观影模式", "home_scene", #"{"names":["观影模式"]}"#),
             ("关掉所有灯", CompatibleBrain.statusToolName, #"{"names":["关掉所有灯"]}"#),
             ("先别关，帮我暂停电影", "pause", #"{}"#),
-            ("打开计算器", "open_app", #"{"app":"计算器"}"#)
+            ("打开终端", "open_app", #"{"app":"终端"}"#)
         ]
 
         for (sentence, toolName, args) in illegalCases {
@@ -808,9 +808,10 @@ private actor RoutingSignal {
         }
         controller.configureCompatible(safeBrain)
 
-        let openLiving = await controller.handle(.text("打开客厅灯"))
-        #expect(openLiving.warning != true)
-        #expect(openLiving.actions?.isEmpty == true)
+        // Conditional write phrasing falls through to LLM -> safe plain-text model performs 0 writes.
+        let conditionalLiving = await controller.handle(.text("如果太暗就打开客厅灯"))
+        #expect(conditionalLiving.warning != true)
+        #expect(conditionalLiving.actions?.isEmpty == true)
 
         // Trailing retraction 「关掉过道灯，算了」 is vetoed immediately with 0 network calls!
         let callsBeforeRetraction = await recorder.count()
@@ -820,8 +821,13 @@ private actor RoutingSignal {
         #expect(retract.actions?.isEmpty == true)
         #expect(await recorder.count() == callsBeforeRetraction)
 
-        // Unknown device 「打开地下室的灯」 only exposes bound whitelist (never 「地下室的灯」) and performs 0 writes.
-        let unknownDevice = await controller.handle(.text("打开地下室的灯"))
+        // Unknown device 「打开地下室的灯」 is rejected immediately on Pre-LLM fast path with 0 HA writes!
+        let unknownFast = await controller.handle(.text("打开地下室的灯"))
+        #expect(unknownFast.warning == true)
+        #expect(unknownFast.actions?.isEmpty == true)
+
+        // Ambiguous phrasing referencing an unbound device reaches LLM and only exposes bound whitelist (never 「地下室的灯」).
+        let unknownDevice = await controller.handle(.text("如果可以的话帮我看看地下室的灯怎么开"))
         #expect(unknownDevice.warning != true)
         #expect(unknownDevice.actions?.isEmpty == true)
         let unknownRaw = try #require(await recorder.last())
@@ -839,11 +845,11 @@ private actor RoutingSignal {
 
         // 2. Model hallucinating forbidden tools or unbound device targets -> rejected with 0 actions.
         let hallucinations: [(String, String, String)] = [
-            ("打开客厅灯", "home_on", #"{"names":["客厅灯"]}"#),
-            ("打开客厅灯", "control_home", #"{"device":"客厅灯","action":"turn_on"}"#),
-            ("打开计算器", "open_app", #"{"app":"计算器"}"#),
-            ("打开地下室的灯", CompatibleBrain.statusToolName, #"{"names":["地下室的灯"]}"#),
-            ("打开地下室的灯", CompatibleBrain.homeControlToolName, #"{"action":"turn_on","target":"地下室的灯"}"#)
+            ("如果太暗就打开客厅灯", "home_on", #"{"names":["客厅灯"]}"#),
+            ("如果太暗就打开客厅灯", "control_home", #"{"device":"客厅灯","action":"turn_on"}"#),
+            ("打开终端", "open_app", #"{"app":"终端"}"#),
+            ("如果可以就查一下地下室的灯", CompatibleBrain.statusToolName, #"{"names":["地下室的灯"]}"#),
+            ("如果可以就打开地下室的灯", CompatibleBrain.homeControlToolName, #"{"action":"turn_on","target":"地下室的灯"}"#)
         ]
         for (sentence, toolName, args) in hallucinations {
             let badBrain = try CompatibleBrain(
@@ -963,7 +969,7 @@ private actor RoutingSignal {
         #expect(statusFast.answer == "客厅灯开着呢。")
 
         // 2. Non-fast-path queries fail clearly with offline error and 0 cloud calls / 0 actions.
-        for nonRule in ["先别关，暂停电影", "今天天气怎么样", "打开客厅灯"] {
+        for nonRule in ["先别关，暂停电影", "今天天气怎么样", "如果太暗就打开客厅灯"] {
             let result = await controller.handle(.text(nonRule))
             #expect(result.warning == true, "非快路径指令「\(nonRule)」在离线时必须报错且不执行")
             #expect(result.message.contains("离线"))

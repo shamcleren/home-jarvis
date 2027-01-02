@@ -449,3 +449,57 @@ import JarvisLink
         #expect((dict["Label"] as? String)?.hasPrefix("local.homejarvis.") == true)
     }
 }
+
+@Test func installLocalServicesScriptOllamaBackendDryRunIncludesLowMemoryEnvVars() throws {
+    let repoRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let scriptURL = repoRoot.appendingPathComponent("Scripts/install-local-services.sh")
+
+    let fakeAgentsDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("jarvis-dryrun-ollama-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: fakeAgentsDir) }
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+    proc.arguments = [
+        scriptURL.path,
+        "--dry-run",
+        "install",
+        "--llm-backend", "ollama",
+        "--agents-dir", fakeAgentsDir.path,
+        "--log-dir", "/tmp/home-jarvis-logs",
+        "--no-app"
+    ]
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = pipe
+    try proc.run()
+    let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    #expect(proc.terminationStatus == 0)
+    #expect(!FileManager.default.fileExists(atPath: fakeAgentsDir.path))
+
+    let output = String(data: outputData, encoding: .utf8) ?? ""
+    let regex = try NSRegularExpression(pattern: #"<\?xml[\s\S]*?</plist>"#)
+    let matches = regex.matches(in: output, range: NSRange(output.startIndex..<output.endIndex, in: output))
+    #expect(matches.count == 3)
+
+    var foundOllama = false
+    for match in matches {
+        let range = try #require(Range(match.range, in: output))
+        let xmlChunk = String(output[range])
+        let parsed = try PropertyListSerialization.propertyList(from: Data(xmlChunk.utf8), options: [], format: nil)
+        let dict = try #require(parsed as? [String: Any])
+        if dict["Label"] as? String == "local.homejarvis.ollama" {
+            foundOllama = true
+            let env = try #require(dict["EnvironmentVariables"] as? [String: String])
+            #expect(env["OLLAMA_HOST"] == "127.0.0.1:11434")
+            #expect(env["OLLAMA_FLASH_ATTENTION"] == "1")
+            #expect(env["OLLAMA_KV_CACHE_TYPE"] == "q8_0")
+            #expect(env["OLLAMA_KEEP_ALIVE"] == "30m")
+        }
+    }
+    #expect(foundOllama)
+}

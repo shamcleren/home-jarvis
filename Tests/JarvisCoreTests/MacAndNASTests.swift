@@ -406,17 +406,19 @@ struct MacAndNASTests {
             let body = try JSONSerialization.jsonObject(with: try #require(request.httpBody)) as? JSONObject
             let messages = try #require(body?["messages"] as? [JSONObject])
             let system = try #require(messages.first?["content"] as? String)
-            let idx = await log.record(system: system)
-            switch idx {
-            case 0:
+            let userMsg = messages.last?["content"] as? String ?? ""
+            let current = userMsg.components(separatedBy: "当前输入：\n").last ?? userMsg
+            _ = await log.record(system: system)
+            if current.contains("状态") {
                 return try self.chatToolResponse(name: CompatibleBrain.macControlToolName, arguments: #"{"action":"system_status"}"#)
-            case 1:
-                return try self.chatToolResponse(name: CompatibleBrain.macControlToolName, arguments: #"{"action":"open_app","app":"infuse"}"#)
-            case 2:
+            }
+            if current.contains("奥本海默") {
                 return try self.chatToolResponse(name: CompatibleBrain.librarySearchToolName, arguments: #"{"query":"奥本海默","category":"media"}"#)
-            default:
+            }
+            if current.contains("Safari") {
                 return try self.chatToolResponse(name: CompatibleBrain.macControlToolName, arguments: #"{"action":"open_app","app":"Safari"}"#)
             }
+            return try self.chatToolResponse(name: CompatibleBrain.macControlToolName, arguments: #"{"action":"open_app","app":"infuse"}"#)
         }
         controller.configureCompatible(brain)
 
@@ -441,9 +443,10 @@ struct MacAndNASTests {
         #expect(healthySnapshot.spokenSummary().contains("Mac mini 运行正常"))
         #expect(healthySnapshot.spokenSummary().contains("17 GB"))
 
-        // Turn 2: Open whitelisted app (low-risk, no confirmation)
+        // Turn 2: Open whitelisted app hits Pre-LLM fast path (low-risk, no confirmation, 0 LLM calls)
         let openFeedback = await controller.handle(text: "打开 Infuse")
         #expect(openFeedback.message.contains("Infuse"))
+        #expect(controller.lastTurnUsedFastPath)
         #expect(openedApps == ["Infuse"])
         #expect(controller.pending == nil)
 
@@ -457,9 +460,9 @@ struct MacAndNASTests {
         #expect(negatedFeedback.message.contains("不打开"))
         #expect(openedApps == ["Infuse"])
 
-        // KV cache prefix must be byte-for-byte identical across all 4 compatible turns!
+        // KV cache prefix must be byte-for-byte identical across all 3 LLM-routed compatible turns!
         let systems = await log.allSystems()
-        #expect(systems.count == 4)
+        #expect(systems.count == 3)
         for prompt in systems.dropFirst() {
             #expect(prompt == systems[0])
         }

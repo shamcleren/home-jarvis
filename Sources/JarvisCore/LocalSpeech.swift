@@ -318,6 +318,7 @@ public protocol LocalASRProvider: Sendable {
     func transcribe(pcm16k: Data, language: String) async throws -> String
     func transcribe(pcm16k: Data, language: String, prompt: String?) async throws -> String
     func probe() async throws -> String
+    func prewarm(timeoutSeconds: TimeInterval) async
 }
 
 public extension LocalASRProvider {
@@ -328,6 +329,8 @@ public extension LocalASRProvider {
     func transcribe(pcm16k: Data, language: String, prompt: String?) async throws -> String {
         try await transcribe(pcm16k: pcm16k, language: language)
     }
+
+    func prewarm(timeoutSeconds: TimeInterval = 1.2) async {}
 }
 
 /// Adapter for OpenAI-compatible `/v1/audio/transcriptions` services
@@ -336,6 +339,7 @@ public struct OpenAICompatibleASR: LocalASRProvider, Sendable {
     public static let maxResponseBytes = 262_144          // 256 KB
     public static let maxAudioBytes = 32 * 1024 * 1024    // 32 MB (~17 min @ 16 kHz mono Int16)
     public static let probeSilenceBytes = 16_000          // 0.5 s @ 16 kHz mono Int16
+    public static let prewarmSilenceBytes = 3_200         // 100 ms @ 16 kHz mono Int16
 
     public let endpoint: SpeechServiceEndpoint
     public let model: String
@@ -406,7 +410,32 @@ public struct OpenAICompatibleASR: LocalASRProvider, Sendable {
         return "语音识别测试通过 · \(model) · \(ms) ms · \(preview)"
     }
 
-    private func sendTranscription(pcm16k: Data, language: String, prompt: String?, allowEmptyText: Bool) async throws -> String {
+    /// Best-effort lightweight 100 ms silence warm-up sent while the user is speaking so macOS pages
+    /// swapped-out whisper-server weights back into RAM before `commitTalk`. Never throws and strictly
+    /// enforces `DataPolicy` and a hard <= 1.2 s timeout.
+    public func prewarm(timeoutSeconds: TimeInterval = 1.2) async {
+        guard !Task.isCancelled else { return }
+        if let policy {
+            guard (try? endpoint.validate(against: policy, allowLAN: allowLAN)) != nil else { return }
+        }
+        let clampedTimeout = min(1.2, max(0.2, timeoutSeconds))
+        let silence = Data(count: Self.prewarmSilenceBytes)
+        _ = try? await sendTranscription(
+            pcm16k: silence,
+            language: defaultLanguage,
+            prompt: nil,
+            allowEmptyText: true,
+            timeoutInterval: clampedTimeout
+        )
+    }
+
+    private func sendTranscription(
+        pcm16k: Data,
+        language: String,
+        prompt: String?,
+        allowEmptyText: Bool,
+        timeoutInterval: TimeInterval = 30
+    ) async throws -> String {
         try Task.checkCancellation()
         if let policy {
             try endpoint.validate(against: policy, allowLAN: allowLAN)
@@ -433,7 +462,7 @@ public struct OpenAICompatibleASR: LocalASRProvider, Sendable {
             wavData: wav
         )
 
-        var request = URLRequest(url: endpoint.transcriptionsURL, timeoutInterval: 30)
+        var request = URLRequest(url: endpoint.transcriptionsURL, timeoutInterval: timeoutInterval)
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         if !key.isEmpty {
@@ -552,6 +581,165 @@ public protocol LocalTTSProvider: Sendable {
     /// Streams 24 kHz mono signed 16-bit little-endian PCM chunks ready for `StreamFrame.audioDown` / `VoiceEngine`.
     func synthesize(_ text: String) -> AsyncThrowingStream<Data, Error>
     func probe() async throws -> String
+    /// Stable namespace isolating cached 24 kHz PCM by endpoint, model, voice, and speed.
+    var ttsCacheNamespace: String { get }
+}
+
+public extension LocalTTSProvider {
+    var ttsCacheNamespace: String {
+        String(reflecting: Self.self)
+    }
+}
+
+/// Thread-safe in-memory LRU cache for short 24 kHz mono Int16 PCM phrases (e.g. Ack-First fillers & crisp replies).
+///
+/// Keyed by `(cacheNamespace, trimmedText)` so switching endpoint, model, voice, or speed never serves stale audio.
+/// Bounded by both entry count (`maxEntries`, default 64) and total PCM byte size (`maxTotalBytes`, default 16 MiB),
+/// and restricted to short phrases (`text.count <= maxTextLength`, default 28).
+public final class LocalTTSAudioCache: @unchecked Sendable {
+    public struct Key: Hashable, Sendable {
+        public let cacheNamespace: String
+        public let text: String
+
+        public init(cacheNamespace: String, text: String) {
+            self.cacheNamespace = cacheNamespace
+            self.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    public static let defaultMaxEntries = 64
+    public static let defaultMaxTotalBytes = 16 * 1024 * 1024 // 16 MiB
+    public static let defaultMaxTextLength = 28
+
+    public static func makeNamespace(
+        endpoint: String,
+        model: String,
+        voice: String,
+        speed: Double
+    ) -> String {
+        let normalizedSpeed = String(format: "%.2f", speed.isFinite ? speed : 1.0)
+        return "\(endpoint)|\(model)|\(voice)|\(normalizedSpeed)"
+    }
+
+    public let maxEntries: Int
+    public let maxTotalBytes: Int
+    public let maxTextLength: Int
+
+    private let lock = NSLock()
+    private var storage = [Key: Data]()
+    /// Ordered oldest (LRU, index 0) -> newest (MRU, last).
+    private var lruOrder = [Key]()
+    private var currentBytes = 0
+
+    public init(
+        maxEntries: Int = defaultMaxEntries,
+        maxTotalBytes: Int = defaultMaxTotalBytes,
+        maxTextLength: Int = defaultMaxTextLength
+    ) {
+        self.maxEntries = max(1, maxEntries)
+        self.maxTotalBytes = max(2, maxTotalBytes)
+        self.maxTextLength = max(1, maxTextLength)
+    }
+
+    public var count: Int {
+        lock.withLock { storage.count }
+    }
+
+    public var totalBytes: Int {
+        lock.withLock { currentBytes }
+    }
+
+    public func canCache(text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed.count <= maxTextLength
+    }
+
+    public func contains(namespace: String, text: String) -> Bool {
+        let key = Key(cacheNamespace: namespace, text: text)
+        guard !key.text.isEmpty else { return false }
+        return lock.withLock { storage[key] != nil }
+    }
+
+    /// Looks up cached 24 kHz PCM for `(namespace, text)` and promotes the entry to MRU on hit.
+    public func get(namespace: String, text: String) -> Data? {
+        let key = Key(cacheNamespace: namespace, text: text)
+        guard !key.text.isEmpty else { return nil }
+        return lock.withLock {
+            guard let pcm = storage[key] else { return nil }
+            if let idx = lruOrder.firstIndex(of: key) {
+                lruOrder.remove(at: idx)
+            }
+            lruOrder.append(key)
+            return pcm
+        }
+    }
+
+    /// Inserts or replaces a short-phrase 24 kHz PCM entry and evicts LRU entries to respect
+    /// both `maxEntries` and `maxTotalBytes`.
+    public func set(namespace: String, text: String, pcm24k: Data) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= maxTextLength,
+              !pcm24k.isEmpty,
+              pcm24k.count.isMultiple(of: 2),
+              pcm24k.count <= maxTotalBytes else {
+            return
+        }
+        let key = Key(cacheNamespace: namespace, text: trimmed)
+        lock.withLock {
+            if let existing = storage[key] {
+                currentBytes -= existing.count
+                if let idx = lruOrder.firstIndex(of: key) {
+                    lruOrder.remove(at: idx)
+                }
+            }
+            storage[key] = pcm24k
+            lruOrder.append(key)
+            currentBytes += pcm24k.count
+
+            while (storage.count > maxEntries || currentBytes > maxTotalBytes), !lruOrder.isEmpty {
+                let oldest = lruOrder.removeFirst()
+                if let removed = storage.removeValue(forKey: oldest) {
+                    currentBytes -= removed.count
+                }
+            }
+        }
+    }
+
+    public func removeAll() {
+        lock.withLock {
+            storage.removeAll(keepingCapacity: false)
+            lruOrder.removeAll(keepingCapacity: false)
+            currentBytes = 0
+        }
+    }
+
+    /// Returns a 0 ms streaming `AsyncThrowingStream` of 40 ms 24 kHz PCM frames on cache hit,
+    /// checking cancellation before every yielded frame so barge-in stops with 0 residual bytes.
+    public func cachedStream(
+        namespace: String,
+        text: String,
+        frameBytes: Int = LocalAudioCodec.defaultTTSFrameBytes
+    ) -> AsyncThrowingStream<Data, Error>? {
+        guard let pcm = get(namespace: namespace, text: text) else { return nil }
+        let slices = LocalAudioCodec.chunkPCM24k(pcm, frameBytes: frameBytes)
+        guard !slices.isEmpty else { return nil }
+        return AsyncThrowingStream { continuation in
+            let feeder = Task {
+                for slice in slices {
+                    if Task.isCancelled {
+                        continuation.finish(throwing: CancellationError())
+                        return
+                    }
+                    continuation.yield(slice)
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                feeder.cancel()
+            }
+        }
+    }
 }
 
 /// Adapter for OpenAI-compatible `/v1/audio/speech` services
@@ -577,6 +765,15 @@ public struct OpenAICompatibleTTS: LocalTTSProvider, Sendable {
     private let policy: DataPolicy?
     private let allowLAN: Bool
     private let streamTransport: StreamTransport?
+
+    public var ttsCacheNamespace: String {
+        LocalTTSAudioCache.makeNamespace(
+            endpoint: endpoint.baseURL.absoluteString,
+            model: model,
+            voice: voice,
+            speed: speed
+        )
+    }
 
     public init(
         endpoint: SpeechServiceEndpoint,

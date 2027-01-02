@@ -15,6 +15,15 @@ struct AppleSystemTTSProvider: LocalTTSProvider, Sendable {
         self.rate = rate
     }
 
+    var ttsCacheNamespace: String {
+        LocalTTSAudioCache.makeNamespace(
+            endpoint: "apple://system",
+            model: "avspeech",
+            voice: language,
+            speed: Double(rate)
+        )
+    }
+
     /// AVFoundation holds its delegate weakly. The stream retains this bridge
     /// until termination; the writer and timer must not retain it in turn.
     final class SynthesisState: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
@@ -271,6 +280,21 @@ final class LocalVoicePipeline {
     /// Maximum inbound audio buffer: 30 s @ 24 kHz mono Int16 LE (48,000 bytes/s).
     static let maxInboundPCM24kBytes = 30 * 48_000
 
+    /// Detects test runner execution so background prewarm network calls stay opt-in / mock-controlled in unit tests
+    /// while remaining enabled automatically in the real macOS app.
+    nonisolated static let isRunningTests: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        if env["XCTestConfigurationFilePath"] != nil || env["SWIFT_TESTING_ENABLED"] != nil {
+            return true
+        }
+        if ProcessInfo.processInfo.arguments.contains(where: {
+            $0.contains("swiftpm-testing-helper") || $0.contains("xctest")
+        }) {
+            return true
+        }
+        return NSClassFromString("XCTestCase") != nil
+    }()
+
     private static let latencyLogger = Logger(subsystem: "local.homejarvis", category: "voice-latency")
 
     struct TurnMetrics: Equatable, Sendable {
@@ -284,6 +308,7 @@ final class LocalVoicePipeline {
         let e2eMs: Int
         let canceled: Bool
         let ackSpoken: Bool
+        let ttsCacheHit: Bool
 
         init(
             path: String,
@@ -295,7 +320,8 @@ final class LocalVoicePipeline {
             ttsTotalMs: Int,
             e2eMs: Int,
             canceled: Bool,
-            ackSpoken: Bool = false
+            ackSpoken: Bool = false,
+            ttsCacheHit: Bool = false
         ) {
             self.path = path
             self.asrMs = asrMs
@@ -307,12 +333,18 @@ final class LocalVoicePipeline {
             self.e2eMs = e2eMs
             self.canceled = canceled
             self.ackSpoken = ackSpoken
+            self.ttsCacheHit = ttsCacheHit
         }
     }
 
     private(set) var lastTurnMetrics: TurnMetrics?
     let ackPolicy = AckFirstVoicePolicy()
+    let ttsCache: LocalTTSAudioCache
     var ackDelayMs: Int = AckFirstVoicePolicy.defaultDelayMs
+    /// Controls automatic background prewarming (Ack TTS pre-synthesis + Whisper startTalk anti-swap prewarm).
+    /// Defaults to `true` in production and `false` under unit tests unless explicitly enabled by the test.
+    var autoBackgroundPrewarmEnabled: Bool = !LocalVoicePipeline.isRunningTests
+    var asrPrewarmDebounceSeconds: TimeInterval = 90
 
     private weak var controller: Controller?
 
@@ -336,6 +368,11 @@ final class LocalVoicePipeline {
     private var activeAckTask: Task<Void, Never>?
     private var activeTTSTask: Task<Void, Error>?
     private var activeClauseContinuation: AsyncStream<String>.Continuation?
+
+    // Background prewarm tasks (strictly non-blocking, DataPolicy-gated, debounced)
+    private var ackPrewarmTask: Task<Void, Never>?
+    private var asrPrewarmTask: Task<Void, Never>?
+    private var lastASRActiveAt: ContinuousClock.Instant?
 
     // Streaming Apple on-device Mandarin ASR state
     private var appleASRContinuation: AsyncThrowingStream<Data, Error>.Continuation?
@@ -382,10 +419,12 @@ final class LocalVoicePipeline {
 
     init(
         controller: Controller,
-        appleTTS: any LocalTTSProvider = AppleSystemTTSProvider()
+        appleTTS: any LocalTTSProvider = AppleSystemTTSProvider(),
+        ttsCache: LocalTTSAudioCache = LocalTTSAudioCache()
     ) {
         self.controller = controller
         self.appleTTS = appleTTS
+        self.ttsCache = ttsCache
     }
 
     func configure(
@@ -406,10 +445,114 @@ final class LocalVoicePipeline {
         self.externalTTS = externalTTS
         self.ttsEndpoint = ttsEndpoint ?? (externalTTS as? OpenAICompatibleTTS)?.endpoint
         self.ttsConfigError = ttsError
+
+        if autoBackgroundPrewarmEnabled, ttsMode == .externalOpenAICompatible, externalTTS != nil, ttsError == nil {
+            scheduleAckPrewarmIfNeeded()
+        }
     }
 
     func setAppleTTSFallback(_ provider: any LocalTTSProvider) {
         self.appleTTS = provider
+    }
+
+    /// Invoked when an iPhone connects over the persistent local voice link.
+    func onPhoneConnected() {
+        guard autoBackgroundPrewarmEnabled else { return }
+        if ttsMode == .externalOpenAICompatible, externalTTS != nil, ttsConfigError == nil {
+            scheduleAckPrewarmIfNeeded()
+        }
+    }
+
+    /// Returns the stable cache namespace isolating 24 kHz PCM by endpoint, model, voice, and speed.
+    func cacheNamespace(for provider: any LocalTTSProvider) -> String {
+        if let openAI = provider as? OpenAICompatibleTTS {
+            return openAI.ttsCacheNamespace
+        }
+        if ttsMode == .externalOpenAICompatible, let ep = ttsEndpoint {
+            return "\(ep.baseURL.absoluteString)|\(provider.ttsCacheNamespace)"
+        }
+        return provider.ttsCacheNamespace
+    }
+
+    /// Schedules background serial pre-synthesis of the 3–4 core Ack-First phrases into `ttsCache`.
+    func scheduleAckPrewarmIfNeeded() {
+        guard ackPrewarmTask == nil else { return }
+        ackPrewarmTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.ackPrewarmTask = nil }
+            await self.prewarmAckPhrases()
+        }
+    }
+
+    /// Serially synthesizes the core Ack-First short phrases into `ttsCache` while strictly obeying `DataPolicy`.
+    /// Silently skips any phrase already cached or if a real voice turn becomes active.
+    @discardableResult
+    func prewarmAckPhrases(phrases: [String] = AckFirstVoicePolicy.corePrewarmPhrases) async -> Int {
+        guard let controller else { return 0 }
+        let ttsProvider: any LocalTTSProvider
+        do {
+            ttsProvider = try resolveAndValidateTTS(controller: controller)
+        } catch {
+            return 0
+        }
+        let namespace = cacheNamespace(for: ttsProvider)
+        var newlyCached = 0
+        for phrase in phrases {
+            guard !Task.isCancelled, !isActive else { break }
+            let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard ttsCache.canCache(text: trimmed), !ttsCache.contains(namespace: namespace, text: trimmed) else {
+                continue
+            }
+            var pcm = Data()
+            do {
+                for try await chunk in ttsProvider.synthesize(trimmed) {
+                    if Task.isCancelled || isActive { break }
+                    guard !chunk.isEmpty else { continue }
+                    if pcm.count + chunk.count > ttsCache.maxTotalBytes {
+                        pcm.removeAll()
+                        break
+                    }
+                    pcm.append(chunk)
+                }
+            } catch {
+                // Best-effort prewarm: never surface errors or retry aggressively.
+                break
+            }
+            if !Task.isCancelled, !isActive, !pcm.isEmpty, pcm.count.isMultiple(of: 2) {
+                ttsCache.set(namespace: namespace, text: trimmed, pcm24k: pcm)
+                newlyCached += 1
+            }
+        }
+        return newlyCached
+    }
+
+    /// Best-effort lightweight ASR prewarm triggered during `startTalk` (debounced by `asrPrewarmDebounceSeconds`)
+    /// so macOS pages swapped-out whisper-server weights back into RAM while the user is speaking.
+    /// Strictly enforces `DataPolicy`, hard <= 1.2s timeout, and never blocks audio capture or barge-in.
+    @discardableResult
+    func triggerASRPrewarmIfNeeded(force: Bool = false) -> Bool {
+        guard asrMode == .externalOpenAICompatible,
+              asrConfigError == nil,
+              let asr = externalASR,
+              let controller else {
+            return false
+        }
+        if !force, let last = lastASRActiveAt,
+           last.duration(to: .now) < .seconds(asrPrewarmDebounceSeconds) {
+            return false
+        }
+        if let endpoint = asrEndpoint ?? (asr as? OpenAICompatibleASR)?.endpoint {
+            guard (try? controller.dataPolicy.validateSpeechEndpoint(endpoint, allowLAN: controller.allowLAN)) != nil else {
+                return false
+            }
+        }
+        lastASRActiveAt = .now
+        asrPrewarmTask?.cancel()
+        asrPrewarmTask = Task { @MainActor [weak self] in
+            await asr.prewarm(timeoutSeconds: 1.2)
+            self?.asrPrewarmTask = nil
+        }
+        return true
     }
 
     private var announcementGeneration: UInt64 = 0
@@ -496,6 +639,8 @@ final class LocalVoicePipeline {
 
         if asrMode == .appleOnDevice, externalASR == nil {
             startAppleStreamingASR(turnID: turnID, token: token, link: link)
+        } else if autoBackgroundPrewarmEnabled, asrMode == .externalOpenAICompatible {
+            _ = triggerASRPrewarmIfNeeded()
         }
     }
 
@@ -560,6 +705,10 @@ final class LocalVoicePipeline {
 
     func stopAll() {
         turnGeneration &+= 1
+        ackPrewarmTask?.cancel()
+        ackPrewarmTask = nil
+        asrPrewarmTask?.cancel()
+        asrPrewarmTask = nil
         cancelActiveWork(notifyController: false, finishActiveTurnAsInterrupted: false)
     }
 
@@ -632,6 +781,7 @@ final class LocalVoicePipeline {
         var ttsTotalMs = 0
         var canceled = false
         var ackSpoken = false
+        var ttsCacheHit = false
         var recognizedTranscript: String?
         var auditAnswer = ""
         var auditActions = [String]()
@@ -649,11 +799,12 @@ final class LocalVoicePipeline {
                 ttsTotalMs: ttsTotalMs,
                 e2eMs: e2eMs,
                 canceled: canceled,
-                ackSpoken: ackSpoken
+                ackSpoken: ackSpoken,
+                ttsCacheHit: ttsCacheHit
             )
             lastTurnMetrics = metrics
-            Self.latencyLogger.info(
-                "voice_turn path=\(metrics.path, privacy: .public) ack=\(metrics.ackSpoken) asr_ms=\(metrics.asrMs) plan_ms=\(metrics.planMs) llm_ttft_ms=\(metrics.llmTTFTMs) first_audio_ms=\(metrics.firstAudioMs) tts_ttfb_ms=\(metrics.ttsTTFBMs) tts_total_ms=\(metrics.ttsTotalMs) e2e_ms=\(metrics.e2eMs) canceled=\(metrics.canceled)"
+            Self.latencyLogger.notice(
+                "voice_turn path=\(metrics.path, privacy: .public) ack=\(metrics.ackSpoken) asr_ms=\(metrics.asrMs) plan_ms=\(metrics.planMs) llm_ttft_ms=\(metrics.llmTTFTMs) first_audio_ms=\(metrics.firstAudioMs) tts_ttfb_ms=\(metrics.ttsTTFBMs) tts_total_ms=\(metrics.ttsTotalMs) e2e_ms=\(metrics.e2eMs) canceled=\(metrics.canceled) tts_cache_hit=\(metrics.ttsCacheHit)"
             )
             if let controller, !controller.visionAuditRecordedThisTurn {
                 let route: AuditRoute = path == "fast" ? .fastPath : controller.lastTurnRoute
@@ -718,6 +869,43 @@ final class LocalVoicePipeline {
             }
         }
 
+        func streamSegmentWithCache(
+            _ segment: String,
+            provider: any LocalTTSProvider,
+            ttsStart: ContinuousClock.Instant
+        ) async throws {
+            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let namespace = cacheNamespace(for: provider)
+            if let cachedPCM = ttsCache.get(namespace: namespace, text: trimmed) {
+                ttsCacheHit = true
+                let slices = LocalAudioCodec.chunkPCM24k(cachedPCM, frameBytes: LocalAudioCodec.defaultTTSFrameBytes)
+                for slice in slices {
+                    try sendPCMChunk(slice, ttsStart: ttsStart)
+                }
+                return
+            }
+
+            let shouldCache = ttsCache.canCache(text: trimmed)
+            var assembled = Data()
+            var exceededCap = false
+            for try await chunk in provider.synthesize(trimmed) {
+                try sendPCMChunk(chunk, ttsStart: ttsStart)
+                if shouldCache && !exceededCap && !chunk.isEmpty {
+                    if assembled.count + chunk.count <= ttsCache.maxTotalBytes {
+                        assembled.append(chunk)
+                    } else {
+                        exceededCap = true
+                        assembled.removeAll(keepingCapacity: false)
+                    }
+                }
+            }
+            try checkActive(token: token)
+            if shouldCache && !exceededCap && !assembled.isEmpty && assembled.count.isMultiple(of: 2) {
+                ttsCache.set(namespace: namespace, text: trimmed, pcm24k: assembled)
+            }
+        }
+
         do {
             try checkActive(token: token)
             guard let controller else { return }
@@ -774,9 +962,7 @@ final class LocalVoicePipeline {
                             streamingTTSStart = .now
                         }
                         let start = streamingTTSStart ?? .now
-                        for try await chunk in ttsProvider.synthesize(clause) {
-                            try sendPCMChunk(chunk, ttsStart: start)
-                        }
+                        try await streamSegmentWithCache(clause, provider: ttsProvider, ttsStart: start)
                     }
                     guard let self else { throw CancellationError() }
                     try self.checkActive(token: token)
@@ -787,29 +973,50 @@ final class LocalVoicePipeline {
                 ttsConsumerTask = nil
             }
 
-            // Ack-First Async Voice:
-            // Skip immediate acknowledgement for 0ms fast-path turns (media/read-only status/veto)
-            // or whenever the LLM produces its first response within `ackDelayMs` (default 350 ms).
-            // Otherwise, speak one ultra-short, non-committal, non-repeating ack phrase via the same FIFO TTS queue
-            // while LLM + tool execution + HA verification proceed concurrently in the background.
+            // Ack-First Zero-GPU-Contention Voice:
+            // Skip immediate acknowledgement for 0ms fast-path turns (media/read-only status/strict home control/app open/veto)
+            // or whenever the LLM responds within `ackDelayMs` (default 500 ms).
+            // When triggered during a slow LLM turn, ONLY speak a cached Ack phrase from `LocalTTSAudioCache` (0ms, 0 HTTP,
+            // 0 MPS GPU contention with Ollama). If uncached, skip Ack instead of competing with Ollama for GPU memory.
             let activeBindings = controller.effectiveHomeBindings
             let isLikelyFastPath: Bool = {
                 if Controller.veto(transcript) { return true }
+                let normalized = SpokenChineseNormalizer.normalize(transcript)
                 if let fastTargets = try? HomeTargets(
-                    transcript,
+                    normalized,
                     bindings: activeBindings,
                     rooms: controller.rooms,
                     catalog: controller.catalog,
                     roomAliases: controller.roomAliases
                 ) {
-                    return CompatibleFastPath.match(transcript, targets: fastTargets, bindings: activeBindings) != nil
+                    if CompatibleFastPath.match(
+                        normalized,
+                        targets: fastTargets,
+                        bindings: activeBindings,
+                        rooms: controller.rooms,
+                        catalog: controller.catalog,
+                        roomAliases: controller.roomAliases
+                    ) != nil {
+                        return true
+                    }
+                    if CompatibleFastPath.matchStrictPreLLMHomeControl(
+                        transcript,
+                        targets: fastTargets,
+                        bindings: activeBindings,
+                        rooms: controller.rooms,
+                        catalog: controller.catalog,
+                        roomAliases: controller.roomAliases
+                    ) != nil {
+                        return true
+                    }
                 }
-                return false
+                return CompatibleFastPath.matchStrictPreLLMMacOpenApp(transcript, bindings: activeBindings) != nil
             }()
 
-            if !isLikelyFastPath, prefetchedTTS != nil, ackDelayMs >= 0 {
+            if !isLikelyFastPath, let ttsProvider = prefetchedTTS, ackDelayMs >= 0 {
                 let delayMs = ackDelayMs
                 let ackCategory = AckFirstVoicePolicy.classify(transcript, bindings: activeBindings)
+                let ttsNamespace = cacheNamespace(for: ttsProvider)
                 activeAckTask = Task { @MainActor [weak self] in
                     if delayMs > 0 {
                         try? await Task.sleep(for: .milliseconds(delayMs))
@@ -819,7 +1026,12 @@ final class LocalVoicePipeline {
                           !Task.isCancelled,
                           !ackState.streamedAnyText,
                           !ackState.planningFinished else { return }
-                    let phrase = self.ackPolicy.nextPhrase(for: ackCategory)
+                    guard let phrase = self.ackPolicy.nextCachedPhrase(for: ackCategory, isCached: { candidate in
+                        self.ttsCache.contains(namespace: ttsNamespace, text: candidate)
+                    }) else {
+                        // Zero GPU contention rule: never fire an uncached Kokoro HTTP call while Ollama is running.
+                        return
+                    }
                     ackState.ackSpoken = true
                     ackSpoken = true
                     controller.recordRealtimeStatus(id: turnID, label: phrase, activity: .acting, completed: false)
@@ -903,9 +1115,7 @@ final class LocalVoicePipeline {
                     let ttsStart = ContinuousClock.now
                     for segment in Self.splitTTSSentences(answerText) {
                         try checkActive(token: token)
-                        for try await chunk in ttsProvider.synthesize(segment) {
-                            try sendPCMChunk(chunk, ttsStart: ttsStart)
-                        }
+                        try await streamSegmentWithCache(segment, provider: ttsProvider, ttsStart: ttsStart)
                     }
                     ttsTotalMs = Self.elapsedMs(since: ttsStart)
                     try checkActive(token: token)
@@ -947,9 +1157,7 @@ final class LocalVoicePipeline {
                     let segments = Self.splitTTSSentences(answerText)
                     for segment in segments {
                         try checkActive(token: token)
-                        for try await chunk in ttsProvider.synthesize(segment) {
-                            try sendPCMChunk(chunk, ttsStart: ttsStart)
-                        }
+                        try await streamSegmentWithCache(segment, provider: ttsProvider, ttsStart: ttsStart)
                     }
                     ttsTotalMs = Self.elapsedMs(since: ttsStart)
                     try checkActive(token: token)
@@ -1091,7 +1299,9 @@ final class LocalVoicePipeline {
                 throw Problem.message("没有收到有效语音，请按住后再说话")
             }
             let promptHint = Self.buildASRPromptHint(controller: controller)
-            return try await asr.transcribe(pcm16k: pcm16k, language: LocalSpeechSettings.defaultASRLanguage, prompt: promptHint)
+            let result = try await asr.transcribe(pcm16k: pcm16k, language: LocalSpeechSettings.defaultASRLanguage, prompt: promptHint)
+            lastASRActiveAt = .now
+            return result
 
         case .appleOnDevice:
             if let injected = externalASR {
@@ -1138,21 +1348,50 @@ final class LocalVoicePipeline {
         }
     }
 
-    /// Builds a concise Simplified-Chinese hint for whisper-server `/v1/audio/transcriptions`
-    /// to prevent Traditional Chinese or homophone slips on household device names.
+    /// Builds a concise Simplified-Chinese hint (<= 200 chars) for whisper-server `/v1/audio/transcriptions`
+    /// combining effective home bindings (manual + HA auto-discovered), room aliases, built-in room names,
+    /// high-frequency lighting verbs, and common screen-inspection / Mac app vocabulary.
     static func buildASRPromptHint(controller: Controller) -> String {
-        var terms = [String]()
-        for binding in controller.bindings.prefix(16) {
-            let clean = binding.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty, !terms.contains(clean) {
-                terms.append(clean)
+        let prefix = "简体中文："
+        let maxTotalChars = 200
+        let builtInRooms = ["卧室", "小房间", "衣帽间", "客厅", "厨房", "过道"]
+        let controlVerbs = ["全关了", "都关掉", "打开", "调亮", "调暗", "暂停"]
+        let appAndScreenWords = ["浏览器", "Chrome", "Safari", "Orca", "腾讯视频", "Infuse", "屏幕"]
+
+        var fixedTerms = [String]()
+        var seenFixed = Set<String>()
+        for term in builtInRooms + controlVerbs + appAndScreenWords {
+            if seenFixed.insert(term).inserted {
+                fixedTerms.append(term)
             }
         }
-        for common in ["客厅灯", "厨房灯", "过道灯", "暂停电影", "继续播放"] where !terms.contains(common) {
-            terms.append(common)
+        let fixedJoined = fixedTerms.joined(separator: "、")
+        let reservedForFixed = fixedJoined.count + 1 // +1 for separator "、"
+
+        var dynamicTerms = [String]()
+        var seenDynamic = Set<String>()
+        var dynamicChars = 0
+        let dynamicBudget = max(0, maxTotalChars - prefix.count - reservedForFixed)
+
+        func tryAddDynamic(_ raw: String) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, !seenFixed.contains(clean), seenDynamic.insert(clean).inserted else { return }
+            let addedCost = dynamicTerms.isEmpty ? clean.count : (clean.count + 1)
+            guard dynamicChars + addedCost <= dynamicBudget else { return }
+            dynamicTerms.append(clean)
+            dynamicChars += addedCost
         }
-        let raw = "简体中文：" + terms.joined(separator: "、")
-        return String(raw.prefix(200))
+
+        for room in controller.roomAliases.keys.sorted() {
+            tryAddDynamic(room)
+        }
+        for binding in controller.effectiveHomeBindings {
+            tryAddDynamic(binding.name)
+        }
+
+        let allTerms = dynamicTerms + fixedTerms
+        let raw = prefix + allTerms.joined(separator: "、")
+        return raw.count <= maxTotalChars ? raw : String(raw.prefix(maxTotalChars))
     }
 
     // MARK: - Helpers

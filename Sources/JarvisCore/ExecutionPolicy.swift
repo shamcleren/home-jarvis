@@ -336,14 +336,22 @@ public enum ExecutionPolicy {
     }
 
     private static func extractExclusionSubject(from compact: String) -> String? {
-        let pattern = #"^(?:除了?|除掉)(.+?)(?:以外|之外|外)?(?:的)?(?:所有|全部|其他|其余|剩下|其余的|其他的)?(?:的)?(?:灯具|灯|开关|设备)$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: compact, range: NSRange(compact.startIndex..<compact.endIndex, in: compact)),
-              let range = Range(match.range(at: 1), in: compact) else {
-            return nil
+        let patterns = [
+            #"^(?:除了?|除掉)(.+?)(?:以外|之外|外)?(?:的)?(?:所有|全部|其他|其余|剩下|其余的|其他的)?(?:的)?(?:灯具|灯|开关|设备)$"#,
+            #"^(?:除了?|除掉)(.+?)(?:以外|之外|外)(?:的)?(?:所有|全部|其他|其余|剩下|其余的|其他的)?$"#
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: compact, range: NSRange(compact.startIndex..<compact.endIndex, in: compact)),
+                  let range = Range(match.range(at: 1), in: compact) else {
+                continue
+            }
+            let subject = String(compact[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !subject.isEmpty {
+                return subject
+            }
         }
-        let subject = String(compact[range]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return subject.isEmpty ? nil : subject
+        return nil
     }
 
     private static func aggregateRoomFixtures(
@@ -361,18 +369,21 @@ public enum ExecutionPolicy {
             "房间", "房间灯", "房间的灯", "房间里的灯", "房间里面的灯", "房间所有灯", "房间全部灯", "房间开关"
         ]
         let dressingAliases: Set<String> = [
-            "小房间", "小房间灯", "小房间的灯", "小房间里的灯", "小房间所有灯", "小房间全部灯",
-            "衣帽间", "衣帽间灯", "衣帽间的灯", "衣帽间里的灯", "衣帽间所有灯", "衣帽间全部灯", "衣帽间主灯"
+            "小房间", "小房间灯", "小房间的灯", "小房间里的灯", "小房间里面的灯", "小房间所有灯", "小房间全部灯",
+            "衣帽间", "衣帽间灯", "衣帽间的灯", "衣帽间里的灯", "衣帽间里面的灯", "衣帽间所有灯", "衣帽间全部灯", "衣帽间主灯"
         ]
 
         var matchedEntities = Set<String>()
 
         func includeCustomAliases(for roomKey: String) {
             let canonical = RoomAliasStore.canonicalRoomKey(roomKey)
-            guard !canonical.isEmpty, let aliasNames = roomAliases[canonical], !aliasNames.isEmpty else { return }
-            let nameSet = Set(aliasNames)
-            for item in fixtures where nameSet.contains(item.name) {
-                matchedEntities.insert(item.entity)
+            let lookupKeys = Set([roomKey, canonical].filter { !$0.isEmpty })
+            for key in lookupKeys {
+                guard let aliasNames = roomAliases[key], !aliasNames.isEmpty else { continue }
+                let nameSet = Set(aliasNames)
+                for item in fixtures where nameSet.contains(item.name) {
+                    matchedEntities.insert(item.entity)
+                }
             }
         }
 
@@ -427,6 +438,7 @@ public enum ExecutionPolicy {
                 includeSiblingSwitchCircuits(for: anchor)
             }
             includeCustomAliases(for: "衣帽间")
+            includeCustomAliases(for: "小房间")
             includeCatalogArea(matching: dressingRoomKeywords)
             for item in fixtures {
                 let name = item.name.filter { !$0.isWhitespace }

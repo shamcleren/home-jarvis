@@ -208,6 +208,63 @@ extension CompatibleBrain: TextPlanner {
         )
     }
 
+    /// Sends a lightweight 1-token prewarm request whose `system` prompt and `tools` schema are
+    /// 100% byte-identical to `plan(...)` / `planStreaming(...)`, forcing local Ollama / llama-server
+    /// to load the model and materialize the KV cache prefix before the user speaks.
+    /// Never writes to conversation history, never parses or executes tool calls, and enforces `DataPolicy`.
+    public func prewarmKVPrefix(
+        fixtures: [String]?,
+        persona: AssistantPersona = .default,
+        memoryContext: String = ""
+    ) async throws {
+        try Task.checkCancellation()
+        let allowedFixtures = try Self.normalizedFixtures(fixtures)
+        let body = try buildPrewarmRequestBody(
+            fixtures: allowedFixtures,
+            persona: persona,
+            memoryContext: memoryContext
+        )
+        _ = try await postChat(body)
+    }
+
+    /// Builds the exact JSON request payload used by `prewarmKVPrefix(...)` with byte-identical
+    /// `system` message and `tools` array as `plan(...)` (`reasoning_effort: "none"`, `max_tokens: 1`).
+    public func buildPrewarmRequestBody(
+        fixtures: [String]?,
+        persona: AssistantPersona = .default,
+        memoryContext: String = ""
+    ) throws -> Data {
+        let allowedFixtures = try Self.normalizedFixtures(fixtures)
+        let (systemPrompt, tools) = Self.buildStableSystemAndTools(
+            fixtures: allowedFixtures,
+            persona: persona,
+            memoryContext: memoryContext,
+            allowTools: true
+        )
+        var payload: [String: Any] = [
+            "model": model,
+            "stream": false,
+            "temperature": 0.0,
+            "max_tokens": 1,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": "ok"]
+            ]
+        ]
+        if shouldSuppressReasoningEffort {
+            payload["reasoning_effort"] = "none"
+        }
+        if let tools {
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        }
+        do {
+            return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        } catch {
+            throw Problem.message("刚才没能准备好预热模型的请求，请稍后再试。")
+        }
+    }
+
     /// Verify basic Chinese chat connectivity using a synthetic request with no real context or tools.
     public func probe() async throws -> String {
         try Task.checkCancellation()
@@ -587,6 +644,183 @@ extension CompatibleBrain: TextPlanner {
         return parts.joined(separator: " | ")
     }
 
+    /// Single source of truth for the byte-stable `system` prompt and `tools` schema shared across
+    /// `prewarmKVPrefix(...)`, `plan(...)`, and `planStreaming(...)`.
+    /// Dynamic turn data (live HA snapshots, conversation history, user utterance) MUST NEVER enter here.
+    private static func buildStableSystemAndTools(
+        fixtures: [String]?,
+        persona: AssistantPersona,
+        memoryContext: String,
+        allowTools: Bool
+    ) -> (systemPrompt: String, tools: [[String: Any]]?) {
+        guard allowTools else {
+            return (Self.probeSystemPrompt, nil)
+        }
+        var sections = [persona.systemPrefix(), Self.toolSystemBasePrefix]
+        if let fixtures {
+            sections.append(Self.homeToolsSystemSuffix + "\n已绑定设备：" + Self.compactFixtureInventory(fixtures))
+        }
+        let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanMemory.isEmpty {
+            sections.append("本机记忆：\n\(cleanMemory)")
+        }
+        let systemPrompt = sections.joined(separator: "\n")
+
+        var tools: [[String: Any]] = []
+        if fixtures != nil {
+            let statusParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["names"],
+                "properties": [
+                    "names": [
+                        "type": "array",
+                        "maxItems": Self.maxQueryTargets,
+                        "items": ["type": "string"]
+                    ]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.statusToolName,
+                    "description": "查状态",
+                    "parameters": statusParameters
+                ]
+            ])
+
+            let homeControlParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": [
+                    "action": ["type": "string", "enum": Self.homeControlActionNames],
+                    "target": ["type": "string"],
+                    "targets": ["type": "array", "items": ["type": "string"]],
+                    "brightness": ["type": "integer"]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.homeControlToolName,
+                    "description": "控灯/场景",
+                    "parameters": homeControlParameters
+                ]
+            ])
+        }
+        let mediaParameters: [String: Any] = [
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["action"],
+            "properties": [
+                "action": [
+                    "type": "string",
+                    "enum": Self.mediaActionNames,
+                    "description": "pause=暂停播放/暂停电影,play=继续播放/播放"
+                ],
+                "value": ["type": "integer"]
+            ]
+        ]
+        tools.append([
+            "type": "function",
+            "function": [
+                "name": Self.mediaToolName,
+                "description": "媒体/音量",
+                "parameters": mediaParameters
+            ]
+        ])
+        let memoryParameters: [String: Any] = [
+            "type": "object",
+            "required": ["action"],
+            "properties": [
+                "action": ["type": "string", "enum": Self.memoryActionNames],
+                "content": ["type": "string"],
+                "query": ["type": "string"],
+                "scope": ["type": "string"]
+            ]
+        ]
+        tools.append([
+            "type": "function",
+            "function": [
+                "name": Self.memoryToolName,
+                "description": "记忆",
+                "parameters": memoryParameters
+            ]
+        ])
+        let macControlParameters: [String: Any] = [
+            "type": "object",
+            "required": ["action"],
+            "properties": [
+                "action": ["type": "string", "enum": Self.macControlActionNames],
+                "app": ["type": "string"]
+            ]
+        ]
+        tools.append([
+            "type": "function",
+            "function": [
+                "name": Self.macControlToolName,
+                "description": "Mac/应用",
+                "parameters": macControlParameters
+            ]
+        ])
+        let librarySearchParameters: [String: Any] = [
+            "type": "object",
+            "required": ["query"],
+            "properties": [
+                "query": ["type": "string"],
+                "category": ["type": "string", "enum": Self.libraryCategoryNames]
+            ]
+        ]
+        tools.append([
+            "type": "function",
+            "function": [
+                "name": Self.librarySearchToolName,
+                "description": "搜影音文档",
+                "parameters": librarySearchParameters
+            ]
+        ])
+        let familyUtilityParameters: [String: Any] = [
+            "type": "object",
+            "required": ["action"],
+            "properties": [
+                "action": ["type": "string", "enum": Self.familyUtilityActionNames],
+                "label": ["type": "string"],
+                "duration_seconds": ["type": "integer"],
+                "list_name": ["type": "string"]
+            ]
+        ]
+        tools.append([
+            "type": "function",
+            "function": [
+                "name": Self.familyUtilityToolName,
+                "description": "定时/清单/情景",
+                "parameters": familyUtilityParameters
+            ]
+        ])
+        let assistantConfigParameters: [String: Any] = [
+            "type": "object",
+            "required": ["action"],
+            "properties": [
+                "action": ["type": "string", "enum": Self.assistantConfigActionNames],
+                "name": ["type": "string"],
+                "value": ["type": "string"],
+                "room": ["type": "string"],
+                "enabled": ["type": "boolean"],
+                "items": ["type": "array", "items": ["type": "string"]]
+            ]
+        ]
+        tools.append([
+            "type": "function",
+            "function": [
+                "name": Self.assistantConfigToolName,
+                "description": "查/改配置",
+                "parameters": assistantConfigParameters
+            ]
+        ])
+        return (systemPrompt, tools)
+    }
+
     private func buildRequestBody(
         text: String,
         context: [String],
@@ -597,20 +831,12 @@ extension CompatibleBrain: TextPlanner {
         allowTools: Bool,
         stream: Bool = false
     ) throws -> Data {
-        let systemPrompt: String
-        if !allowTools {
-            systemPrompt = Self.probeSystemPrompt
-        } else {
-            var sections = [persona.systemPrefix(), Self.toolSystemBasePrefix]
-            if let fixtures {
-                sections.append(Self.homeToolsSystemSuffix + "\n已绑定设备：" + Self.compactFixtureInventory(fixtures))
-            }
-            let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanMemory.isEmpty {
-                sections.append("本机记忆：\n\(cleanMemory)")
-            }
-            systemPrompt = sections.joined(separator: "\n")
-        }
+        let (systemPrompt, tools) = Self.buildStableSystemAndTools(
+            fixtures: fixtures,
+            persona: persona,
+            memoryContext: memoryContext,
+            allowTools: allowTools
+        )
 
         let cleanedContext = context
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -623,19 +849,20 @@ extension CompatibleBrain: TextPlanner {
             ? String(cleanLiveState.prefix(240))
             : nil
 
+        // Dynamic live HA state is placed at the TAIL of the user message so the KV prefix stays maximal.
         var userParts = [String]()
         if !cleanedContext.isEmpty {
             let history = cleanedContext.map { "- " + $0 }.joined(separator: "\n")
             userParts.append("最近对话（供追问参考，勿重放）：\n\(history)")
         }
-        if let liveStateLine {
-            userParts.append(liveStateLine)
-        }
         let userContent: String
-        if userParts.isEmpty {
+        if userParts.isEmpty && liveStateLine == nil {
             userContent = text
         } else {
             userParts.append("当前输入：\n\(text)")
+            if let liveStateLine {
+                userParts.append(liveStateLine)
+            }
             userContent = userParts.joined(separator: "\n\n")
         }
 
@@ -653,159 +880,7 @@ extension CompatibleBrain: TextPlanner {
             payload["reasoning_effort"] = "none"
         }
 
-        if allowTools {
-            var tools: [[String: Any]] = []
-            if fixtures != nil {
-                let statusParameters: [String: Any] = [
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["names"],
-                    "properties": [
-                        "names": [
-                            "type": "array",
-                            "maxItems": Self.maxQueryTargets,
-                            "items": ["type": "string"]
-                        ]
-                    ]
-                ]
-                tools.append([
-                    "type": "function",
-                    "function": [
-                        "name": Self.statusToolName,
-                        "description": "查状态",
-                        "parameters": statusParameters
-                    ]
-                ])
-
-                let homeControlParameters: [String: Any] = [
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["action"],
-                    "properties": [
-                        "action": ["type": "string", "enum": Self.homeControlActionNames],
-                        "target": ["type": "string"],
-                        "targets": ["type": "array", "items": ["type": "string"]],
-                        "brightness": ["type": "integer"]
-                    ]
-                ]
-                tools.append([
-                    "type": "function",
-                    "function": [
-                        "name": Self.homeControlToolName,
-                        "description": "控灯/场景",
-                        "parameters": homeControlParameters
-                    ]
-                ])
-            }
-            let mediaParameters: [String: Any] = [
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["action"],
-                "properties": [
-                    "action": [
-                        "type": "string",
-                        "enum": Self.mediaActionNames,
-                        "description": "pause=暂停播放/暂停电影,play=继续播放/播放"
-                    ],
-                    "value": ["type": "integer"]
-                ]
-            ]
-            tools.append([
-                "type": "function",
-                "function": [
-                    "name": Self.mediaToolName,
-                    "description": "媒体/音量",
-                    "parameters": mediaParameters
-                ]
-            ])
-            let memoryParameters: [String: Any] = [
-                "type": "object",
-                "required": ["action"],
-                "properties": [
-                    "action": ["type": "string", "enum": Self.memoryActionNames],
-                    "content": ["type": "string"],
-                    "query": ["type": "string"],
-                    "scope": ["type": "string"]
-                ]
-            ]
-            tools.append([
-                "type": "function",
-                "function": [
-                    "name": Self.memoryToolName,
-                    "description": "记忆",
-                    "parameters": memoryParameters
-                ]
-            ])
-            let macControlParameters: [String: Any] = [
-                "type": "object",
-                "required": ["action"],
-                "properties": [
-                    "action": ["type": "string", "enum": Self.macControlActionNames],
-                    "app": ["type": "string"]
-                ]
-            ]
-            tools.append([
-                "type": "function",
-                "function": [
-                    "name": Self.macControlToolName,
-                    "description": "Mac/应用",
-                    "parameters": macControlParameters
-                ]
-            ])
-            let librarySearchParameters: [String: Any] = [
-                "type": "object",
-                "required": ["query"],
-                "properties": [
-                    "query": ["type": "string"],
-                    "category": ["type": "string", "enum": Self.libraryCategoryNames]
-                ]
-            ]
-            tools.append([
-                "type": "function",
-                "function": [
-                    "name": Self.librarySearchToolName,
-                    "description": "搜影音文档",
-                    "parameters": librarySearchParameters
-                ]
-            ])
-            let familyUtilityParameters: [String: Any] = [
-                "type": "object",
-                "required": ["action"],
-                "properties": [
-                    "action": ["type": "string", "enum": Self.familyUtilityActionNames],
-                    "label": ["type": "string"],
-                    "duration_seconds": ["type": "integer"],
-                    "list_name": ["type": "string"]
-                ]
-            ]
-            tools.append([
-                "type": "function",
-                "function": [
-                    "name": Self.familyUtilityToolName,
-                    "description": "定时/清单/情景",
-                    "parameters": familyUtilityParameters
-                ]
-            ])
-            let assistantConfigParameters: [String: Any] = [
-                "type": "object",
-                "required": ["action"],
-                "properties": [
-                    "action": ["type": "string", "enum": Self.assistantConfigActionNames],
-                    "name": ["type": "string"],
-                    "value": ["type": "string"],
-                    "room": ["type": "string"],
-                    "enabled": ["type": "boolean"],
-                    "items": ["type": "array", "items": ["type": "string"]]
-                ]
-            ]
-            tools.append([
-                "type": "function",
-                "function": [
-                    "name": Self.assistantConfigToolName,
-                    "description": "查/改配置",
-                    "parameters": assistantConfigParameters
-                ]
-            ])
+        if let tools {
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
         }
