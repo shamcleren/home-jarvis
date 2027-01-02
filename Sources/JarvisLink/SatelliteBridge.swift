@@ -89,7 +89,7 @@ public final class SatelliteSessionAdapter: @unchecked Sendable {
                 }
             }
             return .jsonEvent(frame.payload)
-        case .audioUp, .control:
+        case .audioUp, .control, .mediaDown:
             return nil
         }
     }

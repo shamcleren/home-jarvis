@@ -459,6 +459,7 @@ public struct AssistantConfigSummary: Equatable, Sendable {
     public let memberLabel: String
     public let cameraCount: Int
     public let defaultSpeakerName: String?
+    public let imageGenerationLabel: String?
 
     public init(
         dataPolicy: DataPolicy,
@@ -475,7 +476,8 @@ public struct AssistantConfigSummary: Equatable, Sendable {
         routineCount: Int,
         memberLabel: String,
         cameraCount: Int = 0,
-        defaultSpeakerName: String? = nil
+        defaultSpeakerName: String? = nil,
+        imageGenerationLabel: String? = nil
     ) {
         self.dataPolicy = dataPolicy
         self.allowLAN = allowLAN
@@ -493,6 +495,8 @@ public struct AssistantConfigSummary: Equatable, Sendable {
         self.cameraCount = max(0, cameraCount)
         let cleanSpeaker = defaultSpeakerName?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.defaultSpeakerName = (cleanSpeaker?.isEmpty == false) ? cleanSpeaker : nil
+        let cleanImage = imageGenerationLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.imageGenerationLabel = (cleanImage?.isEmpty == false) ? cleanImage : nil
     }
 
     public func formattedSummary() -> String {
@@ -539,6 +543,9 @@ public struct AssistantConfigSummary: Equatable, Sendable {
             if cameraCount > 0 { ext.append("摄像头 \(cameraCount) 台") }
             if let speaker = defaultSpeakerName { ext.append("默认播报音箱「\(speaker)」") }
             parts.append(ext.joined(separator: "；"))
+        }
+        if let imageGenerationLabel {
+            parts.append("图像生成：\(Self.redactSensitive(imageGenerationLabel))")
         }
         parts = parts.map { Self.redactSensitive($0) }
         return parts.joined(separator: "；") + "。"

@@ -1,4 +1,6 @@
 import Foundation
+import JarvisLink
+import UniformTypeIdentifiers
 
 /// Classification of indexed files in read-only NAS / local library roots.
 public enum LibraryFileCategory: String, CaseIterable, Codable, Sendable {
@@ -519,5 +521,273 @@ public struct LibrarySearchEngine: Sendable {
             .prefix(80)
             .description
         return (score, cleanSnippet, false)
+    }
+
+    // MARK: - Whitelisted Read-Only File Delivery (`send_library_file`)
+
+    public enum FileDeliveryOutcome: Equatable, Sendable {
+        case notConfigured
+        case rootsUnavailable
+        case blocked(reason: String)
+        case notFound(query: String)
+        case ambiguous(query: String, candidates: [String])
+        case ready(attachment: MediaAttachment, rootName: String, relativePath: String)
+    }
+
+    /// Loads a single whitelisted file under `roots` for safe downlink delivery as a `.file` attachment.
+    /// Reuses ALL hard security gates: `..` traversal rejection, canonical symlink containment,
+    /// hidden/system directory blocking (`.ssh`, `.git`, etc.), denied key extensions/substrings,
+    /// private-key content header scanning, and 12 MB hard size ceiling (checked BEFORE reading full bytes).
+    public func loadFileForDelivery(
+        queryOrRelativePath rawQuery: String,
+        roots rawRoots: [String],
+        maxBytes: Int = MediaAttachment.maxFileBytes
+    ) -> FileDeliveryOutcome {
+        let roots = LibrarySearchSettings.normalizeRoots(rawRoots)
+        guard !roots.isEmpty else {
+            return .notConfigured
+        }
+
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            return .blocked(reason: "请告诉我要发送哪个文件。")
+        }
+        guard !query.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            return .blocked(reason: "文件名包含非法控制字符，已安全拦截。")
+        }
+        if query.hasPrefix("/") || query.hasPrefix("~") || Self.containsPathTraversal(query) {
+            return .blocked(reason: "文件路径包含越界访问或路径穿越，已安全拦截。")
+        }
+
+        let fm = FileManager.default
+        let effectiveCap = max(1, min(maxBytes, MediaAttachment.maxFileBytes))
+
+        var accessibleRoots: [(raw: String, canonical: URL, name: String)] = []
+        for rootPath in roots {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: rootPath, isDirectory: &isDir),
+                  isDir.boolValue,
+                  fm.isReadableFile(atPath: rootPath) else {
+                continue
+            }
+            let canonical = URL(fileURLWithPath: rootPath).standardizedFileURL.resolvingSymlinksInPath()
+            let name = canonical.lastPathComponent.isEmpty ? rootPath : canonical.lastPathComponent
+            accessibleRoots.append((rootPath, canonical, name))
+        }
+        guard !accessibleRoots.isEmpty else {
+            return .rootsUnavailable
+        }
+
+        // 1. Check direct relative-path resolution against each configured root (including symlink escape & secret gates).
+        let normalizedQuery = query.replacingOccurrences(of: "\\", with: "/")
+        let queryComponents = normalizedQuery.split(separator: "/").map(String.init)
+        for comp in queryComponents {
+            if Self.isSensitiveOrHiddenComponent(comp, isDirectory: false) {
+                return .blocked(reason: "涉及隐藏目录或密钥敏感文件，已安全拦截。")
+            }
+        }
+
+        for root in accessibleRoots {
+            var candidateRel = normalizedQuery
+            if candidateRel.hasPrefix(root.name + "/") {
+                candidateRel = String(candidateRel.dropFirst(root.name.count + 1))
+            }
+            guard !candidateRel.isEmpty else { continue }
+            let rawCandidate = root.canonical.appendingPathComponent(candidateRel)
+            // Check raw existence (including symlinks that may escape root) via lstat/attributesOfItem.
+            let rawExists = fm.fileExists(atPath: rawCandidate.path)
+                || (try? fm.attributesOfItem(atPath: rawCandidate.path)) != nil
+            guard rawExists else { continue }
+
+            do {
+                let resolved = try Self.validateRelativePath(candidateRel, under: root.raw)
+                return buildDeliveryAttachment(
+                    resolvedURL: resolved,
+                    canonicalRoot: root.canonical,
+                    rootName: root.name,
+                    relativePath: candidateRel,
+                    maxBytes: effectiveCap
+                )
+            } catch {
+                return .blocked(reason: error.localizedDescription)
+            }
+        }
+
+        // 2. Fallback to whitelisted BFS search across accessible roots.
+        let searchOutcome = search(query: query, roots: roots, category: nil)
+        switch searchOutcome {
+        case .notConfigured:
+            return .notConfigured
+        case .rootsUnavailable:
+            return .rootsUnavailable
+        case .blocked(let reason):
+            return .blocked(reason: reason)
+        case .empty:
+            return .notFound(query: query)
+        case .matches(let hits, _):
+            guard let top = hits.first else {
+                return .notFound(query: query)
+            }
+            // If multiple distinct files share the exact top score and none is an exact filename match, disambiguate.
+            let queryLower = query.lowercased()
+            let exactHit = hits.first {
+                $0.fileName.lowercased() == queryLower || $0.relativePath.lowercased() == queryLower
+            }
+            let chosen: LibrarySearchHit
+            if let exactHit {
+                chosen = exactHit
+            } else {
+                let tied = hits.filter { $0.score == top.score }
+                if tied.count > 1 {
+                    return .ambiguous(query: query, candidates: tied.prefix(5).map(\.relativePath))
+                }
+                chosen = top
+            }
+
+            guard let root = accessibleRoots.first(where: { $0.name == chosen.rootName }) else {
+                return .rootsUnavailable
+            }
+            do {
+                let resolved = try Self.validateRelativePath(chosen.relativePath, under: root.raw)
+                return buildDeliveryAttachment(
+                    resolvedURL: resolved,
+                    canonicalRoot: root.canonical,
+                    rootName: root.name,
+                    relativePath: chosen.relativePath,
+                    maxBytes: effectiveCap
+                )
+            } catch {
+                return .blocked(reason: error.localizedDescription)
+            }
+        }
+    }
+
+    private func buildDeliveryAttachment(
+        resolvedURL: URL,
+        canonicalRoot: URL,
+        rootName: String,
+        relativePath: String,
+        maxBytes: Int
+    ) -> FileDeliveryOutcome {
+        let fm = FileManager.default
+        guard Self.isContained(resolvedURL, insideCanonicalRoot: canonicalRoot) else {
+            return .blocked(reason: "目标链接指向允许目录之外，已安全拦截。")
+        }
+
+        // Verify every path segment inside the canonical root against hidden/sensitive names.
+        let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
+        if resolvedURL.path.hasPrefix(rootPrefix) {
+            let insideRel = String(resolvedURL.path.dropFirst(rootPrefix.count))
+            let parts = insideRel.split(separator: "/").map(String.init)
+            for (idx, part) in parts.enumerated() {
+                let isDir = idx < parts.count - 1
+                if Self.isSensitiveOrHiddenComponent(part, isDirectory: isDir) {
+                    return .blocked(reason: "涉及隐藏目录或密钥敏感文件，已安全拦截。")
+                }
+            }
+        }
+        if Self.isSensitiveFile(resolvedURL) {
+            return .blocked(reason: "涉及隐藏或密钥敏感文件，已安全拦截。")
+        }
+
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: resolvedURL.path, isDirectory: &isDir), !isDir.boolValue else {
+            return .blocked(reason: "目标不是可发送的普通文件。")
+        }
+        guard let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true else {
+            return .blocked(reason: "目标不是可发送的普通文件。")
+        }
+        let fileSize = values.fileSize ?? 0
+        guard fileSize > 0 else {
+            return .blocked(reason: "目标文件为空，未发送。")
+        }
+        guard fileSize <= maxBytes else {
+            let actualMB = String(format: "%.1f", Double(fileSize) / (1024.0 * 1024.0))
+            let limitMB = String(format: "%.0f", Double(maxBytes) / (1024.0 * 1024.0))
+            return .blocked(reason: "文件「\(resolvedURL.lastPathComponent)」体积为 \(actualMB) MB，超过 \(limitMB) MB 发送上限，已安全拦截。")
+        }
+
+        // Scan initial 64 KB for private key headers BEFORE transmitting (catches keys disguised as .txt/.pdf).
+        if let handle = try? FileHandle(forReadingFrom: resolvedURL) {
+            defer { try? handle.close() }
+            if let headBytes = try? handle.read(upToCount: 65_536),
+               !headBytes.isEmpty,
+               let headText = String(data: headBytes, encoding: .utf8) ?? String(data: headBytes, encoding: .isoLatin1) {
+                for marker in Self.deniedContentMarkers where headText.contains(marker) {
+                    return .blocked(reason: "检测到文件内含私钥内容头，已安全拦截，严禁外发。")
+                }
+            }
+        }
+
+        guard let bytes = try? Data(contentsOf: resolvedURL, options: [.mappedIfSafe]) else {
+            return .blocked(reason: "无法读取文件「\(resolvedURL.lastPathComponent)」，请检查文件权限。")
+        }
+        guard bytes.count <= maxBytes else {
+            return .blocked(reason: "文件体积超过安全上限，已安全拦截。")
+        }
+
+        let ext = resolvedURL.pathExtension.lowercased()
+        let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+        do {
+            let attachment = try MediaAttachment.validated(
+                kind: .file,
+                filename: resolvedURL.lastPathComponent,
+                mimeType: mime,
+                data: bytes,
+                caption: "\(rootName)/\(relativePath)"
+            )
+            return .ready(attachment: attachment, rootName: rootName, relativePath: relativePath)
+        } catch {
+            return .blocked(reason: error.localizedDescription)
+        }
+    }
+
+    /// Detects explicit natural Chinese requests to send a file from configured NAS/library roots to the phone
+    /// (e.g. "把家庭体检报告.pdf 发我", "把 NAS 里的装修清单发到手机").
+    public static func detectSendFileIntent(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 240 else { return nil }
+        if ExecutionPolicy.isRichMediaSendSuppressedByUtterance(trimmed) {
+            return nil
+        }
+        let compact = trimmed.filter { !$0.isWhitespace }
+        let lower = compact.lowercased()
+        // Never hijack camera or Mac screenshot send requests.
+        let excluded = ["摄像头", "摄像机", "监控", "截屏", "截图", "屏幕", "桌面", "画面", "照片"]
+        if excluded.contains(where: { lower.contains($0) }) {
+            return nil
+        }
+        let sendMarkers = ["发我", "发给我", "发手机", "发到手机", "发到我手机", "传我", "传给我", "传到手机", "发过来"]
+        guard let sendRange = sendMarkers.compactMap({ compact.range(of: $0) }).first else {
+            return nil
+        }
+        let fileContextMarkers = ["文件", "文档", "资料", "报告", "清单", "笔记", "合同", "pdf", "docx", "xlsx", "txt", "md", "nas", "目录"]
+        guard fileContextMarkers.contains(where: { lower.contains($0) }) || lower.contains(".") else {
+            return nil
+        }
+
+        // Extract candidate query between leading verbs ("把"/"将"/"发") and the send marker.
+        var candidate = String(compact[..<sendRange.lowerBound])
+        for prefix in ["请帮我把", "帮我把", "给我把", "请把", "把", "将", "帮我把nas里的", "把nas里的", "帮我把目录里的", "把目录里的"] {
+            if candidate.lowercased().hasPrefix(prefix) {
+                candidate = String(candidate.dropFirst(prefix.count))
+                break
+            }
+        }
+        for mid in ["nas里的", "nas中的", "nas里", "目录里的", "目录中的", "白名单里的"] {
+            if candidate.lowercased().hasPrefix(mid) {
+                candidate = String(candidate.dropFirst(mid.count))
+            }
+        }
+        for suffix in ["这个文件", "这份文件", "那份文件", "这个文档", "这份文档", "文件", "文档"] {
+            if candidate.hasSuffix(suffix) && candidate.count > suffix.count + 1 {
+                candidate.removeLast(suffix.count)
+                break
+            }
+        }
+        candidate = candidate.trimmingCharacters(in: CharacterSet(charactersIn: "「」『』“”\"'：:，, "))
+        guard !candidate.isEmpty else { return nil }
+        return candidate
     }
 }

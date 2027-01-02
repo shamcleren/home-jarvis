@@ -1,3 +1,5 @@
+import Photos
+import QuickLook
 import SwiftUI
 
 enum Palette {
@@ -13,50 +15,76 @@ struct VoiceHalo: View {
     var level: Float = 0
     @Environment(\.accessibilityReduceMotion) private var still
 
+    private var outerGlow: RadialGradient {
+        RadialGradient(
+            colors: [Palette.aqua.opacity(active ? 0.30 : 0.18), Color.cyan.opacity(0.06), Color.clear],
+            center: .center,
+            startRadius: 0,
+            endRadius: 130
+        )
+    }
+
+    private var innerFill: LinearGradient {
+        LinearGradient(
+            colors: [Color.cyan.opacity(0.16), Palette.ink, Color.blue.opacity(0.16)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
     var body: some View {
         ZStack {
-            Circle().fill(RadialGradient(colors:[Palette.aqua.opacity(active ? 0.30 : 0.18),.cyan.opacity(0.06),.clear],
-                                          center:.center,startRadius:0,endRadius:130))
-            Circle().fill(LinearGradient(colors:[.cyan.opacity(0.16),Palette.ink,.blue.opacity(0.16)],
-                                           startPoint:.topLeading,endPoint:.bottomTrailing)).padding(42)
+            Circle().fill(outerGlow)
+            Circle().fill(innerFill).padding(42)
             TimelineView(.animation(minimumInterval: 1/24, paused: still || !active)) { frame in
                 let t = (still || !active) ? 0.0 : frame.date.timeIntervalSinceReferenceDate
                 let energy = active ? max(0.15, Double(level)) : 0.0
                 Canvas { context, size in
-                    let center = CGPoint(x: size.width/2, y: size.height/2)
-                    context.translateBy(x: center.x, y: center.y)
-                    let ringCount = active ? 10 : 6
-                    let segments = active ? 96 : 64
-                    for ring in 0..<ringCount {
-                        let v = Double(ring) / Double(max(1, ringCount - 1))
-                        let r = 72 + 34 * v
-                        var curve = Path()
-                        for i in 0...segments {
-                            let a = Double(i) * 2 * .pi / Double(segments)
-                            let wave = sin(a*3 + t*1.1 + v*3.5) + 0.45 * cos(5*a - t*1.3 + v*2.6)
-                            let radius = r + wave * (active ? (4 + 14 * energy) : 2.5)
-                            let p = CGPoint(x: radius*cos(a), y: radius*sin(a))
-                            if i == 0 { curve.move(to: p) } else { curve.addLine(to: p) }
-                        }
-                        curve.closeSubpath()
-                        let color = Color(hue: 0.47 + v*0.15, saturation: 0.68, brightness: 1)
-                        context.stroke(curve, with: .color(color.opacity((active ? 0.78 : 0.46) - v*0.42)),
-                                       lineWidth: ring == 0 ? 1.8 : 0.75)
-                    }
-                    let baseHeights: [Double] = [44, 26, 36, 18, 12, 6]
-                    for i in -5...5 {
-                        let x = Double(i)
-                        let amp = active
-                            ? (0.28 + 0.72 * energy) * (0.72 + 0.28 * sin(8 * t + x * 1.4))
-                            : 0.42
-                        let h = 6 + amp * baseHeights[abs(i)]
-                        let frame = CGRect(x: x*7.5 - 2.1, y: -h/2, width: 4.2, height: h)
-                        context.fill(Path(roundedRect: frame, cornerRadius: 3),
-                                     with: .color(i.isMultiple(of: 2) ? .white : Palette.aqua))
-                    }
+                    drawHalo(context: &context, size: size, t: t, energy: energy)
                 }
             }
         }.frame(width: 260, height: 260).accessibilityHidden(true)
+    }
+
+    private func drawHalo(context: inout GraphicsContext, size: CGSize, t: Double, energy: Double) {
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        context.translateBy(x: center.x, y: center.y)
+        let ringCount = active ? 10 : 6
+        let segments = active ? 96 : 64
+        for ring in 0..<ringCount {
+            let v = Double(ring) / Double(max(1, ringCount - 1))
+            let r = 72.0 + 34.0 * v
+            var curve = Path()
+            for i in 0...segments {
+                let a = Double(i) * 2.0 * .pi / Double(segments)
+                let wave = sin(a * 3.0 + t * 1.1 + v * 3.5) + 0.45 * cos(5.0 * a - t * 1.3 + v * 2.6)
+                let amp: Double = active ? (4.0 + 14.0 * energy) : 2.5
+                let radius = r + wave * amp
+                let p = CGPoint(x: radius * cos(a), y: radius * sin(a))
+                if i == 0 { curve.move(to: p) } else { curve.addLine(to: p) }
+            }
+            curve.closeSubpath()
+            let color = Color(hue: 0.47 + v * 0.15, saturation: 0.68, brightness: 1.0)
+            let baseOpacity: Double = active ? 0.78 : 0.46
+            context.stroke(
+                curve,
+                with: .color(color.opacity(baseOpacity - v * 0.42)),
+                lineWidth: ring == 0 ? 1.8 : 0.75
+            )
+        }
+        let baseHeights: [Double] = [44, 26, 36, 18, 12, 6]
+        for i in -5...5 {
+            let x = Double(i)
+            let amp: Double = active
+                ? (0.28 + 0.72 * energy) * (0.72 + 0.28 * sin(8.0 * t + x * 1.4))
+                : 0.42
+            let h = 6.0 + amp * baseHeights[abs(i)]
+            let rect = CGRect(x: x * 7.5 - 2.1, y: -h / 2.0, width: 4.2, height: h)
+            context.fill(
+                Path(roundedRect: rect, cornerRadius: 3),
+                with: .color(i.isMultiple(of: 2) ? .white : Palette.aqua)
+            )
+        }
     }
 }
 
@@ -184,6 +212,10 @@ private struct TurnView: View {
 
                 if let answer = turn.answer, !answer.isEmpty {
                     Text(answer).lineSpacing(4).textSelection(.enabled)
+                }
+
+                if !turn.attachments.isEmpty {
+                    RichMediaAttachmentStack(attachments: turn.attachments)
                 }
 
                 if !turn.actions.isEmpty || (turn.answer != nil && (turn.provider != nil || turn.usage != nil || turn.confidence != nil)) {
@@ -349,5 +381,441 @@ struct ImageQuestionSheet: View {
         }
         .preferredColorScheme(.dark)
         .tint(Palette.aqua)
+    }
+}
+
+// MARK: - Sandbox Rich Media Preview Cache & Native Bubbles (Image Viewer / QuickLook / Share / Photos)
+
+enum RichMediaPreviewCache {
+    static let maxTotalBytes: Int64 = 32 * 1024 * 1024
+    private static let folderName = "JarvisMediaPreview"
+
+    private static var cacheDirectory: URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return caches.appendingPathComponent(folderName, isDirectory: true)
+    }
+
+    /// Writes `attachment` into the App sandbox cache directory and enforces the 32 MB ceiling by evicting oldest files.
+    static func cachedURL(for attachment: MediaAttachment) -> URL? {
+        guard let dir = cacheDirectory else { return nil }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let safeName = MediaAttachment.sanitizeFilename(
+                attachment.filename,
+                fallback: attachment.kind == .image ? "image.jpg" : "file.bin"
+            )
+            let fileURL = dir.appendingPathComponent("\(attachment.id.uuidString)_\(safeName)")
+            if !fm.fileExists(atPath: fileURL.path) {
+                try attachment.data.write(to: fileURL, options: .atomic)
+            } else {
+                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+            }
+            pruneIfNeeded(in: dir, keeping: fileURL)
+            return fileURL
+        } catch {
+            return nil
+        }
+    }
+
+    static func pruneIfNeeded(in directory: URL? = nil, keeping protectedURL: URL? = nil) {
+        guard let dir = directory ?? cacheDirectory else { return }
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        struct Entry {
+            let url: URL
+            let size: Int64
+            let modified: Date
+        }
+        var entries = [Entry]()
+        var total: Int64 = 0
+        for url in files {
+            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(vals?.fileSize ?? 0)
+            let date = vals?.contentModificationDate ?? .distantPast
+            entries.append(Entry(url: url, size: size, modified: date))
+            total += size
+        }
+        guard total > maxTotalBytes else { return }
+        entries.sort { $0.modified < $1.modified }
+        for item in entries {
+            if total <= maxTotalBytes { break }
+            if let protectedURL, item.url.standardizedFileURL == protectedURL.standardizedFileURL { continue }
+            try? fm.removeItem(at: item.url)
+            total -= item.size
+        }
+    }
+
+    static func clearAll() {
+        guard let dir = cacheDirectory else { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+}
+
+private struct RichMediaAttachmentStack: View {
+    let attachments: [MediaAttachment]
+    @State private var fullScreenAttachment: MediaAttachment?
+    @State private var quickLookURL: URL?
+    @State private var toastMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(attachments) { attachment in
+                if attachment.kind == .image {
+                    imageBubble(attachment)
+                } else {
+                    fileCard(attachment)
+                }
+            }
+            if let toastMessage {
+                Text(toastMessage)
+                    .font(.caption)
+                    .foregroundStyle(Palette.aqua)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Palette.panel, in: Capsule())
+            }
+        }
+        .fullScreenCover(item: $fullScreenAttachment) { attachment in
+            FullScreenImageViewer(attachment: attachment) {
+                fullScreenAttachment = nil
+            }
+        }
+        .sheet(isPresented: Binding(get: { quickLookURL != nil }, set: { if !$0 { quickLookURL = nil } })) {
+            if let url = quickLookURL {
+                QuickLookPreviewSheet(url: url)
+                    .ignoresSafeArea()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func imageBubble(_ attachment: MediaAttachment) -> some View {
+        let uiImage = UIImage(data: attachment.data)
+        let shareURL = RichMediaPreviewCache.cachedURL(for: attachment)
+        VStack(alignment: .leading, spacing: 8) {
+            if let uiImage {
+                Button {
+                    fullScreenAttachment = attachment
+                } label: {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: 260, maxHeight: 220)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(Palette.aqua.opacity(0.22), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("查看图片 \(attachment.caption ?? attachment.filename)")
+            }
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(attachment.caption ?? attachment.filename)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                    Text(attachment.formattedByteCount)
+                        .font(.caption2)
+                        .foregroundStyle(Palette.subtle)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    saveImageToPhotos(attachment)
+                } label: {
+                    Label("保存", systemImage: "square.and.arrow.down")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.white.opacity(0.08), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if let shareURL {
+                    ShareLink(item: shareURL) {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.white.opacity(0.08), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(10)
+        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(.white.opacity(0.07), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func fileCard(_ attachment: MediaAttachment) -> some View {
+        let cached = RichMediaPreviewCache.cachedURL(for: attachment)
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Palette.aqua.opacity(0.14))
+                    .frame(width: 44, height: 44)
+                Image(systemName: fileIconName(for: attachment.filename))
+                    .font(.title3)
+                    .foregroundStyle(Palette.aqua)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(attachment.filename)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                HStack(spacing: 6) {
+                    Text(attachment.formattedByteCount)
+                    if let caption = attachment.caption, caption != attachment.filename {
+                        Text("· \(caption)")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(Palette.subtle)
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if let cached {
+                Button {
+                    quickLookURL = cached
+                } label: {
+                    Image(systemName: "eye.fill")
+                        .font(.callout)
+                        .foregroundStyle(Palette.ink)
+                        .frame(width: 34, height: 34)
+                        .background(Palette.aqua, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("预览文件 \(attachment.filename)")
+
+                ShareLink(item: cached) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.callout)
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(.white.opacity(0.10), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("分享文件 \(attachment.filename)")
+            }
+        }
+        .padding(12)
+        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Palette.aqua.opacity(0.15), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .onTapGesture {
+            if let cached {
+                quickLookURL = cached
+            }
+        }
+    }
+
+    private func fileIconName(for filename: String) -> String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "pdf": return "doc.richtext"
+        case "md", "markdown", "txt", "rtf": return "doc.text"
+        case "xls", "xlsx", "csv", "numbers": return "tablecells"
+        case "ppt", "pptx", "key": return "play.rectangle"
+        case "mp4", "mov", "mkv", "m4v": return "film"
+        case "mp3", "m4a", "wav", "flac": return "music.note"
+        case "zip", "tar", "gz", "7z": return "archivebox"
+        case "jpg", "jpeg", "png", "heic", "webp": return "photo"
+        default: return "doc.fill"
+        }
+    }
+
+    private func saveImageToPhotos(_ attachment: MediaAttachment) {
+        let imageData = attachment.data
+        Task {
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                showToast("请在系统设置中允许「家庭遥控」保存图片到相册")
+                return
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    let request = PHAssetCreationRequest.forAsset()
+                    request.addResource(with: .photo, data: imageData, options: nil)
+                }
+                showToast("已保存到系统相册")
+            } catch {
+                showToast("保存相册失败，请稍后重试")
+            }
+        }
+    }
+
+    private func showToast(_ text: String) {
+        toastMessage = text
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.5))
+            if toastMessage == text {
+                toastMessage = nil
+            }
+        }
+    }
+}
+
+private struct FullScreenImageViewer: View {
+    let attachment: MediaAttachment
+    let onClose: () -> Void
+
+    @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+    @State private var saveHint: String?
+
+    var body: some View {
+        let uiImage = UIImage(data: attachment.data)
+        let shareURL = RichMediaPreviewCache.cachedURL(for: attachment)
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if let uiImage {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(scale)
+                    .gesture(
+                        MagnifyGesture()
+                            .onChanged { value in
+                                scale = max(1.0, min(5.0, lastScale * value.magnification))
+                            }
+                            .onEnded { _ in
+                                lastScale = scale
+                            }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.snappy) {
+                            scale = scale > 1.05 ? 1.0 : 2.5
+                            lastScale = scale
+                        }
+                    }
+            }
+
+            VStack {
+                HStack(spacing: 12) {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(.white.opacity(0.16), in: Circle())
+                    }
+                    Spacer()
+                    Button {
+                        saveToPhotos()
+                    } label: {
+                        Label("存相册", systemImage: "square.and.arrow.down")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(.white.opacity(0.16), in: Capsule())
+                    }
+                    if let shareURL {
+                        ShareLink(item: shareURL) {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(.white.opacity(0.16), in: Capsule())
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+
+                Spacer()
+
+                VStack(spacing: 6) {
+                    if let saveHint {
+                        Text(saveHint)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(Palette.aqua)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(.black.opacity(0.72), in: Capsule())
+                    }
+                    Text("\(attachment.caption ?? attachment.filename) · \(attachment.formattedByteCount)")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(.black.opacity(0.55), in: Capsule())
+                }
+                .padding(.bottom, 26)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(Palette.aqua)
+    }
+
+    private func saveToPhotos() {
+        let imageData = attachment.data
+        Task {
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                saveHint = "请在系统设置中允许访问相册"
+                return
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    let req = PHAssetCreationRequest.forAsset()
+                    req.addResource(with: .photo, data: imageData, options: nil)
+                }
+                saveHint = "已保存到系统相册"
+            } catch {
+                saveHint = "保存失败，请稍后重试"
+            }
+        }
+    }
+}
+
+private struct QuickLookPreviewSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(url: url)
+    }
+
+    func makeUIViewController(context: Context) -> UINavigationController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return UINavigationController(rootViewController: controller)
+    }
+
+    func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}
+
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        let url: URL
+        init(url: URL) { self.url = url }
+
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
+            url as NSURL
+        }
     }
 }

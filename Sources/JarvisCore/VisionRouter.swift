@@ -91,6 +91,9 @@ public struct VisionResult: Equatable, Sendable {
     public let provider: String
     public let warning: Bool
     public let latencyMs: Int
+    public let snapshotJPEG: Data?
+    public let snapshotWidth: Int?
+    public let snapshotHeight: Int?
 
     public init(
         answer: String,
@@ -98,7 +101,10 @@ public struct VisionResult: Equatable, Sendable {
         outbound: AuditOutbound,
         provider: String,
         warning: Bool = false,
-        latencyMs: Int = 0
+        latencyMs: Int = 0,
+        snapshotJPEG: Data? = nil,
+        snapshotWidth: Int? = nil,
+        snapshotHeight: Int? = nil
     ) {
         self.answer = answer
         self.route = route
@@ -106,6 +112,9 @@ public struct VisionResult: Equatable, Sendable {
         self.provider = provider
         self.warning = warning
         self.latencyMs = max(0, latencyMs)
+        self.snapshotJPEG = snapshotJPEG
+        self.snapshotWidth = snapshotWidth
+        self.snapshotHeight = snapshotHeight
     }
 }
 
@@ -171,12 +180,40 @@ public struct VisionRouter: Sendable {
         "系统状态", "状态怎么样", "磁盘", "硬盘", "内存", "cpu", "重启", "关机", "休眠", "搜一下", "搜索"
     ]
 
+    private static let sendToPhoneMarkers = [
+        "发我", "发给我", "发手机", "发到手机", "发到我手机", "传给我", "传我", "传到手机", "发过来", "发张图", "发张照片", "发个图"
+    ]
+
+    /// Detects explicit user requests to capture the current Mac screen and send the screenshot image to iPhone
+    /// (e.g. "截张 Mac 屏幕发我", "把电脑屏幕截图发到手机", "截屏发给我").
+    public static func isSendMacScreenIntent(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 240 else { return false }
+        let normalized = SpokenChineseNormalizer.normalize(trimmed)
+        let compactRaw = trimmed.lowercased().filter { !$0.isWhitespace }
+        let compact = normalized.lowercased().filter { !$0.isWhitespace }
+
+        if ExecutionPolicy.isRichMediaSendSuppressedByUtterance(trimmed)
+            || ExecutionPolicy.isRichMediaSendSuppressedByUtterance(normalized)
+            || screenInspectNegationOrQuoteMarkers.contains(where: { compactRaw.contains($0) || compact.contains($0) }) {
+            return false
+        }
+        if cameraLookExplicitNouns.contains(where: compact.contains) {
+            return false
+        }
+        let hasSendMarker = sendToPhoneMarkers.contains(where: { compact.contains($0) })
+        guard hasSendMarker else { return false }
+        let screenSendKeywords = ["截屏", "截图", "电脑屏幕", "mac屏幕", "mac画面", "电脑画面", "屏幕", "桌面"]
+        return screenSendKeywords.contains(where: { compact.contains($0) })
+    }
+
     /// Detects explicit user requests to inspect the current Mac screen, desktop, windows, or browser tabs.
     /// Applies spoken Chinese ASR homophone normalization (e.g. "流染器" -> "浏览器") while remaining conservative
     /// against negations, pure app launches, system health queries, and normal home/media/chat utterances.
     public static func isMacScreenInspectIntent(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 240 else { return false }
+        if isSendMacScreenIntent(trimmed) { return false }
         let normalized = SpokenChineseNormalizer.normalize(trimmed)
         let compactRaw = trimmed.lowercased().filter { !$0.isWhitespace }
         let compact = normalized.lowercased().filter { !$0.isWhitespace }
@@ -210,13 +247,20 @@ public struct VisionRouter: Sendable {
         public let cameraAlias: String
         public let question: String
         public let isExplicitCameraMention: Bool
+        public let sendPhoto: Bool
 
-        public init(cameraAlias: String, question: String, isExplicitCameraMention: Bool) {
+        public init(cameraAlias: String, question: String, isExplicitCameraMention: Bool, sendPhoto: Bool = false) {
             self.cameraAlias = cameraAlias
             self.question = question
             self.isExplicitCameraMention = isExplicitCameraMention
+            self.sendPhoto = sendPhoto
         }
     }
+
+    private static let cameraSendPhotoMarkers = [
+        "发我", "发给我", "发手机", "发到手机", "发到我手机", "发张图", "发张照片", "发照片",
+        "拍张", "拍一张", "拍个照", "拍照", "传给我", "传到手机", "发过来"
+    ]
 
     private static let cameraConfigExclusionMarkers = [
         "隐私区", "设为", "设置", "配置", "关闭播报", "取消隐私"
@@ -335,18 +379,34 @@ public struct VisionRouter: Sendable {
             return nil
         }
 
-        // 1. Explicit camera mention (exact bound alias OR "摄像头/摄像机/监控" + look verb).
+        // 1. Explicit camera mention (exact bound alias OR "摄像头/摄像机/监控" + look verb, OR explicit room + photo-send).
+        let wantsPhoto = cameraSendPhotoMarkers.contains(where: compact.contains)
         let mentionsExactAlias = lookable.contains {
             let a = $0.alias.lowercased().filter { !$0.isWhitespace }
             return !a.isEmpty && compact.contains(a)
         }
         let mentionsCameraWord = cameraLookExplicitNouns.contains(where: compact.contains)
-        if mentionsExactAlias || (mentionsCameraWord && cameraLookVerbs.contains(where: compact.contains)) {
+        if mentionsExactAlias || (mentionsCameraWord && (cameraLookVerbs.contains(where: compact.contains) || wantsPhoto)) {
             if let matched = resolveCamera(allowSingleFallback: true) {
                 return CameraLookIntentMatch(
                     cameraAlias: matched.alias,
                     question: normalized,
-                    isExplicitCameraMention: true
+                    isExplicitCameraMention: true,
+                    sendPhoto: wantsPhoto
+                )
+            }
+        }
+
+        // 1.5. Explicit room photo-capture request (e.g. "拍张客厅照片发我", "拍一下客厅发给我", "看看客厅顺便发张图").
+        if wantsPhoto && !isSendMacScreenIntent(trimmed) {
+            let photoWords = ["照片", "拍张", "拍一张", "拍一下", "拍个照", "拍照", "发张图", "发张照片"]
+            if photoWords.contains(where: compact.contains),
+               let roomMatched = resolveCamera(allowSingleFallback: false) {
+                return CameraLookIntentMatch(
+                    cameraAlias: roomMatched.alias,
+                    question: normalized,
+                    isExplicitCameraMention: true,
+                    sendPhoto: true
                 )
             }
         }
@@ -366,7 +426,8 @@ public struct VisionRouter: Sendable {
             return CameraLookIntentMatch(
                 cameraAlias: roomMatched.alias,
                 question: normalized,
-                isExplicitCameraMention: false
+                isExplicitCameraMention: false,
+                sendPhoto: wantsPhoto
             )
         }
         let hasLookVerb = cameraLookVerbs.contains(where: compact.contains)
@@ -374,7 +435,8 @@ public struct VisionRouter: Sendable {
             return CameraLookIntentMatch(
                 cameraAlias: single.alias,
                 question: normalized,
-                isExplicitCameraMention: false
+                isExplicitCameraMention: false,
+                sendPhoto: wantsPhoto
             )
         }
 
@@ -671,6 +733,8 @@ public struct VisionRouter: Sendable {
         let summaryQuestion = approved.rawUtterance.isEmpty ? approved.question : approved.rawUtterance
 
         // 1. Check vision model readiness BEFORE checking HA or pulling any camera frame.
+        // When `approved.sendPhoto == true` and no vision model is configured, we STILL allow local photo capture
+        // after passing the HA privacy switch + CameraGateway DataPolicy gates (zero cloud calls).
         let hasLocalConfig = localSettings.enabled && !localSettings.address.isEmpty && !localSettings.model.isEmpty
         let hasCloudConfig = cloudVisionEnabled && (cloudBrain != nil || cloudVisionOverride != nil)
         let unconfiguredAnswer: (answer: String, provider: String)? = switch policy {
@@ -679,7 +743,7 @@ public struct VisionRouter: Sendable {
         case .hybrid, .realtime:
             (hasLocalConfig || hasCloudConfig) ? nil : (Self.hybridUnconfiguredPrompt, "视觉未配置")
         }
-        if let unconfigured = unconfiguredAnswer {
+        if !approved.sendPhoto, let unconfigured = unconfiguredAnswer {
             if let auditStore {
                 await auditStore.record(AuditLogEntry(
                     memberName: memberName.isEmpty ? "默认成员" : memberName,
@@ -787,9 +851,38 @@ public struct VisionRouter: Sendable {
         // 3. On-demand single-frame capture + pure in-memory 4K -> 1280px downsampling.
         let snapshot = try await snapshotCapture(approved)
 
+        // 3.5. Photo-only delivery when `sendPhoto == true` and no vision model is configured (zero cloud calls).
+        if approved.sendPhoto, unconfiguredAnswer != nil {
+            let msg = "已拍好「\(approved.binding.alias)」当前画面（\(snapshot.width)×\(snapshot.height)）并发送给你。"
+            if let auditStore {
+                await auditStore.record(AuditLogEntry(
+                    memberName: memberName.isEmpty ? "默认成员" : memberName,
+                    source: auditSource,
+                    route: .fastPath,
+                    outbound: .lanCamera,
+                    summary: "[\(scene.label)] 拍图发送 · \(approved.binding.alias)（\(snapshot.width)×\(snapshot.height)，\(snapshot.jpegData.count) B）",
+                    actionsExecuted: ["\(scene.label) · 拍图发送"],
+                    verified: true,
+                    latencyMs: snapshot.latencyMs,
+                    canceled: false
+                ))
+            }
+            return VisionResult(
+                answer: msg,
+                route: .fastPath,
+                outbound: .lanCamera,
+                provider: "摄像头直拍 · \(snapshot.sourceLabel)",
+                warning: false,
+                latencyMs: snapshot.latencyMs,
+                snapshotJPEG: snapshot.jpegData,
+                snapshotWidth: snapshot.width,
+                snapshotHeight: snapshot.height
+            )
+        }
+
         // 4. Analyze via unified DataPolicy-gated VisionRouter (zero base64 in audit log).
         let normalizedQuestion = SpokenChineseNormalizer.normalize(approved.question)
-        return try await analyze(
+        let analyzed = try await analyze(
             question: normalizedQuestion,
             jpeg: snapshot.jpegData,
             scene: scene,
@@ -802,6 +895,17 @@ public struct VisionRouter: Sendable {
             auditSource: auditSource,
             auditQuestion: summaryQuestion,
             auditStore: auditStore
+        )
+        return VisionResult(
+            answer: analyzed.answer,
+            route: analyzed.route,
+            outbound: analyzed.outbound,
+            provider: analyzed.provider,
+            warning: analyzed.warning,
+            latencyMs: analyzed.latencyMs,
+            snapshotJPEG: approved.sendPhoto ? snapshot.jpegData : nil,
+            snapshotWidth: approved.sendPhoto ? snapshot.width : nil,
+            snapshotHeight: approved.sendPhoto ? snapshot.height : nil
         )
     }
 

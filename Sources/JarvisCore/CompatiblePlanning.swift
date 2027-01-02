@@ -81,6 +81,36 @@ extension CompatibleBrain: TextPlanner {
     public static let cameraLookToolName = "camera_look"
     /// Home Assistant `media_player` TTS announcement tool (only registered when speakers are available).
     public static let speakerAnnounceToolName = "speaker_announce"
+    /// Mac screenshot downlink delivery tool (registered when rich media delivery is enabled).
+    public static let sendMacScreenToolName = "send_mac_screen"
+    /// Whitelisted NAS / local library file downlink delivery tool (registered when library roots are configured).
+    public static let sendLibraryFileToolName = "send_library_file"
+    /// AI image generation downlink delivery tool (registered when cloud/local image generation is available).
+    public static let generateImageToolName = "generate_image"
+
+    /// Optional rich-media downlink capability flags controlling conditional tool exposure
+    /// so unconfigured setups preserve a 100% byte-identical KV cache prefix.
+    public struct RichMediaCapabilities: Equatable, Sendable {
+        public var canSendMacScreen: Bool
+        public var canSendLibraryFile: Bool
+        public var canGenerateImage: Bool
+
+        public static let none = RichMediaCapabilities(
+            canSendMacScreen: false,
+            canSendLibraryFile: false,
+            canGenerateImage: false
+        )
+
+        public init(
+            canSendMacScreen: Bool = false,
+            canSendLibraryFile: Bool = false,
+            canGenerateImage: Bool = false
+        ) {
+            self.canSendMacScreen = canSendMacScreen
+            self.canSendLibraryFile = canSendLibraryFile
+            self.canGenerateImage = canGenerateImage
+        }
+    }
 
     /// Household tools permitted in compatible mode (still subject to unified `ExecutionPolicy`
     /// whitelist verification, risk tiering, and high-risk confirmation).
@@ -126,6 +156,11 @@ extension CompatibleBrain: TextPlanner {
     /// On-demand camera snapshot look & HA speaker announcement tools (gated by ExecutionPolicy approval tokens).
     public static let allowedCameraAndAnnounceTools: Set<Tool> = [
         .cameraLook, .speakerAnnounce
+    ]
+
+    /// Rich-media downlink delivery tools (Mac screenshot, whitelisted NAS file, AI image generation).
+    public static let allowedRichMediaTools: Set<Tool> = [
+        .sendMacScreen, .sendLibraryFile, .generateImage
     ]
 
     private static let homeControlActionNames = [
@@ -209,7 +244,8 @@ extension CompatibleBrain: TextPlanner {
         memoryContext: String,
         cameraAliases: [String],
         speakerAliases: [String],
-        defaultSpeakerAlias: String? = nil
+        defaultSpeakerAlias: String? = nil,
+        richMedia: RichMediaCapabilities = .none
     ) async throws -> Plan {
         try await planInternal(
             text,
@@ -222,6 +258,7 @@ extension CompatibleBrain: TextPlanner {
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
+            richMedia: richMedia,
             allowTools: true
         )
     }
@@ -262,6 +299,7 @@ extension CompatibleBrain: TextPlanner {
         cameraAliases: [String],
         speakerAliases: [String],
         defaultSpeakerAlias: String? = nil,
+        richMedia: RichMediaCapabilities = .none,
         onContentDelta: (@Sendable (String) async -> Void)?
     ) async throws -> Plan {
         try await planStreamingInternal(
@@ -275,6 +313,7 @@ extension CompatibleBrain: TextPlanner {
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
+            richMedia: richMedia,
             allowTools: true,
             onContentDelta: onContentDelta
         )
@@ -290,7 +329,8 @@ extension CompatibleBrain: TextPlanner {
         memoryContext: String = "",
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
-        defaultSpeakerAlias: String? = nil
+        defaultSpeakerAlias: String? = nil,
+        richMedia: RichMediaCapabilities = .none
     ) async throws {
         try Task.checkCancellation()
         let allowedFixtures = try Self.normalizedFixtures(fixtures)
@@ -300,7 +340,8 @@ extension CompatibleBrain: TextPlanner {
             memoryContext: memoryContext,
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
-            defaultSpeakerAlias: defaultSpeakerAlias
+            defaultSpeakerAlias: defaultSpeakerAlias,
+            richMedia: richMedia
         )
         _ = try await postChat(body)
     }
@@ -313,7 +354,8 @@ extension CompatibleBrain: TextPlanner {
         memoryContext: String = "",
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
-        defaultSpeakerAlias: String? = nil
+        defaultSpeakerAlias: String? = nil,
+        richMedia: RichMediaCapabilities = .none
     ) throws -> Data {
         let allowedFixtures = try Self.normalizedFixtures(fixtures)
         let (systemPrompt, tools) = Self.buildStableSystemAndTools(
@@ -323,6 +365,7 @@ extension CompatibleBrain: TextPlanner {
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
+            richMedia: richMedia,
             allowTools: true
         )
         var payload: [String: Any] = [
@@ -384,6 +427,7 @@ extension CompatibleBrain: TextPlanner {
             || allowedFamilyUtilityTools.contains(step.action)
             || allowedAssistantConfigTools.contains(step.action)
             || allowedCameraAndAnnounceTools.contains(step.action)
+            || allowedRichMediaTools.contains(step.action)
         )
     }
 
@@ -413,7 +457,8 @@ extension CompatibleBrain: TextPlanner {
                     || allowedLibraryTools.contains(step.action)
                     || allowedFamilyUtilityTools.contains(step.action)
                     || allowedAssistantConfigTools.contains(step.action)
-                    || allowedCameraAndAnnounceTools.contains(step.action) else {
+                    || allowedCameraAndAnnounceTools.contains(step.action)
+                    || allowedRichMediaTools.contains(step.action) else {
                 throw Problem.message("这个操作我暂时还办不到。")
             }
         }
@@ -426,11 +471,12 @@ extension CompatibleBrain: TextPlanner {
         let hasFamily = plan.steps.contains { allowedFamilyUtilityTools.contains($0.action) }
         let hasConfig = plan.steps.contains { allowedAssistantConfigTools.contains($0.action) }
         let hasCameraOrAnnounce = plan.steps.contains { allowedCameraAndAnnounceTools.contains($0.action) }
-        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory, hasMac, hasLibrary, hasFamily, hasConfig, hasCameraOrAnnounce].filter { $0 }.count
+        let hasRichMedia = plan.steps.contains { allowedRichMediaTools.contains($0.action) }
+        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory, hasMac, hasLibrary, hasFamily, hasConfig, hasCameraOrAnnounce, hasRichMedia].filter { $0 }.count
         guard categoryCount <= 1 else {
-            throw Problem.message("请把查询、控制设备、媒体、本机操作、搜文件、家庭工具、摄像头播报和配置分开说。")
+            throw Problem.message("请把查询、控制设备、媒体、本机操作、搜文件、家庭工具、摄像头播报、富媒体发送和配置分开说。")
         }
-        if (hasMemory || hasMac || hasLibrary || hasFamily || hasConfig || hasCameraOrAnnounce) && plan.steps.count > 1 {
+        if (hasMemory || hasMac || hasLibrary || hasFamily || hasConfig || hasCameraOrAnnounce || hasRichMedia) && plan.steps.count > 1 {
             throw Problem.message("这项操作请一次说一条。")
         }
         if hasHomeStatus || hasHomeWrite {
@@ -474,6 +520,7 @@ extension CompatibleBrain: TextPlanner {
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
+        richMedia: RichMediaCapabilities = .none,
         allowTools: Bool
     ) async throws -> Plan {
         try Task.checkCancellation()
@@ -495,6 +542,7 @@ extension CompatibleBrain: TextPlanner {
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
+            richMedia: richMedia,
             allowTools: allowTools
         )
 
@@ -531,6 +579,7 @@ extension CompatibleBrain: TextPlanner {
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
+        richMedia: RichMediaCapabilities = .none,
         allowTools: Bool,
         onContentDelta: (@Sendable (String) async -> Void)?
     ) async throws -> Plan {
@@ -553,6 +602,7 @@ extension CompatibleBrain: TextPlanner {
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
+            richMedia: richMedia,
             allowTools: allowTools,
             stream: true
         )
@@ -753,6 +803,7 @@ extension CompatibleBrain: TextPlanner {
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
+        richMedia: RichMediaCapabilities = .none,
         allowTools: Bool
     ) -> (systemPrompt: String, tools: [[String: Any]]?) {
         guard allowTools else {
@@ -778,6 +829,19 @@ extension CompatibleBrain: TextPlanner {
             }
             let mouthLabel = (cleanDefaultSpeaker?.isEmpty == false) ? "「\(cleanDefaultSpeaker!)」" : ""
             sections.append("你向空间/家人喊话的「嘴巴」是默认播报音箱\(mouthLabel)（可用：\(speakerLabels.joined(separator: "、"))）：凡涉及向客厅/房间播报、喊人、广播提醒，主动调\(speakerAnnounceToolName)喊话（说默认音箱或未指定时target留空，最多80字）；仅跟当前通话人一对一聊天仍直接语音回复，不要误广播。")
+        }
+        var mediaHints = [String]()
+        if richMedia.canSendMacScreen {
+            mediaHints.append("截屏发手机调\(sendMacScreenToolName)")
+        }
+        if richMedia.canSendLibraryFile {
+            mediaHints.append("发白名单文件调\(sendLibraryFileToolName)")
+        }
+        if richMedia.canGenerateImage {
+            mediaHints.append("画画生成图片调\(generateImageToolName)")
+        }
+        if !mediaHints.isEmpty {
+            sections.append("富媒体下行：\(mediaHints.joined(separator: "，"))；否定/转述句严禁发送。")
         }
         let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanMemory.isEmpty {
@@ -950,14 +1014,15 @@ extension CompatibleBrain: TextPlanner {
                 "required": ["question"],
                 "properties": [
                     "camera": ["type": "string"],
-                    "question": ["type": "string"]
+                    "question": ["type": "string"],
+                    "send_photo": ["type": "boolean", "description": "用户要求拍图/发照片到手机时填 true"]
                 ]
             ]
             tools.append([
                 "type": "function",
                 "function": [
                     "name": Self.cameraLookToolName,
-                    "description": "按需看摄像头画面（含问房间现在怎么样/都有谁在/茶几桌上有啥/有没有人，严禁凭空猜测）",
+                    "description": "按需看摄像头画面（含问房间现在怎么样/都有谁在/茶几桌上有啥/有没有人，或拍图发手机时 send_photo=true，严禁凭空猜测）",
                     "parameters": cameraLookParameters
                 ]
             ])
@@ -981,6 +1046,61 @@ extension CompatibleBrain: TextPlanner {
                 ]
             ])
         }
+        if richMedia.canSendMacScreen {
+            let sendMacScreenParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "properties": [
+                    "reason": ["type": "string"]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.sendMacScreenToolName,
+                    "description": "截取 Mac 当前屏幕画面并直发到手机对话气泡",
+                    "parameters": sendMacScreenParameters
+                ]
+            ])
+        }
+        if richMedia.canSendLibraryFile {
+            let sendLibraryFileParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": [
+                    "query": ["type": "string"],
+                    "relative_path": ["type": "string"]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.sendLibraryFileToolName,
+                    "description": "从白名单 NAS/本机目录发送文件卡片到手机（≤12MB，自动屏蔽密钥与越界路径）",
+                    "parameters": sendLibraryFileParameters
+                ]
+            ])
+        }
+        if richMedia.canGenerateImage {
+            let generateImageParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["prompt"],
+                "properties": [
+                    "prompt": ["type": "string"],
+                    "size": ["type": "string", "enum": ImageGenerationSettings.supportedSizes]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.generateImageToolName,
+                    "description": "AI 画画生成图片并发送到手机对话气泡",
+                    "parameters": generateImageParameters
+                ]
+            ])
+        }
         return (systemPrompt, tools)
     }
 
@@ -994,6 +1114,7 @@ extension CompatibleBrain: TextPlanner {
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
+        richMedia: RichMediaCapabilities = .none,
         allowTools: Bool,
         stream: Bool = false
     ) throws -> Data {
@@ -1004,6 +1125,7 @@ extension CompatibleBrain: TextPlanner {
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
+            richMedia: richMedia,
             allowTools: allowTools
         )
 
@@ -1150,11 +1272,26 @@ extension CompatibleBrain: TextPlanner {
     private struct CameraLookArguments: Decodable {
         let camera: String?
         let question: String?
+        let send_photo: Bool?
     }
 
     private struct SpeakerAnnounceArguments: Decodable {
         let message: String
         let target: String?
+    }
+
+    private struct SendMacScreenArguments: Decodable {
+        let reason: String?
+    }
+
+    private struct SendLibraryFileArguments: Decodable {
+        let query: String?
+        let relative_path: String?
+    }
+
+    private struct GenerateImageArguments: Decodable {
+        let prompt: String
+        let size: String?
     }
 
     private static func parseResponse(_ data: Data, fixtures: [String]?, allowTools: Bool) throws -> Plan {
@@ -1321,6 +1458,15 @@ extension CompatibleBrain: TextPlanner {
         case speakerAnnounceToolName:
             let step = try parseSpeakerAnnounceArguments(argumentsText)
             return ([step], defaultSpeakerAnnounceReply(for: step))
+        case sendMacScreenToolName:
+            let step = try parseSendMacScreenArguments(argumentsText)
+            return ([step], "好的，我来截取 Mac 屏幕并发送给你。")
+        case sendLibraryFileToolName:
+            let step = try parseSendLibraryFileArguments(argumentsText)
+            return ([step], "好的，我来查找并发送「\(step.text)」。")
+        case generateImageToolName:
+            let step = try parseGenerateImageArguments(argumentsText)
+            return ([step], "好的，我来帮你画这张图。")
         default:
             throw Problem.message("这个操作我暂时还办不到。")
         }
@@ -1875,7 +2021,7 @@ extension CompatibleBrain: TextPlanner {
 
     private static func parseCameraLookArguments(_ argumentsText: String) throws -> ToolCall {
         let argumentsData = Data(argumentsText.utf8)
-        let allowedKeys: Set<String> = ["camera", "question"]
+        let allowedKeys: Set<String> = ["camera", "question", "send_photo"]
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
               Set(rawObject.keys).isSubset(of: allowedKeys),
               let decoded = try? JSONDecoder().decode(CameraLookArguments.self, from: argumentsData) else {
@@ -1883,15 +2029,80 @@ extension CompatibleBrain: TextPlanner {
         }
         let camera = (decoded.camera ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let question = (decoded.question ?? "看看现在画面里是什么情况").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sendPhoto = decoded.send_photo == true
         guard camera.count <= 32, !containsIllegalControlCharacter(camera),
               !question.isEmpty, question.count <= 200, !containsIllegalControlCharacter(question) else {
             throw Problem.message("查看摄像头参数不太对，麻烦再说一遍。")
         }
-        let step = ToolCall(.cameraLook, value: 0, text: question, scope: camera.isEmpty ? nil : camera)
+        let step = ToolCall(.cameraLook, value: sendPhoto ? 1 : 0, text: question, scope: camera.isEmpty ? nil : camera)
         guard step.valid else {
             throw Problem.message("查看摄像头参数不太对，麻烦再说一遍。")
         }
         return step
+    }
+
+    private static func parseSendMacScreenArguments(_ argumentsText: String) throws -> ToolCall {
+        let trimmed = argumentsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "{}" {
+            return ToolCall(.sendMacScreen)
+        }
+        let argumentsData = Data(trimmed.utf8)
+        let allowedKeys: Set<String> = ["reason"]
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              Set(rawObject.keys).isSubset(of: allowedKeys),
+              let decoded = try? JSONDecoder().decode(SendMacScreenArguments.self, from: argumentsData) else {
+            throw Problem.message("截屏参数格式不太对，请再说一遍。")
+        }
+        let cleanReason = (decoded.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanReason.count <= 120, !containsIllegalControlCharacter(cleanReason) else {
+            throw Problem.message("截屏参数格式不太对，请再说一遍。")
+        }
+        return ToolCall(.sendMacScreen, value: 0, text: cleanReason)
+    }
+
+    private static func parseSendLibraryFileArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        let allowedKeys: Set<String> = ["query", "relative_path"]
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              Set(rawObject.keys).isSubset(of: allowedKeys),
+              let decoded = try? JSONDecoder().decode(SendLibraryFileArguments.self, from: argumentsData) else {
+            throw Problem.message("没听清你要发送哪个文件，麻烦再说一遍。")
+        }
+        let raw = (decoded.relative_path?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                   ? decoded.relative_path! : (decoded.query ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, raw.count <= 180, !containsIllegalControlCharacter(raw) else {
+            throw Problem.message("没听清你要发送哪个文件，麻烦再说一遍。")
+        }
+        guard !raw.hasPrefix("/"), !raw.hasPrefix("~"), !LibrarySearchEngine.containsPathTraversal(raw) else {
+            throw Problem.message("文件路径包含越界访问或路径穿越，已安全拦截。")
+        }
+        return ToolCall(.sendLibraryFile, value: 0, text: raw)
+    }
+
+    private static func parseGenerateImageArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        let allowedKeys: Set<String> = ["prompt", "size"]
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["prompt"] is String,
+              Set(rawObject.keys).isSubset(of: allowedKeys),
+              let decoded = try? JSONDecoder().decode(GenerateImageArguments.self, from: argumentsData) else {
+            throw Problem.message("没听清你想画什么，麻烦再说一遍。")
+        }
+        let prompt = decoded.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, prompt.count <= 200, !containsIllegalControlCharacter(prompt) else {
+            throw Problem.message("请用简短清晰的中文描述你想画的内容。")
+        }
+        let cleanSize = decoded.size?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sizeScope: String?
+        if let cleanSize, !cleanSize.isEmpty {
+            guard ImageGenerationSettings.supportedSizes.contains(cleanSize) else {
+                throw Problem.message("画图尺寸支持 1024x1024、1024x1536 或 1536x1024。")
+            }
+            sizeScope = cleanSize
+        } else {
+            sizeScope = nil
+        }
+        return ToolCall(.generateImage, value: 0, text: prompt, scope: sizeScope)
     }
 
     private static func parseSpeakerAnnounceArguments(_ argumentsText: String) throws -> ToolCall {

@@ -232,7 +232,7 @@ final class RealtimeHub {
                 if let control = frame.decodeControl() {
                     await handleControl(control, from: link)
                 }
-            case .audioDown, .event:
+            case .audioDown, .event, .mediaDown:
                 break
             }
         }
@@ -335,7 +335,20 @@ final class RealtimeHub {
         parts.append("家庭工具与情景：设/查/取消计时器提醒、管理采购清单/待办/备忘录、播报家居简报，或执行自定义复合情景（如看电影、晚安）调用 family_utility。")
         let cameraLabels = controller.effectiveCameraPromptLabels
         if !cameraLabels.isEmpty {
-            parts.append("你的「眼睛」是已接入的家用摄像头（\(cameraLabels.joined(separator: "、"))）：凡涉及看家里现场、现在怎么样、有没有人/都有谁在、茶几/桌上有什么、门口有没有快递等情况（即使没说「摄像头」三字），必须主动用眼睛调用 \(CompatibleBrain.cameraLookToolName) 实拍查看，严禁瞎猜或拿查灯光敷衍。")
+            parts.append("你的「眼睛」是已接入的家用摄像头（\(cameraLabels.joined(separator: "、"))）：凡涉及看家里现场、现在怎么样、有没有人/都有谁在、茶几/桌上有什么、门口有没有快递等情况（即使没说「摄像头」三字），必须主动用眼睛调用 \(CompatibleBrain.cameraLookToolName) 实拍查看（要求发照片到手机时 send_photo=true），严禁瞎猜或拿查灯光敷衍。")
+        }
+        var mediaCaps = [String]()
+        if !controller.activeMemberRole.isRestricted {
+            mediaCaps.append("截屏发手机调 \(CompatibleBrain.sendMacScreenToolName)")
+            if !controller.librarySearchRoots.isEmpty {
+                mediaCaps.append("发白名单目录文件调 \(CompatibleBrain.sendLibraryFileToolName)")
+            }
+        }
+        if controller.effectiveRichMediaCapabilities.canGenerateImage {
+            mediaCaps.append("AI 画画生成图片调 \(CompatibleBrain.generateImageToolName)")
+        }
+        if !mediaCaps.isEmpty {
+            parts.append("富媒体下行（图/文件直发手机）：\(mediaCaps.joined(separator: "、"))；工具返回已发送后简短自然告知即可。")
         }
         let speakerAliases = controller.effectiveAnnouncementSpeakerAliases
         if !speakerAliases.isEmpty {
@@ -703,7 +716,7 @@ final class RealtimeHub {
         if let controller, !controller.effectiveCameraPromptLabels.isEmpty,
            let cameraTool = try? RealtimeTool(
             name: CompatibleBrain.cameraLookToolName,
-            description: "按需抓拍并识别已配置家用摄像头的实时画面（严格遵守本地隐私与遮蔽开关）。只要用户询问已绑定房间的现场情况、都有谁在、茶几/桌上有什么、门口有没有快递等（即使没说「摄像头」三字），都必须调用本工具，严禁改查灯光或猜测画面。可用摄像头：" + controller.effectiveCameraPromptLabels.joined(separator: "、"),
+            description: "按需抓拍并识别已配置家用摄像头的实时画面（严格遵守本地隐私与遮蔽开关）。只要用户询问已绑定房间的现场情况、都有谁在、茶几/桌上有什么、门口有没有快递，或要求拍张照片发到手机（send_photo=true），都必须调用本工具，严禁改查灯光或猜测画面。可用摄像头：" + controller.effectiveCameraPromptLabels.joined(separator: "、"),
             parameters: [
                 "type": "object",
                 "properties": [
@@ -713,13 +726,79 @@ final class RealtimeHub {
                     ],
                     "question": [
                         "type": "string",
-                        "description": "要观察回答的问题，如「看看客厅现在怎么样都有谁在」「茶几上有什么」「门口有没有快递」"
+                        "description": "要观察回答的问题，如「看看客厅现在怎么样都有谁在」「拍张客厅照片发我」"
+                    ],
+                    "send_photo": [
+                        "type": "boolean",
+                        "description": "用户明确要求把拍到的照片发到手机对话气泡时填 true"
                     ]
                 ] as [String: Any],
                 "required": ["question"]
             ]
            ) {
             list.append(cameraTool)
+        }
+
+        if let controller, !controller.activeMemberRole.isRestricted,
+           let macScreenTool = try? RealtimeTool(
+            name: CompatibleBrain.sendMacScreenToolName,
+            description: "截取当前 Mac 屏幕画面并直接发送图片气泡到手机（仅家长/成人成员可用）。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "reason": [
+                        "type": "string",
+                        "description": "可选，截屏发送用途说明"
+                    ]
+                ] as [String: Any]
+            ]
+           ) {
+            list.append(macScreenTool)
+        }
+
+        if let controller, !controller.librarySearchRoots.isEmpty, !controller.activeMemberRole.isRestricted,
+           let libFileTool = try? RealtimeTool(
+            name: CompatibleBrain.sendLibraryFileToolName,
+            description: "从用户已添加的 NAS/本机白名单只读目录查找并发送文件卡片到手机（≤12 MB，自动拦截密钥与路径穿越，仅家长/成人成员可用）。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "query": [
+                        "type": "string",
+                        "description": "要发送的文件名或关键词"
+                    ],
+                    "relative_path": [
+                        "type": "string",
+                        "description": "可选，目录内的相对路径"
+                    ]
+                ] as [String: Any],
+                "required": ["query"]
+            ]
+           ) {
+            list.append(libFileTool)
+        }
+
+        if let controller, controller.effectiveRichMediaCapabilities.canGenerateImage,
+           let genImageTool = try? RealtimeTool(
+            name: CompatibleBrain.generateImageToolName,
+            description: "根据用户描述用 AI 画画生成图片并发送到手机对话气泡（严格遵循本地/混合数据策略）。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "prompt": [
+                        "type": "string",
+                        "description": "详细的画面描述提示词"
+                    ],
+                    "size": [
+                        "type": "string",
+                        "enum": ImageGenerationSettings.supportedSizes,
+                        "description": "可选画幅尺寸，默认 1024x1024"
+                    ]
+                ] as [String: Any],
+                "required": ["prompt"]
+            ]
+           ) {
+            list.append(genImageTool)
         }
 
         if let controller, !controller.effectiveAnnouncementSpeakerAliases.isEmpty {
@@ -853,7 +932,8 @@ final class RealtimeHub {
                 memoryContext: memoryContext,
                 cameraAliases: controller.effectiveCameraPromptLabels,
                 speakerAliases: controller.effectiveAnnouncementSpeakerAliases,
-                defaultSpeakerAlias: controller.resolvedDefaultAnnouncementSpeakerName
+                defaultSpeakerAlias: controller.resolvedDefaultAnnouncementSpeakerName,
+                richMedia: controller.effectiveRichMediaCapabilities
             )
             controller.markCompatibleLLMActiveNow()
             return true
@@ -1191,11 +1271,16 @@ final class RealtimeHub {
         if let scene = reply.phoneScene {
             link.send(.phoneScene(name: scene))
         }
+        if let attachments = reply.attachments {
+            for attachment in attachments {
+                _ = link.sendAttachment(turnID: turnID, attachment: attachment)
+            }
+        }
         activeTurnID = nil
         if finishRealtimeTurn {
             controller.finishRealtimeTurn(id: turnID, feedback: reply, fromPhone: true)
         }
-        link.send(.turnDone(turnID: turnID, feedback: reply))
+        link.send(.turnDone(turnID: turnID, feedback: reply.withoutAttachments()))
     }
 
     func interruptCurrentTurn(notifyLinks: Bool) async {
@@ -1558,6 +1643,12 @@ final class RealtimeHub {
             return await executeCameraLookTool(args: args, turnID: turnID)
         case CompatibleBrain.speakerAnnounceToolName:
             return await executeSpeakerAnnounceTool(args: args, turnID: turnID)
+        case CompatibleBrain.sendMacScreenToolName:
+            return await executeSendMacScreenTool(args: args, turnID: turnID)
+        case CompatibleBrain.sendLibraryFileToolName:
+            return await executeSendLibraryFileTool(args: args, turnID: turnID)
+        case CompatibleBrain.generateImageToolName:
+            return await executeGenerateImageTool(args: args, turnID: turnID)
         case "vault_notes":
             return await executeVaultTool(args: args, turnID: turnID)
         case "mcp_tool":
@@ -1681,26 +1772,112 @@ final class RealtimeHub {
         guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
         let camera = (args["camera"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let question = (args["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sendPhoto = args["send_photo"] as? Bool ?? false
         let utterance = turnUserTranscript[turnID] ?? question
-        emitToolStatus(turnID: turnID, label: "正在查看摄像头画面…", activity: .looking, completed: false)
+        emitToolStatus(turnID: turnID, label: sendPhoto ? "正在拍图并发送…" : "正在查看摄像头画面…", activity: .looking, completed: false)
         do {
             turnDelegatedAuditTools[turnID, default: 0] += 1
             let result = try await controller.performCameraLook(
                 cameraQuery: camera,
                 question: question.isEmpty ? "看看画面里现在是什么情况" : question,
                 utterance: utterance,
-                source: .iphone
+                source: .iphone,
+                sendPhoto: sendPhoto
             )
+            if let attachment = result.attachment {
+                emitAttachment(turnID: turnID, attachment: attachment)
+            }
             emitToolStatus(turnID: turnID, label: result.actionLabel, activity: .looking, completed: true)
             return Self.json([
                 "ok": !result.warning,
-                "spoken": result.answer,
-                "answer": result.answer
+                "photo_sent": result.attachment != nil,
+                "spoken": result.answer
             ])
         } catch {
             emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .looking, completed: true)
             return Self.json(["ok": false, "error": error.localizedDescription])
         }
+    }
+
+    private func executeSendMacScreenTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let utterance = turnUserTranscript[turnID] ?? (args["reason"] as? String ?? "截屏发我")
+        emitToolStatus(turnID: turnID, label: "正在截取 Mac 屏幕并发送…", activity: .looking, completed: false)
+        do {
+            turnDelegatedAuditTools[turnID, default: 0] += 1
+            let result = try await controller.performSendMacScreen(utterance: utterance, source: .iphone)
+            if let attachment = result.attachment {
+                emitAttachment(turnID: turnID, attachment: attachment)
+            }
+            emitToolStatus(turnID: turnID, label: result.actionLabel, activity: .looking, completed: true)
+            return Self.json([
+                "ok": !result.warning,
+                "photo_sent": result.attachment != nil,
+                "spoken": result.answer
+            ])
+        } catch {
+            emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .looking, completed: true)
+            return Self.json(["ok": false, "error": error.localizedDescription])
+        }
+    }
+
+    private func executeSendLibraryFileTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let rel = (args["relative_path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = rel.isEmpty ? (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : rel
+        let utterance = turnUserTranscript[turnID] ?? query
+        emitToolStatus(turnID: turnID, label: "正在查找并打包白名单文件…", activity: .looking, completed: false)
+        turnDelegatedAuditTools[turnID, default: 0] += 1
+        let result = await controller.performSendLibraryFile(
+            queryOrPath: query,
+            utterance: utterance,
+            source: .iphone
+        )
+        if let attachment = result.attachment {
+            emitAttachment(turnID: turnID, attachment: attachment)
+        }
+        emitToolStatus(turnID: turnID, label: result.actionLabel, activity: .acting, completed: true)
+        return Self.json([
+            "ok": !result.warning,
+            "file_sent": result.attachment != nil,
+            "filename": result.attachment?.filename ?? "",
+            "spoken": result.answer
+        ])
+    }
+
+    private func executeGenerateImageTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let prompt = (args["prompt"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let size = args["size"] as? String
+        let utterance = turnUserTranscript[turnID] ?? prompt
+        emitToolStatus(turnID: turnID, label: "正在为你画图…", activity: .acting, completed: false)
+        do {
+            turnDelegatedAuditTools[turnID, default: 0] += 1
+            let result = try await controller.performGenerateImage(
+                prompt: prompt,
+                size: size,
+                utterance: utterance,
+                source: .iphone
+            )
+            if let attachment = result.attachment {
+                emitAttachment(turnID: turnID, attachment: attachment)
+            }
+            emitToolStatus(turnID: turnID, label: result.actionLabel, activity: .acting, completed: true)
+            return Self.json([
+                "ok": !result.warning,
+                "photo_sent": result.attachment != nil,
+                "spoken": result.answer
+            ])
+        } catch {
+            emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .acting, completed: true)
+            return Self.json(["ok": false, "error": error.localizedDescription])
+        }
+    }
+
+    private func emitAttachment(turnID: UUID, attachment: MediaAttachment) {
+        guard !Task.isCancelled else { return }
+        controller?.appendRealtimeAttachment(id: turnID, attachment: attachment)
+        broadcast(.mediaAttachment(turnID: turnID, attachment: attachment))
     }
 
     private func executeSpeakerAnnounceTool(args: [String: Any], turnID: UUID) async -> String {
@@ -1735,8 +1912,7 @@ final class RealtimeHub {
                 return Self.json([
                     "ok": true,
                     "verified": true,
-                    "spoken": spoken,
-                    "detail": detail
+                    "spoken": spoken
                 ])
             }
         } catch {

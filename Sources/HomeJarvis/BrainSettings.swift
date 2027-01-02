@@ -347,6 +347,11 @@ struct BrainPanel: View {
     @State private var quietHoursStart: Int
     @State private var quietHoursEnd: Int
     @State private var cameraOrSpeakerBusy = false
+    // Optional image generation settings (cloud model + optional local OpenAI-compatible endpoint)
+    @State private var imageCloudModel: String
+    @State private var imageLocalAddress: String
+    @State private var imageLocalModel: String
+    @State private var imagePreferLocal: Bool
 
     init(
         controller: Controller,
@@ -449,12 +454,19 @@ struct BrainPanel: View {
         let savedQuiet = defaults === UserDefaults.standard
             ? controller.announcementQuietHours
             : SpeakerAnnouncementSettings.loadQuietHours(from: defaults)
+        let savedImageGen = defaults === UserDefaults.standard
+            ? controller.imageGenerationSettings
+            : ImageGenerationSettings.load(from: defaults)
         _cameraGatewayAddress = State(initialValue: savedCamAddr)
         _cameraBindings = State(initialValue: savedCamBindings)
         _defaultAnnouncementSpeakerID = State(initialValue: savedSpeakerID)
         _quietHoursEnabled = State(initialValue: savedQuiet.enabled)
         _quietHoursStart = State(initialValue: savedQuiet.startHour)
         _quietHoursEnd = State(initialValue: savedQuiet.endHour)
+        _imageCloudModel = State(initialValue: savedImageGen.cloudModel)
+        _imageLocalAddress = State(initialValue: savedImageGen.localAddress)
+        _imageLocalModel = State(initialValue: savedImageGen.localModel)
+        _imagePreferLocal = State(initialValue: savedImageGen.preferLocal)
     }
 
     // MARK: - Computed Helpers & Synchronization
@@ -540,6 +552,10 @@ struct BrainPanel: View {
         quietHoursEnabled = controller.announcementQuietHours.enabled
         quietHoursStart = controller.announcementQuietHours.startHour
         quietHoursEnd = controller.announcementQuietHours.endHour
+        imageCloudModel = controller.imageGenerationSettings.cloudModel
+        imageLocalAddress = controller.imageGenerationSettings.localAddress
+        imageLocalModel = controller.imageGenerationSettings.localModel
+        imagePreferLocal = controller.imageGenerationSettings.preferLocal
         asrDraft = LocalSpeechSettings.ASRDraft(from: LocalSpeechSettings.savedASR(in: defaults))
         ttsDraft = LocalSpeechSettings.TTSDraft(from: LocalSpeechSettings.savedTTS(in: defaults))
         Task {
@@ -1029,6 +1045,7 @@ struct BrainPanel: View {
                 setupAndHealthDisclosure
                 serviceEndpointsDisclosure
                 cameraAndSpeakerDisclosure
+                imageGenerationDisclosure
                 householdDataDisclosure
                 extensionsDisclosure
                 auditLogDisclosure
@@ -1225,6 +1242,43 @@ struct BrainPanel: View {
                             .controlSize(.small)
                             .onChange(of: localVisionPreferLocal) { saveVisionSettingsOnly(silent: true) }
                     }
+                }
+            }
+            .padding(.top, 8)
+        }
+        .font(.callout)
+    }
+
+    private var imageGenerationDisclosure: some View {
+        let localActive = !imageLocalAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let tag = localActive ? "已配本地端点" : "云端 \(imageCloudModel.isEmpty ? ImageGenerationSettings.defaultCloudModel : imageCloudModel)"
+        return DisclosureGroup("图像生成（可选 · \(tag)）") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("云端画图模型").font(.caption.weight(.semibold))
+                    TextField(ImageGenerationSettings.defaultCloudModel, text: $imageCloudModel)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 160)
+                    Spacer()
+                    Button("应用") { saveImageGenerationSettingsOnly() }
+                        .controlSize(.small)
+                }
+                Text("复用已有 OpenAI 密钥，仅在混合/实时模式下启用；仅本地模式绝不静默上云。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("本地 OpenAI 兼容图像端点（可选，留空禁用）").font(.caption.weight(.semibold))
+                    HStack(spacing: 6) {
+                        TextField("http://127.0.0.1:8188/v1", text: $imageLocalAddress)
+                        TextField("模型名（可选）", text: $imageLocalModel).frame(width: 130)
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    Toggle("混合模式下优先使用本地画图端点", isOn: $imagePreferLocal)
+                        .controlSize(.small)
+                        .onChange(of: imagePreferLocal) { saveImageGenerationSettingsOnly(silent: true) }
                 }
             }
             .padding(.top, 8)
@@ -1881,6 +1935,34 @@ struct BrainPanel: View {
         )
         controller.updateVisionSettings(next, defaults: defaults)
         if !silent { summary = "已更新本地视觉设置" }
+    }
+
+    private func saveImageGenerationSettingsOnly(silent: Bool = false) {
+        let trimmedAddr = imageLocalAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        var validatedAddr = ""
+        if !trimmedAddr.isEmpty {
+            do {
+                let ep = try CompatibleEndpoint(trimmedAddr)
+                try dataPolicy.validateEndpoint(ep, allowLAN: allowLAN)
+                validatedAddr = ep.baseURL.absoluteString
+            } catch {
+                summary = error.localizedDescription
+                return
+            }
+        }
+        let next = ImageGenerationSettings(
+            cloudModel: imageCloudModel,
+            localAddress: validatedAddr,
+            localModel: imageLocalModel,
+            preferLocal: imagePreferLocal
+        )
+        imageCloudModel = next.cloudModel
+        imageLocalAddress = next.localAddress
+        imageLocalModel = next.localModel
+        controller.updateImageGenerationSettings(next, defaults: defaults)
+        if !silent {
+            summary = next.hasLocalEndpoint ? "已保存图像生成设置（含本地兼容端点）" : "已保存图像生成设置"
+        }
     }
 
     private func saveWakeWordSettingsOnly(silent: Bool = false) {

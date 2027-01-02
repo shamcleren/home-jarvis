@@ -117,6 +117,191 @@ public enum JarvisActivity: String, Codable, Sendable {
     case listening, thinking, looking, acting, preview, searchReady
 }
 
+// MARK: - Rich Media Downlink Attachments
+
+public enum MediaAttachmentError: LocalizedError, Equatable, Sendable {
+    case emptyData
+    case exceedsImageLimit(actual: Int, limit: Int)
+    case exceedsFileLimit(actual: Int, limit: Int)
+    case invalidMetadata(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyData:
+            return "附件内容为空，未发送。"
+        case .exceedsImageLimit(let actual, let limit):
+            let actualMB = String(format: "%.1f", Double(actual) / (1024.0 * 1024.0))
+            let limitMB = String(format: "%.0f", Double(limit) / (1024.0 * 1024.0))
+            return "图片体积（\(actualMB) MB）超过 \(limitMB) MB 安全上限，已拒绝发送。"
+        case .exceedsFileLimit(let actual, let limit):
+            let actualMB = String(format: "%.1f", Double(actual) / (1024.0 * 1024.0))
+            let limitMB = String(format: "%.0f", Double(limit) / (1024.0 * 1024.0))
+            return "文件体积（\(actualMB) MB）超过 \(limitMB) MB 安全上限，已拒绝发送。"
+        case .invalidMetadata(let detail):
+            return detail
+        }
+    }
+}
+
+public struct MediaAttachment: Codable, Identifiable, Equatable, Sendable {
+    public enum Kind: String, Codable, Equatable, Sendable {
+        case image
+        case file
+    }
+
+    public static let maxImageBytes = 4 * 1024 * 1024
+    public static let maxFileBytes = 12 * 1024 * 1024
+    public static let maxWirePacketBytes = 18 * 1024 * 1024
+
+    public let id: UUID
+    public let kind: Kind
+    public let filename: String
+    public let mimeType: String
+    public let byteCount: Int
+    public let data: Data
+    public let caption: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, filename, mimeType, byteCount, data, caption
+    }
+
+    public static func sanitizeFilename(_ raw: String, fallback: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedPath = trimmed
+            .replacingOccurrences(of: "\\", with: "/")
+            .split(separator: "/")
+            .last
+            .map(String.init) ?? ""
+        let noControl = String(strippedPath.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+            .replacingOccurrences(of: "..", with: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        let effective = noControl.isEmpty ? fallback : noControl
+        guard effective.count > 120 else { return effective }
+        let ext = (effective as NSString).pathExtension
+        if !ext.isEmpty && ext.count <= 12 {
+            let stemMax = max(1, 120 - ext.count - 1)
+            let stem = String((effective as NSString).deletingPathExtension.prefix(stemMax))
+            return "\(stem).\(ext)"
+        }
+        return String(effective.prefix(120))
+    }
+
+    public static func sanitizeMIMEType(_ raw: String, kind: Kind) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789/+.-")
+        guard !trimmed.isEmpty,
+              trimmed.count <= 100,
+              trimmed.contains("/"),
+              trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return kind == .image ? "image/jpeg" : "application/octet-stream"
+        }
+        return trimmed
+    }
+
+    public static func sanitizeCaption(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let clean = String(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        return String(clean.prefix(160))
+    }
+
+    public static func maxBytes(for kind: Kind) -> Int {
+        switch kind {
+        case .image: maxImageBytes
+        case .file: maxFileBytes
+        }
+    }
+
+    public static func validated(
+        id: UUID = UUID(),
+        kind: Kind,
+        filename: String,
+        mimeType: String,
+        data: Data,
+        caption: String? = nil
+    ) throws -> MediaAttachment {
+        guard !data.isEmpty else {
+            throw MediaAttachmentError.emptyData
+        }
+        switch kind {
+        case .image:
+            if data.count > maxImageBytes {
+                throw MediaAttachmentError.exceedsImageLimit(actual: data.count, limit: maxImageBytes)
+            }
+        case .file:
+            if data.count > maxFileBytes {
+                throw MediaAttachmentError.exceedsFileLimit(actual: data.count, limit: maxFileBytes)
+            }
+        }
+        let fallbackName = kind == .image ? "image.jpg" : "attachment.bin"
+        return MediaAttachment(
+            id: id,
+            kind: kind,
+            filename: sanitizeFilename(filename, fallback: fallbackName),
+            mimeType: sanitizeMIMEType(mimeType, kind: kind),
+            byteCount: data.count,
+            data: data,
+            caption: sanitizeCaption(caption)
+        )
+    }
+
+    public init(
+        id: UUID = UUID(),
+        kind: Kind,
+        filename: String,
+        mimeType: String,
+        byteCount: Int? = nil,
+        data: Data,
+        caption: String? = nil
+    ) {
+        let fallbackName = kind == .image ? "image.jpg" : "attachment.bin"
+        self.id = id
+        self.kind = kind
+        self.filename = Self.sanitizeFilename(filename, fallback: fallbackName)
+        self.mimeType = Self.sanitizeMIMEType(mimeType, kind: kind)
+        self.byteCount = byteCount ?? data.count
+        self.data = data
+        self.caption = Self.sanitizeCaption(caption)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(UUID.self, forKey: .id)
+        let kind = try c.decode(Kind.self, forKey: .kind)
+        let filename = try c.decode(String.self, forKey: .filename)
+        let mimeType = try c.decode(String.self, forKey: .mimeType)
+        let byteCount = try c.decode(Int.self, forKey: .byteCount)
+        let data = try c.decode(Data.self, forKey: .data)
+        let caption = try c.decodeIfPresent(String.self, forKey: .caption)
+        guard byteCount == data.count else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath,
+                debugDescription: "MediaAttachment byteCount mismatch"
+            ))
+        }
+        do {
+            self = try Self.validated(
+                id: id,
+                kind: kind,
+                filename: filename,
+                mimeType: mimeType,
+                data: data,
+                caption: caption
+            )
+        } catch {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath,
+                debugDescription: error.localizedDescription
+            ))
+        }
+    }
+
+    public var formattedByteCount: String {
+        ByteCountFormatter.string(fromByteCount: Int64(byteCount), countStyle: .file)
+    }
+}
+
 public struct Feedback: Codable, Equatable, Sendable {
     public let message: String
     public let pending: UUID?
@@ -131,10 +316,12 @@ public struct Feedback: Codable, Equatable, Sendable {
     public let inProgress: Bool?
     public let activity: JarvisActivity?
     public let observing: String?
+    public let attachments: [MediaAttachment]?
     public init(_ message: String, pending: UUID? = nil, transcript: String? = nil,
                 confidence: String? = nil, answer: String? = nil,
                 actions: [String]? = nil, provider: String? = nil, inProgress: Bool = false, warning: Bool = false, usage:String? = nil,phoneScene:String? = nil,
-                activity:JarvisActivity? = nil, observing:String? = nil) {
+                activity:JarvisActivity? = nil, observing:String? = nil,
+                attachments: [MediaAttachment]? = nil) {
         self.activity = activity
         self.observing = observing
         self.phoneScene = phoneScene
@@ -148,6 +335,26 @@ public struct Feedback: Codable, Equatable, Sendable {
         self.provider = provider
         self.message = message
         self.pending = pending
+        self.attachments = (attachments?.isEmpty == false) ? attachments : nil
+    }
+
+    public func withoutAttachments() -> Feedback {
+        Feedback(
+            message,
+            pending: pending,
+            transcript: transcript,
+            confidence: confidence,
+            answer: answer,
+            actions: actions,
+            provider: provider,
+            inProgress: inProgress == true,
+            warning: warning == true,
+            usage: usage,
+            phoneScene: phoneScene,
+            activity: activity,
+            observing: observing,
+            attachments: nil
+        )
     }
 }
 
@@ -158,6 +365,7 @@ public enum StreamFrameKind: UInt8, Sendable, Equatable {
     case audioDown = 0x02
     case control = 0x03
     case event = 0x04
+    case mediaDown = 0x05
 }
 
 public enum StreamControl: Codable, Equatable, Sendable {
@@ -348,6 +556,7 @@ public enum StreamEvent: Codable, Equatable, Sendable {
     case assistantTranscriptDelta(turnID: UUID, delta: String)
     case assistantAudioDone(turnID: UUID)
     case toolStatus(turnID: UUID, label: String, activity: JarvisActivity, completed: Bool, observing: String?)
+    case mediaAttachment(turnID: UUID, attachment: MediaAttachment)
     case turnDone(turnID: UUID, feedback: Feedback)
     case pending(id: UUID, summary: String)
     case phoneScene(name: String)
@@ -361,6 +570,7 @@ public enum StreamEvent: Codable, Equatable, Sendable {
         case assistantTranscriptDelta
         case assistantAudioDone
         case toolStatus
+        case mediaAttachment
         case turnDone
         case pending
         case phoneScene
@@ -388,6 +598,10 @@ public enum StreamEvent: Codable, Equatable, Sendable {
 
     private enum ToolStatusCodingKeys: String, CodingKey {
         case turnID, label, activity, completed, observing
+    }
+
+    private enum MediaAttachmentCodingKeys: String, CodingKey {
+        case turnID, attachment
     }
 
     private enum TurnDoneCodingKeys: String, CodingKey {
@@ -446,6 +660,12 @@ public enum StreamEvent: Codable, Equatable, Sendable {
                 completed: try nested.decode(Bool.self, forKey: .completed),
                 observing: try nested.decodeIfPresent(String.self, forKey: .observing)
             )
+        case .mediaAttachment:
+            let nested = try container.nestedContainer(keyedBy: MediaAttachmentCodingKeys.self, forKey: .mediaAttachment)
+            self = .mediaAttachment(
+                turnID: try nested.decode(UUID.self, forKey: .turnID),
+                attachment: try nested.decode(MediaAttachment.self, forKey: .attachment)
+            )
         case .turnDone:
             let nested = try container.nestedContainer(keyedBy: TurnDoneCodingKeys.self, forKey: .turnDone)
             self = .turnDone(
@@ -499,6 +719,10 @@ public enum StreamEvent: Codable, Equatable, Sendable {
             try nested.encode(activity, forKey: .activity)
             try nested.encode(completed, forKey: .completed)
             try nested.encodeIfPresent(observing, forKey: .observing)
+        case .mediaAttachment(let turnID, let attachment):
+            var nested = container.nestedContainer(keyedBy: MediaAttachmentCodingKeys.self, forKey: .mediaAttachment)
+            try nested.encode(turnID, forKey: .turnID)
+            try nested.encode(attachment, forKey: .attachment)
         case .turnDone(let turnID, let feedback):
             var nested = container.nestedContainer(keyedBy: TurnDoneCodingKeys.self, forKey: .turnDone)
             try nested.encode(turnID, forKey: .turnID)
@@ -549,8 +773,49 @@ public struct StreamFrame: Equatable, Sendable {
         Self(kind: .control, payload: try JSONEncoder().encode(value))
     }
 
+    private struct MediaDownHeader: Codable {
+        let turnID: UUID
+        let id: UUID
+        let kind: MediaAttachment.Kind
+        let filename: String
+        let mimeType: String
+        let byteCount: Int
+        let caption: String?
+    }
+
     public static func event(_ value: StreamEvent) throws -> Self {
         Self(kind: .event, payload: try JSONEncoder().encode(value))
+    }
+
+    /// Encodes a validated rich-media downlink attachment into a compact binary frame (zero base64 overhead).
+    public static func mediaDown(turnID: UUID, attachment: MediaAttachment) throws -> Self {
+        let validated = try MediaAttachment.validated(
+            id: attachment.id,
+            kind: attachment.kind,
+            filename: attachment.filename,
+            mimeType: attachment.mimeType,
+            data: attachment.data,
+            caption: attachment.caption
+        )
+        let header = MediaDownHeader(
+            turnID: turnID,
+            id: validated.id,
+            kind: validated.kind,
+            filename: validated.filename,
+            mimeType: validated.mimeType,
+            byteCount: validated.byteCount,
+            caption: validated.caption
+        )
+        let headerData = try JSONEncoder().encode(header)
+        guard headerData.count <= 16_384 else {
+            throw MediaAttachmentError.invalidMetadata("附件元数据超出限制")
+        }
+        var headerLen = UInt32(headerData.count).bigEndian
+        var payload = Data(capacity: 4 + headerData.count + validated.data.count)
+        withUnsafeBytes(of: &headerLen) { payload.append(contentsOf: $0) }
+        payload.append(headerData)
+        payload.append(validated.data)
+        return Self(kind: .mediaDown, payload: payload)
     }
 
     public func decodeControl() -> StreamControl? {
@@ -561,6 +826,27 @@ public struct StreamFrame: Equatable, Sendable {
     public func decodeEvent() -> StreamEvent? {
         guard kind == .event else { return nil }
         return try? JSONDecoder().decode(StreamEvent.self, from: payload)
+    }
+
+    public func decodeMediaDown() -> (turnID: UUID, attachment: MediaAttachment)? {
+        guard kind == .mediaDown, payload.count > 4 else { return nil }
+        let headerLen = payload.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
+        guard (2...16_384).contains(headerLen), payload.count > 4 + headerLen else { return nil }
+        let headerSlice = payload.subdata(in: 4..<(4 + headerLen))
+        guard let header = try? JSONDecoder().decode(MediaDownHeader.self, from: headerSlice) else { return nil }
+        let body = payload.subdata(in: (4 + headerLen)..<payload.count)
+        guard body.count == header.byteCount,
+              let attachment = try? MediaAttachment.validated(
+                id: header.id,
+                kind: header.kind,
+                filename: header.filename,
+                mimeType: header.mimeType,
+                data: body,
+                caption: header.caption
+              ) else {
+            return nil
+        }
+        return (header.turnID, attachment)
     }
 }
 
@@ -590,8 +876,23 @@ public final class RealtimeLink: @unchecked Sendable {
     }
 
     public func send(_ event: StreamEvent) {
+        if case .mediaAttachment(let turnID, let attachment) = event {
+            _ = sendAttachment(turnID: turnID, attachment: attachment)
+            return
+        }
         guard let frame = try? StreamFrame.event(event) else { return }
         send(frame)
+    }
+
+    /// Sends a validated rich-media downlink attachment via binary `.mediaDown` framing.
+    /// Returns `false` and refuses to transmit if the attachment violates size caps.
+    @discardableResult
+    public func sendAttachment(turnID: UUID, attachment: MediaAttachment) -> Bool {
+        guard let frame = try? StreamFrame.mediaDown(turnID: turnID, attachment: attachment) else {
+            return false
+        }
+        send(frame)
+        return true
     }
 
     public func close() {
@@ -1037,7 +1338,7 @@ public final class Client {
     private func receive(_ connection: NWConnection, progress: @escaping Remote.Progress,
                          complete: @escaping RemoteCompletion) {
         guard link === connection else { return }
-        Packet.receive(on:connection,limit:32768) { [weak self] bytes in
+        Packet.receive(on:connection,limit:MediaAttachment.maxWirePacketBytes) { [weak self] bytes in
             Task { @MainActor in
                 guard let self, self.link === connection else { return }
                 guard let feedback = try? JSONDecoder().decode(Feedback.self,from:bytes) else {
@@ -1068,6 +1369,42 @@ public final class PersistentClient {
     public enum Route: String, Equatable, Sendable {
         case lan
         case remote
+    }
+
+    /// Snapshot of active network interfaces reported by `NWPathMonitor`.
+    public struct NetworkPathSnapshot: Equatable, Sendable {
+        public let isSatisfied: Bool
+        public let usesWiFiOrWired: Bool
+        public let usesCellular: Bool
+        public let signature: String
+
+        public init(isSatisfied: Bool, usesWiFiOrWired: Bool, usesCellular: Bool, signature: String) {
+            self.isSatisfied = isSatisfied
+            self.usesWiFiOrWired = usesWiFiOrWired
+            self.usesCellular = usesCellular
+            self.signature = signature
+        }
+
+        public var isCellularOnly: Bool {
+            isSatisfied && usesCellular && !usesWiFiOrWired
+        }
+
+        static func from(_ path: NWPath) -> NetworkPathSnapshot {
+            let satisfied = path.status == .satisfied
+            let wifiOrWired = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+            let cellular = path.usesInterfaceType(.cellular)
+            let ifaceSignature = path.availableInterfaces
+                .map { "\($0.name):\($0.type)" }
+                .sorted()
+                .joined(separator: ",")
+            let sig = "\(satisfied ? "up" : "down")|\(wifiOrWired ? "lan" : "nolan")|\(cellular ? "cell" : "nocell")|\(ifaceSignature)"
+            return NetworkPathSnapshot(
+                isSatisfied: satisfied,
+                usesWiFiOrWired: wifiOrWired,
+                usesCellular: cellular,
+                signature: sig
+            )
+        }
     }
 
     private final class Wire: @unchecked Sendable {
@@ -1152,6 +1489,10 @@ public final class PersistentClient {
     }
 
     private let wire = Wire()
+    private let pathMonitorQueue = DispatchQueue(label: "local.homejarvis.link.pathmonitor")
+    private var pathMonitor: NWPathMonitor?
+    private var pathDebounceTask: Task<Void, Never>?
+    private var currentPath: NetworkPathSnapshot?
     private var pairing: Pairing?
     private var connection: NWConnection?
     private var heartbeatTask: Task<Void, Never>?
@@ -1170,6 +1511,9 @@ public final class PersistentClient {
     public var remoteProbeTimeout: Duration = .seconds(5)
     public var reconnectBaseDelay: Duration = .milliseconds(250)
     public var reconnectMaxDelay: Duration = .seconds(4)
+    public var pathChangeDebounceDelay: Duration = .milliseconds(350)
+    /// Exposed internally so tests can disable real OS path callbacks while exercising deterministic snapshots.
+    var enableSystemPathMonitor = true
 
     private var preferRemoteOnNextTry = false
 
@@ -1210,9 +1554,10 @@ public final class PersistentClient {
         shouldRun = true
         suspended = false
         retryAttempt = 0
-        preferRemoteOnNextTry = false
+        preferRemoteOnNextTry = currentPath?.isCellularOnly == true
         reconnectTask?.cancel()
         reconnectTask = nil
+        startPathMonitorIfNeeded()
         openConnection()
     }
 
@@ -1223,6 +1568,7 @@ public final class PersistentClient {
         retryAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
+        startPathMonitorIfNeeded()
         openConnection()
     }
 
@@ -1230,6 +1576,7 @@ public final class PersistentClient {
     public func suspendForBackground() {
         guard shouldRun else { return }
         suspended = true
+        stopPathMonitor()
         reconnectTask?.cancel()
         reconnectTask = nil
         teardownConnection(keepBuffer: false)
@@ -1242,9 +1589,10 @@ public final class PersistentClient {
         if suspended {
             suspended = false
             retryAttempt = 0
-            preferRemoteOnNextTry = false
+            preferRemoteOnNextTry = currentPath?.isCellularOnly == true
             reconnectTask?.cancel()
             reconnectTask = nil
+            startPathMonitorIfNeeded()
             openConnection()
             return
         }
@@ -1255,10 +1603,103 @@ public final class PersistentClient {
         shouldRun = false
         suspended = false
         retryAttempt = 0
+        stopPathMonitor()
         reconnectTask?.cancel()
         reconnectTask = nil
         teardownConnection(keepBuffer: false)
         state = .disconnected
+    }
+
+    private func startPathMonitorIfNeeded() {
+        guard enableSystemPathMonitor, pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let snapshot = NetworkPathSnapshot.from(path)
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathUpdate(snapshot)
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: pathMonitorQueue)
+    }
+
+    private func stopPathMonitor() {
+        pathDebounceTask?.cancel()
+        pathDebounceTask = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    /// Debounces native `NWPathMonitor` transitions and proactively rebuilds stale sockets when
+    /// switching between Wi-Fi and 5G/Tailscale instead of waiting 45–65s for heartbeat timeout.
+    func handleNetworkPathUpdate(_ snapshot: NetworkPathSnapshot) {
+        let previous = currentPath
+        currentPath = snapshot
+        guard shouldRun, !suspended, let pair = pairing else { return }
+        let hasRemote = pair.remoteHost.map(Pairing.isValidRemoteHost) == true
+
+        // First baseline callback: only intervene if we started on LAN while already cellular-only.
+        if previous == nil {
+            if snapshot.isCellularOnly && hasRemote && activeRoute == .lan {
+                scheduleDebouncedPathSwitch(snapshot: snapshot, hasRemote: hasRemote)
+            }
+            return
+        }
+        guard previous?.signature != snapshot.signature else { return }
+        scheduleDebouncedPathSwitch(snapshot: snapshot, hasRemote: hasRemote)
+    }
+
+    private func scheduleDebouncedPathSwitch(snapshot: NetworkPathSnapshot, hasRemote: Bool) {
+        pathDebounceTask?.cancel()
+        let delay = pathChangeDebounceDelay
+        pathDebounceTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, self.shouldRun, !self.suspended else { return }
+            guard self.currentPath == snapshot else { return }
+            self.applyNetworkPathTransition(snapshot, hasRemote: hasRemote)
+        }
+    }
+
+    private func applyNetworkPathTransition(_ snapshot: NetworkPathSnapshot, hasRemote: Bool) {
+        guard shouldRun, !suspended, pairing != nil else { return }
+        guard snapshot.isSatisfied else {
+            lastError = "当前网络不可用，等待网络恢复…"
+            teardownConnection(keepBuffer: false)
+            state = .disconnected
+            return
+        }
+        if snapshot.isCellularOnly && hasRemote {
+            preferRemoteOnNextTry = true
+            retryAttempt = 0
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            if activeRoute != .remote || state == .disconnected {
+                lastError = "已切换蜂窝网络，正在直连远程地址…"
+                teardownConnection(keepBuffer: true)
+                state = .disconnected
+                openConnection()
+            } else {
+                // Already on remote route, but interface signature changed (e.g. Tailscale utun refreshed): rebuild proactively.
+                lastError = "网络已切换，正在重建远程连接…"
+                teardownConnection(keepBuffer: true)
+                state = .disconnected
+                openConnection()
+            }
+            return
+        }
+
+        // Wi-Fi / wired interface available or interface switched:
+        // prefer LAN when returning to Wi-Fi, and proactively rebuild stale sockets without waiting for heartbeat timeout.
+        if snapshot.usesWiFiOrWired {
+            preferRemoteOnNextTry = false
+        }
+        retryAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        lastError = snapshot.usesWiFiOrWired ? "网络已切换，正在重新连接 Mac…" : "网络变化，正在重连…"
+        teardownConnection(keepBuffer: true)
+        state = .disconnected
+        openConnection()
     }
 
     /// Sends raw 24 kHz mono Int16 PCM directly on the serial wire queue.
@@ -1312,7 +1753,8 @@ public final class PersistentClient {
             return
         }
         let hasRemote = pair.remoteHost.map(Pairing.isValidRemoteHost) == true
-        let useRemote = hasRemote && preferRemoteOnNextTry
+        let cellularOnly = currentPath?.isCellularOnly == true
+        let useRemote = hasRemote && (preferRemoteOnNextTry || cellularOnly)
         let targetHost = useRemote ? (pair.remoteHost ?? pair.host) : pair.host
         let timeout: Duration = useRemote ? remoteProbeTimeout : (hasRemote ? lanProbeTimeout : .seconds(3))
 
@@ -1402,7 +1844,7 @@ public final class PersistentClient {
 
     private func receiveLoop(_ conn: NWConnection) {
         let wire = self.wire
-        Packet.receive(on: conn, limit: 65536, onClose: { [weak self, weak conn] in
+        Packet.receive(on: conn, limit: MediaAttachment.maxWirePacketBytes, onClose: { [weak self, weak conn] in
             Task { @MainActor in
                 guard let self, let conn, self.connection === conn else { return }
                 self.handleDrop(conn)
@@ -1418,6 +1860,18 @@ public final class PersistentClient {
                     guard let self, let conn, self.connection === conn else { return }
                     self.lastReceivedAt = .now
                     self.onAudioDown?(frame.payload)
+                    self.receiveLoop(conn)
+                }
+                return
+            }
+            if frame.kind == .mediaDown {
+                let decoded = frame.decodeMediaDown()
+                Task { @MainActor in
+                    guard let self, let conn, self.connection === conn else { return }
+                    self.lastReceivedAt = .now
+                    if let (turnID, attachment) = decoded {
+                        self.onEvent?(.mediaAttachment(turnID: turnID, attachment: attachment))
+                    }
                     self.receiveLoop(conn)
                 }
                 return

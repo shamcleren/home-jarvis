@@ -187,17 +187,22 @@ public struct SpeakerAnnouncementResult: Equatable, Sendable {
     public let usedAnnounceFlag: Bool
     public let spokenReply: String
     public let detail: String
+    /// True when audio delivery was verified by `LANAudioBroadcaster` while HA's blocking `play_media`
+    /// call (e.g. Apple TV / HomePod `pyatv`) continues settling gracefully in the background.
+    public let backgroundInFlight: Bool
 
     public init(
         verified: Bool,
         usedAnnounceFlag: Bool,
         spokenReply: String,
-        detail: String
+        detail: String,
+        backgroundInFlight: Bool = false
     ) {
         self.verified = verified
         self.usedAnnounceFlag = usedAnnounceFlag
         self.spokenReply = spokenReply
         self.detail = detail
+        self.backgroundInFlight = backgroundInFlight
     }
 }
 
@@ -314,14 +319,34 @@ public struct HomeHub: Sendable {
         return data
     }
 
+    private final class AtomicFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func set() { lock.withLock { value = true } }
+        func get() -> Bool { lock.withLock { value } }
+    }
+
+    private enum AnnounceRaceEvent: Sendable {
+        case haFinished(Result<SpeakerAnnouncementResult, Error>)
+        case deliveryVerified
+    }
+
     /// Pushes an internal LAN WAV announcement URL to one or more `media_player.*` entities via
     /// `POST /api/services/media_player/play_media`, strictly gated by an `ExecutionPolicy`-issued
-    /// `SpeakerResolvedAnnouncement` token. Automatically retries once without `"announce": true` if a
-    /// target integration returns HTTP 400 or 500.
+    /// `SpeakerResolvedAnnouncement` token.
+    ///
+    /// - Uses a 30 s per-request timeout so blocking integrations (such as HomePod / `pyatv`) are never prematurely aborted.
+    /// - Retries once without `"announce": true` ONLY when HA explicitly returns HTTP 400 / 422 / 500 AND audio has not been delivered.
+    ///   NEVER retries on network timeout (`URLError.timedOut`), preventing double-play and 22 s stall loops.
+    /// - When `deliveryWaiter` confirms the speaker has completely pulled the WAV and no HA 4xx/5xx arrives within
+    ///   `postDeliveryGraceMs` (default 300 ms), returns `verified == true` immediately while letting HA finish in the background.
     public func announce(
         _ approved: SpeakerResolvedAnnouncement,
         mediaURL: URL,
-        timeoutSeconds: TimeInterval = 15.0
+        timeoutSeconds: TimeInterval = 30.0,
+        deliveryWaiter: (@Sendable () async -> Bool)? = nil,
+        postDeliveryGraceMs: Int = 300,
+        onBackgroundSettled: (@Sendable () -> Void)? = nil
     ) async throws -> SpeakerAnnouncementResult {
         guard !approved.targets.isEmpty,
               approved.targets.allSatisfy(\.isMediaPlayer) else {
@@ -335,52 +360,123 @@ public struct HomeHub: Sendable {
         }
 
         let entityIDs = approved.targets.map(\.entity)
-        let entityValue: Any = entityIDs.count == 1 ? entityIDs[0] : entityIDs
-        let primaryBody: [String: Any] = [
-            "entity_id": entityValue,
-            "media_content_id": mediaURL.absoluteString,
-            "media_content_type": "music",
-            "announce": true
-        ]
-
-        let (_, firstCode) = try await requestRaw(
-            "services/media_player/play_media",
-            body: primaryBody,
-            timeoutInterval: timeoutSeconds
-        )
         let label = approved.targetNamesSummary
-        if (200..<300).contains(firstCode) {
-            return SpeakerAnnouncementResult(
-                verified: true,
-                usedAnnounceFlag: true,
-                spokenReply: "已在\(label)播报了。",
-                detail: "已通过 \(label) 播报（announce）"
-            )
-        }
+        let deliveredFlag = AtomicFlag()
+        let hubCopy = self
 
-        if firstCode == 400 || firstCode == 500 {
-            let fallbackBody: [String: Any] = [
+        @Sendable func runHTTPRequest() async throws -> SpeakerAnnouncementResult {
+            let entityValue: Any = entityIDs.count == 1 ? entityIDs[0] : entityIDs
+            let primaryBody: [String: Any] = [
                 "entity_id": entityValue,
                 "media_content_id": mediaURL.absoluteString,
-                "media_content_type": "music"
+                "media_content_type": "music",
+                "announce": true
             ]
-            let (_, retryCode) = try await requestRaw(
+
+            // Never retry on timeout / transport error; `requestRaw` throws directly.
+            let (_, firstCode) = try await hubCopy.requestRaw(
                 "services/media_player/play_media",
-                body: fallbackBody,
+                body: primaryBody,
                 timeoutInterval: timeoutSeconds
             )
-            if (200..<300).contains(retryCode) {
+            if (200..<300).contains(firstCode) {
                 return SpeakerAnnouncementResult(
                     verified: true,
-                    usedAnnounceFlag: false,
+                    usedAnnounceFlag: true,
                     spokenReply: "已在\(label)播报了。",
-                    detail: "已通过 \(label) 播报（兼容模式）"
+                    detail: "已通过 \(label) 播报（announce）"
                 )
             }
-            throw Problem.message("音箱「\(label)」播报失败（HTTP \(retryCode)），请检查 Home Assistant 与音箱连接状态。")
+
+            // Retry once without `announce` ONLY for explicit schema/integration rejection (HTTP 400 / 422 / 500)
+            // and only if the speaker did NOT already pull the audio clip.
+            if (firstCode == 400 || firstCode == 422 || firstCode == 500) && !deliveredFlag.get() {
+                let fallbackBody: [String: Any] = [
+                    "entity_id": entityValue,
+                    "media_content_id": mediaURL.absoluteString,
+                    "media_content_type": "music"
+                ]
+                let (_, retryCode) = try await hubCopy.requestRaw(
+                    "services/media_player/play_media",
+                    body: fallbackBody,
+                    timeoutInterval: timeoutSeconds
+                )
+                if (200..<300).contains(retryCode) {
+                    return SpeakerAnnouncementResult(
+                        verified: true,
+                        usedAnnounceFlag: false,
+                        spokenReply: "已在\(label)播报了。",
+                        detail: "已通过 \(label) 播报（兼容模式）"
+                    )
+                }
+                throw Problem.message("音箱「\(label)」播报失败（HTTP \(retryCode)），请检查 Home Assistant 与音箱连接状态。")
+            }
+
+            throw Problem.message("音箱「\(label)」播报失败（HTTP \(firstCode)），请检查 Home Assistant 权限与音箱在线状态。")
         }
 
-        throw Problem.message("音箱「\(label)」播报失败（HTTP \(firstCode)），请检查 Home Assistant 权限与音箱在线状态。")
+        guard let deliveryWaiter else {
+            return try await runHTTPRequest()
+        }
+
+        let (stream, continuation) = AsyncStream<AnnounceRaceEvent>.makeStream()
+        let haFinishedFlag = AtomicFlag()
+        let returnedEarlyFlag = AtomicFlag()
+
+        let haTask = Task<Void, Never> {
+            let outcome: Result<SpeakerAnnouncementResult, Error>
+            do {
+                outcome = .success(try await runHTTPRequest())
+            } catch {
+                outcome = .failure(error)
+            }
+            haFinishedFlag.set()
+            continuation.yield(.haFinished(outcome))
+            if returnedEarlyFlag.get() {
+                onBackgroundSettled?()
+            }
+        }
+
+        let graceMs = max(0, postDeliveryGraceMs)
+        let deliveryTask = Task<Void, Never> {
+            let delivered = await deliveryWaiter()
+            guard delivered, !Task.isCancelled else { return }
+            deliveredFlag.set()
+            if graceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(graceMs))
+            }
+            guard !Task.isCancelled, !haFinishedFlag.get() else { return }
+            continuation.yield(.deliveryVerified)
+        }
+
+        for await event in stream {
+            switch event {
+            case .haFinished(let result):
+                deliveryTask.cancel()
+                continuation.finish()
+                return try result.get()
+            case .deliveryVerified:
+                if haFinishedFlag.get() {
+                    continue
+                }
+                returnedEarlyFlag.set()
+                deliveryTask.cancel()
+                continuation.finish()
+                // Keep `haTask` running in the background so pyatv / HomePod finishes cleanly before clip teardown.
+                _ = haTask
+                return SpeakerAnnouncementResult(
+                    verified: true,
+                    usedAnnounceFlag: true,
+                    spokenReply: "已在\(label)播报了。",
+                    detail: "已通过 \(label) 播报（音频已送达）",
+                    backgroundInFlight: true
+                )
+            }
+        }
+
+        deliveryTask.cancel()
+        haTask.cancel()
+        throw Problem.message("音箱「\(label)」播报已中断。")
     }
 
     private struct State:Decodable {

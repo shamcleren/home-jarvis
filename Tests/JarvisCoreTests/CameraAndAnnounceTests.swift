@@ -198,8 +198,8 @@ struct CameraAndAnnounceTests {
         #expect(seenTimeout.get() == CameraGatewayClient.snapshotTimeoutSeconds)
         #expect(CameraGatewayClient.snapshotTimeoutSeconds == 15.0)
         #expect(seenURL.get() == "http://192.168.1.50:1984/api/frame.jpeg?src=xiaomi_cam4")
-        #expect(snapshot.width == 1280)
-        #expect(snapshot.height == 720)
+        #expect(snapshot.width == 1024)
+        #expect(snapshot.height == 576)
         #expect(snapshot.jpegData.count <= VisionRouter.maxImageBytes)
         #expect(snapshot.sourceLabel == "go2rtc")
         #expect(createdImageOrCameraFiles.isEmpty, "Camera snapshot & downsampling must leave 0 image/snapshot files on disk")
@@ -358,11 +358,11 @@ struct CameraAndAnnounceTests {
         let pcm = makeSyntheticPCM24k(durationMs: 200, amplitude: 0.25) // ~4800 samples = 9600 bytes
         let wav = try AnnouncementAudioProcessor.prepareAnnouncementWAV(pcm: pcm)
         #expect(LocalAudioCodec.startsWithRIFF(wav))
-        // 0.35s lead (8400) + 0.20s speech (4800) + 0.35s trail (8400) = 21600 samples = 43200 bytes + 44 header
-        #expect(wav.count == 44 + 43_200)
+        // 0.20s lead (4800) + 0.20s speech (4800) + 0.20s trail (4800) = 14400 samples = 28800 bytes + 44 header
+        #expect(wav.count == 44 + 28_800)
 
         let payload = wav.dropFirst(44)
-        let leadSamples = 8400
+        let leadSamples = 4800
         // Verify leading silence is all zero.
         let leadAllZero = payload.prefix(leadSamples * 2).allSatisfy { $0 == 0 }
         #expect(leadAllZero)

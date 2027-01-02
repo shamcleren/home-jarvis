@@ -129,7 +129,13 @@ import VisionKit
             }
         }
         persistent.onRouteChange = { [weak self] route in
-            self?.activeRoute = route
+            guard let self else { return }
+            self.activeRoute = route
+            if self.sending && self.connectionState != .connected {
+                self.status = route == .remote ? "正在切换远程连接并发送…" : "正在连接 Mac 并发送…"
+            } else if self.connectionState == .connecting {
+                self.status = route == .remote ? "正在通过远程地址连接 Mac…" : "正在连接家中 Mac…"
+            }
         }
         persistent.onEvent = { [weak self] event in
             self?.handleStreamEvent(event)
@@ -387,15 +393,18 @@ import VisionKit
         } else {
             sending = true
             history.recordToolStatus(id: turnID, label: "我想想…", activity: .thinking, completed: false)
-            status = connectionState == .connected ? "我想想…" : "正在连接 Mac 并发送…"
+            status = connectionState == .connected
+                ? "我想想…"
+                : (activeRoute == .remote ? "正在切换远程连接并发送…" : "正在连接 Mac 并发送…")
             if connectionState != .connected {
                 commitTimeout?.cancel()
                 commitTimeout = Task { @MainActor [weak self] in
-                    do { try await Task.sleep(for: .seconds(6)) } catch { return }
+                    // Exceeds LAN 1.5s + remote 5s + TLS handshake + path debounce budget (>= 10s).
+                    do { try await Task.sleep(for: .seconds(12)) } catch { return }
                     guard let self, self.sending, self.activeTurnID == turnID, self.connectionState != .connected else { return }
                     self.sending = false
                     self.turn = PhoneTurnState()
-                    let msg = self.persistent.lastError ?? "暂时连不上 Mac，请检查局域网和 Mac 端是否运行"
+                    let msg = self.persistent.lastError ?? "暂时连不上 Mac，请检查局域网、Tailscale 远程网络和 Mac 端是否运行"
                     self.history.finishTurn(id: turnID, feedback: Feedback(msg, warning: true))
                     self.status = msg
                 }
@@ -537,6 +546,11 @@ import VisionKit
             }
             history.recordToolStatus(id: turnID, label: label, activity: activity, completed: completed, observing: observing)
             status = label
+
+        case .mediaAttachment(let turnID, let attachment):
+            guard activeTurnID == nil || activeTurnID == turnID else { return }
+            turn.acknowledge(turnID)
+            history.appendAttachment(id: turnID, attachment: attachment)
 
         case .turnDone(let turnID, let reply):
             guard activeTurnID == nil || activeTurnID == turnID else { return }
@@ -908,6 +922,7 @@ private struct RemoteScreen: View {
                 phone.history = Timeline()
                 phone.feedback = nil
                 phone.status = "已配对"
+                RichMediaPreviewCache.clearAll()
             }
         }
         .alert("无法扫描", isPresented: Binding(get: { scanError != nil }, set: { if !$0 { scanError = nil } })) {

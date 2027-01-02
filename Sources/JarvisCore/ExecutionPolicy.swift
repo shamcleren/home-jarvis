@@ -783,6 +783,24 @@ public enum ExecutionPolicy {
             return .allow(risk: .standardWrite, resolvedHome: [])
         }
 
+        // 5c. Rich-media downlink delivery (`send_mac_screen`, `send_library_file`, `generate_image`).
+        if steps.allSatisfy({ $0.action.isRichMediaDelivery }) {
+            guard steps.count == 1, let only = steps.first else {
+                return .deny(message: "发送截屏、发文件或画画请一次说一项。")
+            }
+            switch only.action {
+            case .sendMacScreen, .sendLibraryFile:
+                if memberRole.isRestricted {
+                    return .deny(message: FamilyRole.restrictedActionPrompt)
+                }
+                return .allow(risk: .readOnly, resolvedHome: [])
+            case .generateImage:
+                return .allow(risk: .lowRisk, resolvedHome: [])
+            default:
+                return .deny(message: "这个操作暂时不支持。")
+            }
+        }
+
         // 6. Low-risk local media playback and system-audio controls.
         if steps.allSatisfy({ $0.action == .systemStatus }) {
             return .allow(risk: .readOnly, resolvedHome: [])
@@ -822,15 +840,103 @@ public enum ExecutionPolicy {
         return cameraLookSuppressionMarkers.contains(where: compact.contains)
     }
 
+    private static let richMediaSendSuppressionMarkers = [
+        "先别", "别把", "不要把", "不用把", "千万别", "先不要", "先不用", "不必", "无需",
+        "别发", "不要发", "不用发", "先别发", "别截", "不要截", "不用截", "先别截",
+        "别画", "不要画", "不用画", "先别画", "别传", "不要传", "不用传", "先别传",
+        "算了", "取消", "他说", "她说", "刚才说", "刚说", "转述", "引用",
+        "如果", "假如", "要是", "万一", "「", "」", "“", "”", "\""
+    ]
+
+    public static func isRichMediaSendSuppressedByUtterance(_ raw: String) -> Bool {
+        let compact = raw.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return false }
+        return richMediaSendSuppressionMarkers.contains(where: compact.contains)
+    }
+
+    public enum RichMediaGateDecision: Equatable, Sendable {
+        case allow
+        case deny(message: String)
+    }
+
+    /// Permission & utterance guardrail for `send_mac_screen`:
+    /// strictly `owner`/`member` only (`child`/`guest` hard-denied) and negation/quote suppressed.
+    public static func evaluateSendMacScreen(
+        utterance: String,
+        memberRole: FamilyRole = .owner
+    ) -> RichMediaGateDecision {
+        guard canCaptureMacScreen(memberRole: memberRole) else {
+            return .deny(message: FamilyRole.restrictedActionPrompt)
+        }
+        if isRichMediaSendSuppressedByUtterance(utterance) {
+            return .deny(message: "好的，那我先不截屏发送。")
+        }
+        return .allow
+    }
+
+    /// Permission, utterance, and path-traversal guardrail for `send_library_file`:
+    /// strictly `owner`/`member` only (`child`/`guest` hard-denied), negation/quote suppressed,
+    /// and rejects `..` traversal / absolute paths before touching the filesystem.
+    public static func evaluateSendLibraryFile(
+        queryOrPath: String,
+        utterance: String,
+        memberRole: FamilyRole = .owner
+    ) -> RichMediaGateDecision {
+        guard !memberRole.isRestricted else {
+            return .deny(message: FamilyRole.restrictedActionPrompt)
+        }
+        if isRichMediaSendSuppressedByUtterance(utterance) {
+            return .deny(message: "好的，那我先不发送文件。")
+        }
+        let clean = queryOrPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else {
+            return .deny(message: "请告诉我要发送哪个白名单文件。")
+        }
+        if clean.hasPrefix("/") || clean.hasPrefix("~") || LibrarySearchEngine.containsPathTraversal(clean) {
+            return .deny(message: "文件路径包含越界访问或路径穿越，已安全拦截。")
+        }
+        return .allow
+    }
+
+    /// Policy & utterance guardrail for `generate_image`, issuing an internal `ImageGenerationRequest` token.
+    public static func evaluateGenerateImage(
+        prompt rawPrompt: String,
+        size rawSize: String? = nil,
+        utterance: String = "",
+        memberRole: FamilyRole = .owner
+    ) -> ImageGenerationDecision {
+        let effectiveUtterance = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !effectiveUtterance.isEmpty, isRichMediaSendSuppressedByUtterance(effectiveUtterance) {
+            return .deny(message: "好的，那我先不画图。")
+        }
+        let stripped = String(rawPrompt.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else {
+            return .deny(message: "请告诉我你想画什么内容。")
+        }
+        let boundedPrompt = String(stripped.prefix(500))
+        let requestedSize = (rawSize ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedSize = ImageGenerationSettings.supportedSizes.contains(requestedSize)
+            ? requestedSize
+            : "1024x1024"
+        return .allow(ImageGenerationRequest(
+            prompt: boundedPrompt,
+            size: normalizedSize,
+            rawUtterance: effectiveUtterance.isEmpty ? boundedPrompt : effectiveUtterance
+        ))
+    }
+
     /// Evaluates an on-demand camera look request and issues an internal `CameraResolvedLook` approval token.
     public static func evaluateCameraLook(
         cameraQuery: String,
         question: String,
         utterance: String,
         bindings: [CameraBinding],
-        memberRole: FamilyRole = .owner
+        memberRole: FamilyRole = .owner,
+        sendPhoto: Bool = false
     ) -> CameraLookDecision {
-        if isCameraLookSuppressedByUtterance(utterance) {
+        if isCameraLookSuppressedByUtterance(utterance)
+            || (sendPhoto && isRichMediaSendSuppressedByUtterance(utterance)) {
             return .deny(message: "好的，那我先不看摄像头画面。")
         }
         guard !bindings.isEmpty else {
@@ -855,7 +961,8 @@ public enum ExecutionPolicy {
         return .allow(CameraResolvedLook(
             binding: matched,
             question: effectiveQ,
-            rawUtterance: utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+            rawUtterance: utterance.trimmingCharacters(in: .whitespacesAndNewlines),
+            sendPhoto: sendPhoto
         ))
     }
 

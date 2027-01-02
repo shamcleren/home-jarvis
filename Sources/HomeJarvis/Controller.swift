@@ -84,6 +84,8 @@ final class Controller {
     @ObservationIgnored let cameraGatewayClient: CameraGatewayClient
     @ObservationIgnored let lanAudioBroadcaster: LANAudioBroadcaster
     @ObservationIgnored let speakerAnnouncementLimiter: SpeakerAnnouncementLimiter
+    @ObservationIgnored let imageGenerator: ImageGenerator
+    @ObservationIgnored var macScreenCaptureOverride: (@Sendable () async throws -> Data)?
     @ObservationIgnored var cloudKeyLoader: (CloudModel) -> String? = BrainSettings.load
     @ObservationIgnored var compatibleCredentialStore: CompatibleSettings.CredentialStore = .keychain
     @ObservationIgnored var speechCredentialStore: LocalSpeechSettings.CredentialStore = .keychain
@@ -104,6 +106,7 @@ final class Controller {
     var librarySearchRoots: [String] = LibrarySearchSettings.loadRoots()
     var persona: AssistantPersona = AssistantPersona.load()
     var visionSettings: LocalVisionSettings = LocalVisionSettings.load()
+    var imageGenerationSettings: ImageGenerationSettings = ImageGenerationSettings.load()
     var wakeWordConfig: WakeWordConfig = WakeWordConfig.load()
     var cameraGatewayAddress: String = CameraSettings.loadGatewayAddress()
     var cameraBindings: [CameraBinding] = CameraSettings.loadBindings()
@@ -139,6 +142,31 @@ final class Controller {
         visionSettings = next
         next.save(to: defaults ?? userDefaults ?? .standard)
         configRevision &+= 1
+    }
+
+    func updateImageGenerationSettings(_ next: ImageGenerationSettings, defaults: UserDefaults? = nil) {
+        imageGenerationSettings = next
+        next.save(to: defaults ?? userDefaults ?? .standard)
+        configRevision &+= 1
+        realtimeHub.refreshSessionConfig()
+    }
+
+    var effectiveRichMediaCapabilities: CompatibleBrain.RichMediaCapabilities {
+        let canMacScreen = pairing != nil && !activeMemberRole.isRestricted
+        let canLibraryFile = !librarySearchRoots.isEmpty && !activeMemberRole.isRestricted
+        let canGenImage: Bool = switch dataPolicy {
+        case .local:
+            imageGenerationSettings.hasLocalEndpoint
+        case .hybrid, .realtime:
+            imageGenerationSettings.hasLocalEndpoint
+                || (brain != nil && !(brain?.model.isGoogle ?? true))
+                || realtimeEnabled
+        }
+        return CompatibleBrain.RichMediaCapabilities(
+            canSendMacScreen: canMacScreen,
+            canSendLibraryFile: canLibraryFile,
+            canGenerateImage: canGenImage
+        )
     }
 
     func updateWakeWordConfig(_ next: WakeWordConfig, defaults: UserDefaults? = nil) {
@@ -463,6 +491,9 @@ final class Controller {
         cameraGatewayClient: CameraGatewayClient = CameraGatewayClient(),
         lanAudioBroadcaster: LANAudioBroadcaster = LANAudioBroadcaster(),
         speakerAnnouncementLimiter: SpeakerAnnouncementLimiter = SpeakerAnnouncementLimiter(),
+        imageGenerator: ImageGenerator = ImageGenerator(),
+        imageGenerationSettings: ImageGenerationSettings? = nil,
+        macScreenCaptureOverride: (@Sendable () async throws -> Data)? = nil,
         familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider? = nil,
         dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)? = nil
     ) {
@@ -482,6 +513,11 @@ final class Controller {
         self.cameraGatewayClient = cameraGatewayClient
         self.lanAudioBroadcaster = lanAudioBroadcaster
         self.speakerAnnouncementLimiter = speakerAnnouncementLimiter
+        self.imageGenerator = imageGenerator
+        self.macScreenCaptureOverride = macScreenCaptureOverride
+        if let imageGenerationSettings {
+            self.imageGenerationSettings = imageGenerationSettings
+        }
         let resolvedWakeConfig = wakeWordConfig ?? WakeWordConfig.load()
         self.wakeWordConfig = resolvedWakeConfig
         self.wakeWordEngine = wakeWordEngine ?? WakeWordEngine(config: resolvedWakeConfig)
@@ -1004,6 +1040,7 @@ final class Controller {
         wakeWordEngine.updateConfig(wakeWordConfig)
         roomAliases = RoomAliasStore.load(from: defaults)
         librarySearchRoots = LibrarySearchSettings.loadRoots(from: defaults)
+        imageGenerationSettings = ImageGenerationSettings.load(from: defaults)
 
         let resolvedPolicy = BrainSettings.dataPolicy(defaults, loadKey: cloudKeyLoader)
         let resolvedAllowLAN = BrainSettings.allowLAN(defaults)
@@ -1678,13 +1715,14 @@ final class Controller {
         }
         defer { pulse.cancel() }
         if brain == nil && (compatibleBrain == nil || shortcut) { reportStep("我来看看…") }
-        func reply(_ answer: String, warning: Bool = false) -> Feedback {
+        func reply(_ answer: String, warning: Bool = false, attachments: [MediaAttachment]? = nil) -> Feedback {
             guard generation == session else { return Feedback("已停止", warning:true) }
             let details = ([answer] + actions).joined(separator: "\n")
             status = receipt + details
             let response = Feedback(status,pending:pending?.id,transcript:transcript,confidence:confidence,
                                     answer:answer,actions:actions,provider:provider,warning:warning,
-                                    usage:UsageMeter.shared.receipt(since:usageBefore),phoneScene:phoneScene)
+                                    usage:UsageMeter.shared.receipt(since:usageBefore),phoneScene:phoneScene,
+                                    attachments: attachments)
             history.update(response)
             onFeedback?(response)
             return response
@@ -2203,12 +2241,14 @@ final class Controller {
             guard !shortcut else { throw Problem.message("请改用语音或手机遥控器查看摄像头。") }
             try Task.checkCancellation()
             guard session == generation else { return Feedback("已停止", warning: true) }
-            reportStep("我来看看摄像头画面…", activity: .looking)
+            let wantPhoto = step.value == 1
+            reportStep(wantPhoto ? "我来拍一下摄像头画面并发送…" : "我来看看摄像头画面…", activity: .looking)
             let outcome = try await performCameraLook(
                 cameraQuery: step.scope ?? "",
                 question: step.text,
                 utterance: sentence,
-                source: auditSource
+                source: auditSource,
+                sendPhoto: wantPhoto
             )
             visionAuditRecordedThisTurn = true
             lastTurnRoute = outcome.route
@@ -2217,7 +2257,58 @@ final class Controller {
                 reportStep(outcome.actionLabel, true, activity: .looking)
                 remember(sentence + " → " + outcome.answer, channel: channel)
             }
-            return reply(outcome.answer, warning: outcome.warning)
+            let attachments = outcome.attachment.map { [$0] }
+            return reply(outcome.answer, warning: outcome.warning, attachments: attachments)
+        }
+        func executeRichMediaStep(_ step: ToolCall, sentence: String) async throws -> Feedback {
+            guard !shortcut else { throw Problem.message("请改用语音或手机遥控器发送图片或文件。") }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            switch step.action {
+            case .sendMacScreen:
+                reportStep("正在截取 Mac 屏幕并发送…", activity: .looking)
+                let outcome = try await performSendMacScreen(utterance: sentence, source: auditSource)
+                visionAuditRecordedThisTurn = true
+                lastTurnRoute = .fastPath
+                guard session == generation else { return Feedback("已停止", warning: true) }
+                if !outcome.warning {
+                    reportStep(outcome.actionLabel, true, activity: .looking)
+                    remember(sentence + " → " + outcome.answer, channel: channel)
+                }
+                return reply(outcome.answer, warning: outcome.warning, attachments: outcome.attachment.map { [$0] })
+
+            case .sendLibraryFile:
+                reportStep("正在查找并打包白名单文件…", activity: .looking)
+                let outcome = await performSendLibraryFile(queryOrPath: step.text, utterance: sentence, source: auditSource)
+                visionAuditRecordedThisTurn = true
+                lastTurnRoute = .fastPath
+                guard session == generation else { return Feedback("已停止", warning: true) }
+                if !outcome.warning {
+                    reportStep(outcome.actionLabel, true, activity: .acting)
+                    remember(sentence + " → " + outcome.answer, channel: channel)
+                }
+                return reply(outcome.answer, warning: outcome.warning, attachments: outcome.attachment.map { [$0] })
+
+            case .generateImage:
+                reportStep("正在为你画图，请稍候…", activity: .acting)
+                let outcome = try await performGenerateImage(
+                    prompt: step.text,
+                    size: step.scope,
+                    utterance: sentence,
+                    source: auditSource
+                )
+                visionAuditRecordedThisTurn = true
+                lastTurnRoute = outcome.route
+                guard session == generation else { return Feedback("已停止", warning: true) }
+                if !outcome.warning {
+                    reportStep(outcome.actionLabel, true, activity: .acting)
+                    remember(sentence + " → " + outcome.answer, channel: channel)
+                }
+                return reply(outcome.answer, warning: outcome.warning, attachments: outcome.attachment.map { [$0] })
+
+            default:
+                return reply("这个操作我暂时还办不到。", warning: true)
+            }
         }
         func executeConfirmedSpeakerAnnounce(_ approval: SpeakerAnnounceApproval) async throws -> Feedback {
             guard ContinuousClock.now < approval.expires else {
@@ -2416,6 +2507,21 @@ final class Controller {
                     // A new unrelated instruction supersedes the previous pending confirmation.
                     pending = nil
                 }
+                // Pre-LLM deterministic fast route for explicit Mac screenshot-to-phone requests (`send_mac_screen`):
+                // enforces role guardrail (`owner`/`member` only) and negation suppression before any ScreenCaptureKit call.
+                if !shortcut && VisionRouter.isSendMacScreenIntent(sentence) {
+                    return try await executeRichMediaStep(ToolCall(.sendMacScreen), sentence: sentence)
+                }
+                // Pre-LLM deterministic fast route for explicit AI image generation (`generate_image`):
+                // enforces ExecutionPolicy + DataPolicy hard gates before any HTTP call.
+                if !shortcut, let drawPrompt = ImageGenerator.detectDrawIntent(sentence) {
+                    return try await executeRichMediaStep(ToolCall(.generateImage, text: drawPrompt), sentence: sentence)
+                }
+                // Pre-LLM deterministic fast route for explicit whitelisted NAS/library file delivery (`send_library_file`):
+                // enforces role guardrail, path-traversal/symlink/key blocklists, and 12 MB cap.
+                if !shortcut, !librarySearchRoots.isEmpty, let fileQuery = LibrarySearchEngine.detectSendFileIntent(sentence) {
+                    return try await executeRichMediaStep(ToolCall(.sendLibraryFile, text: fileQuery), sentence: sentence)
+                }
                 if !shortcut && VisionRouter.isMacScreenInspectIntent(sentence) {
                     reportStep("我看看电脑屏幕…", activity: .looking)
                     let result = try await visionRouter.inspectMacScreen(
@@ -2438,14 +2544,14 @@ final class Controller {
                     }
                     return reply(result.answer, warning: result.warning)
                 }
-                // Pre-LLM deterministic fast route when the user explicitly names a bound camera or asks to view a camera:
+                // Pre-LLM deterministic fast route when the user explicitly names a bound camera or asks to view/capture a camera:
                 // skips fragile local tool selection and still enforces 100% of ExecutionPolicy, DataPolicy, and HA privacy gates.
                 if !shortcut,
                    let explicitCameraIntent = VisionRouter.detectCameraLookIntent(sentence, bindings: cameraBindings),
                    explicitCameraIntent.isExplicitCameraMention {
                     let step = ToolCall(
                         .cameraLook,
-                        value: 0,
+                        value: explicitCameraIntent.sendPhoto ? 1 : 0,
                         text: explicitCameraIntent.question,
                         scope: explicitCameraIntent.cameraAlias
                     )
@@ -2656,7 +2762,7 @@ final class Controller {
                         if let camIntent = naturalCameraIntent, !isHonestRefusal {
                             let step = ToolCall(
                                 .cameraLook,
-                                value: 0,
+                                value: camIntent.sendPhoto ? 1 : 0,
                                 text: camIntent.question,
                                 scope: camIntent.cameraAlias
                             )
@@ -2790,6 +2896,10 @@ final class Controller {
                         _ = try validatedProposal.checked(mediaOnly: false, desktop: false)
                         return try await executeSpeakerAnnounceStep(only, sentence: sentence)
                     }
+                    if validatedProposal.steps.allSatisfy({ $0.action.isRichMediaDelivery }), let only = validatedProposal.steps.first {
+                        _ = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        return try await executeRichMediaStep(only, sentence: sentence)
+                    }
                     // Anti-misroute guardrail: when the user asks a natural visual scene/object question (e.g. "茶几上有什么")
                     // without asking about lights/appliances, intercept a mistaken `home_status` light query and route to `camera_look`.
                     if let camIntent = naturalCameraIntent,
@@ -2798,7 +2908,7 @@ final class Controller {
                        !VisionRouter.mentionsNonCameraHomeDevice(sentence) {
                         let step = ToolCall(
                             .cameraLook,
-                            value: 0,
+                            value: camIntent.sendPhoto ? 1 : 0,
                             text: camIntent.question,
                             scope: camIntent.cameraAlias
                         )
@@ -2952,15 +3062,18 @@ final class Controller {
                     if plan.steps.allSatisfy({ $0.action.isSpeakerAnnounce }), let only = plan.steps.first {
                         return try await executeSpeakerAnnounceStep(only, sentence: sentence)
                     }
+                    if plan.steps.allSatisfy({ $0.action.isRichMediaDelivery }), let only = plan.steps.first {
+                        return try await executeRichMediaStep(only, sentence: sentence)
+                    }
                     if let camIntent = naturalCameraIntent {
                         if plan.steps.isEmpty && !CompatibleResponseGuard.isExplicitHonestRefusal(plan.reply) {
-                            let step = ToolCall(.cameraLook, value: 0, text: camIntent.question, scope: camIntent.cameraAlias)
+                            let step = ToolCall(.cameraLook, value: camIntent.sendPhoto ? 1 : 0, text: camIntent.question, scope: camIntent.cameraAlias)
                             return try await executeCameraLookStep(step, sentence: sentence)
                         }
                         if !plan.steps.isEmpty,
                            plan.steps.allSatisfy({ $0.action == .homeStatus }),
                            !VisionRouter.mentionsNonCameraHomeDevice(sentence) {
-                            let step = ToolCall(.cameraLook, value: 0, text: camIntent.question, scope: camIntent.cameraAlias)
+                            let step = ToolCall(.cameraLook, value: camIntent.sendPhoto ? 1 : 0, text: camIntent.question, scope: camIntent.cameraAlias)
                             return try await executeCameraLookStep(step, sentence: sentence)
                         }
                     }
@@ -3105,6 +3218,7 @@ final class Controller {
             let camAliases = effectiveCameraPromptLabels
             let speakerAliases = effectiveAnnouncementSpeakerAliases
             let defaultSpeaker = resolvedDefaultAnnouncementSpeakerName
+            let richMedia = effectiveRichMediaCapabilities
             if useStreaming || onContentDelta != nil {
                 return try await compatible.planStreaming(
                     text,
@@ -3117,6 +3231,7 @@ final class Controller {
                     cameraAliases: camAliases,
                     speakerAliases: speakerAliases,
                     defaultSpeakerAlias: defaultSpeaker,
+                    richMedia: richMedia,
                     onContentDelta: onContentDelta
                 )
             }
@@ -3130,7 +3245,8 @@ final class Controller {
                 memoryContext: memoryContext,
                 cameraAliases: camAliases,
                 speakerAliases: speakerAliases,
-                defaultSpeakerAlias: defaultSpeaker
+                defaultSpeakerAlias: defaultSpeaker,
+                richMedia: richMedia
             )
         }
         if useStreaming || onContentDelta != nil {
@@ -3703,6 +3819,10 @@ final class Controller {
         history.appendAssistantDelta(id: id, delta: delta)
     }
 
+    func appendRealtimeAttachment(id: UUID, attachment: MediaAttachment) {
+        history.appendAttachment(id: id, attachment: attachment)
+    }
+
     func recordRealtimeStatus(id: UUID, label: String, activity: JarvisActivity, completed: Bool, observing: String? = nil) {
         history.recordToolStatus(id: id, label: label, activity: activity, completed: completed, observing: observing)
         status = label
@@ -4082,6 +4202,10 @@ final class Controller {
         } else {
             memberDesc = activeMemberRole.shortLabel
         }
+        let hasOpenAIKeyForSummary: Bool = (dataPolicy != .local) && (
+            (brain != nil && !(brain?.model.isGoogle ?? true))
+                || realtimeEnabled
+        )
         return AssistantConfigSummary(
             dataPolicy: dataPolicy,
             allowLAN: allowLAN,
@@ -4098,11 +4222,15 @@ final class Controller {
             routineCount: scenes.count,
             memberLabel: memberDesc,
             cameraCount: cameraBindings.count,
-            defaultSpeakerName: resolvedDefaultAnnouncementSpeakerName
+            defaultSpeakerName: resolvedDefaultAnnouncementSpeakerName,
+            imageGenerationLabel: imageGenerationSettings.sanitizedSummary(
+                policy: dataPolicy,
+                hasOpenAIKey: hasOpenAIKeyForSummary
+            )
         )
     }
 
-    // MARK: - Unified On-Demand Camera Look ("Eye") & HA Speaker Announcement ("Mouth")
+    // MARK: - Unified On-Demand Camera Look ("Eye"), Rich Media Delivery & HA Speaker Announcement ("Mouth")
 
     enum SpeakerAnnounceOutcome {
         case executed(spoken: String, detail: String)
@@ -4115,14 +4243,16 @@ final class Controller {
         cameraQuery: String,
         question: String,
         utterance: String,
-        source: AuditSource
-    ) async throws -> (answer: String, warning: Bool, route: AuditRoute, actionLabel: String) {
+        source: AuditSource,
+        sendPhoto: Bool = false
+    ) async throws -> (answer: String, warning: Bool, route: AuditRoute, actionLabel: String, attachment: MediaAttachment?) {
         let decision = ExecutionPolicy.evaluateCameraLook(
             cameraQuery: cameraQuery,
             question: question,
             utterance: utterance,
             bindings: cameraBindings,
-            memberRole: activeMemberRole
+            memberRole: activeMemberRole,
+            sendPhoto: sendPhoto
         )
         let actor = memberName.isEmpty ? "默认成员" : memberName
         switch decision {
@@ -4136,7 +4266,7 @@ final class Controller {
                 actionsExecuted: [],
                 verified: false
             ))
-            return (message, true, .fastPath, "摄像头识图已拦截")
+            return (message, true, .fastPath, "摄像头识图已拦截", nil)
 
         case .allow(let approved):
             let gatewayAddr = cameraGatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4187,9 +4317,265 @@ final class Controller {
                     )
                 }
             )
+            let attachment: MediaAttachment?
+            if approved.sendPhoto, !result.warning, let jpeg = result.snapshotJPEG {
+                let stamp = Self.mediaFilenameTimestamp()
+                let dimText: String
+                if let w = result.snapshotWidth, let h = result.snapshotHeight {
+                    dimText = " · \(w)×\(h)"
+                } else {
+                    dimText = ""
+                }
+                attachment = try? MediaAttachment.validated(
+                    kind: .image,
+                    filename: "\(approved.binding.alias)-\(stamp).jpg",
+                    mimeType: "image/jpeg",
+                    data: jpeg,
+                    caption: "\(approved.binding.alias)\(dimText)"
+                )
+            } else {
+                attachment = nil
+            }
             let label = "\(VisionScene.cameraSnapshot(approved.binding.alias).label)（\(result.provider)）"
-            return (result.answer, result.warning, result.route, label)
+            return (result.answer, result.warning, result.route, label, attachment)
         }
+    }
+
+    /// Unified single entry point for `send_mac_screen` across Compatible, Standard, and Realtime paths.
+    func performSendMacScreen(
+        utterance: String,
+        source: AuditSource
+    ) async throws -> (answer: String, warning: Bool, actionLabel: String, attachment: MediaAttachment?) {
+        let actor = memberName.isEmpty ? "默认成员" : memberName
+        let decision = ExecutionPolicy.evaluateSendMacScreen(
+            utterance: utterance,
+            memberRole: activeMemberRole
+        )
+        if case .deny(let reason) = decision {
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: .fastPath,
+                outbound: .none,
+                summary: "[Mac 截屏发送] 拦截（\(activeMemberRole.shortLabel)）· \(AuditRedactor.redact(utterance)) → \(reason)",
+                actionsExecuted: [],
+                verified: false
+            ))
+            return (reason, true, "Mac 截屏发送已拦截", nil)
+        }
+
+        let started = ContinuousClock.now
+        let rawJPEG: Data
+        if let override = macScreenCaptureOverride {
+            rawJPEG = try await override()
+        } else {
+            rawJPEG = try await VisionRouter.captureMainDisplayJPEG(maxDimension: 1600, quality: 0.80)
+        }
+
+        let resized = try CameraImageProcessor.downsampleToJPEG(
+            rawJPEG,
+            maxDimension: 1600,
+            quality: 0.80,
+            maxOutputBytes: MediaAttachment.maxImageBytes
+        )
+        let stamp = Self.mediaFilenameTimestamp()
+        let attachment = try MediaAttachment.validated(
+            kind: .image,
+            filename: "mac-screen-\(stamp).jpg",
+            mimeType: "image/jpeg",
+            data: resized.data,
+            caption: "Mac 屏幕截图 · \(resized.width)×\(resized.height)"
+        )
+        let elapsed = started.duration(to: .now).components
+        let ms = Int(max(0, elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000))
+        await auditLogStore.record(AuditLogEntry(
+            memberName: actor,
+            source: source,
+            route: .fastPath,
+            outbound: .none,
+            summary: "[Mac 截屏发送] 已截取并下发 \(attachment.filename)（\(resized.width)×\(resized.height)，\(attachment.formattedByteCount)）",
+            actionsExecuted: ["Mac 截屏发送"],
+            verified: true,
+            latencyMs: ms
+        ))
+        return ("已截取当前 Mac 屏幕（\(resized.width)×\(resized.height)）并发送到对话里。", false, "Mac 截屏已发送", attachment)
+    }
+
+    /// Unified single entry point for `send_library_file` across Compatible, Standard, and Realtime paths.
+    func performSendLibraryFile(
+        queryOrPath: String,
+        utterance: String,
+        source: AuditSource
+    ) async -> (answer: String, warning: Bool, actionLabel: String, attachment: MediaAttachment?) {
+        let actor = memberName.isEmpty ? "默认成员" : memberName
+        let gate = ExecutionPolicy.evaluateSendLibraryFile(
+            queryOrPath: queryOrPath,
+            utterance: utterance,
+            memberRole: activeMemberRole
+        )
+        if case .deny(let reason) = gate {
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: .fastPath,
+                outbound: .none,
+                summary: "[白名单文件发送] 拦截（\(activeMemberRole.shortLabel)）· \(AuditRedactor.redact(queryOrPath)) → \(reason)",
+                actionsExecuted: [],
+                verified: false
+            ))
+            return (reason, true, "文件发送已拦截", nil)
+        }
+
+        let started = ContinuousClock.now
+        let outcome = librarySearchEngine.loadFileForDelivery(
+            queryOrRelativePath: queryOrPath,
+            roots: librarySearchRoots,
+            maxBytes: MediaAttachment.maxFileBytes
+        )
+        let elapsed = started.duration(to: .now).components
+        let ms = Int(max(0, elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000))
+
+        switch outcome {
+        case .notConfigured:
+            let msg = "还没在设置里添加 NAS 或文档白名单目录，请先在 Mac 高级设置中添加只读目录。"
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: .fastPath,
+                outbound: .none,
+                summary: "[白名单文件发送] 未配置目录",
+                actionsExecuted: [],
+                verified: false,
+                latencyMs: ms
+            ))
+            return (msg, true, "未配置白名单目录", nil)
+
+        case .rootsUnavailable:
+            let msg = "设置里的 NAS 或文档目录当前未挂载或无法读取，暂时无法发送文件。"
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: .fastPath,
+                outbound: .none,
+                summary: "[白名单文件发送] 目录不可访问",
+                actionsExecuted: [],
+                verified: false,
+                latencyMs: ms
+            ))
+            return (msg, true, "白名单目录不可访问", nil)
+
+        case .blocked(let reason):
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: .fastPath,
+                outbound: .none,
+                summary: "[白名单文件发送] 安全拦截 · \(AuditRedactor.redact(queryOrPath)) → \(reason)",
+                actionsExecuted: [],
+                verified: false,
+                latencyMs: ms
+            ))
+            return (reason, true, "文件安全拦截", nil)
+
+        case .notFound(let query):
+            let msg = "在已添加的白名单目录里没找到「\(query)」对应的文件。"
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: .fastPath,
+                outbound: .none,
+                summary: "[白名单文件发送] 未找到文件 · \(AuditRedactor.redact(query))",
+                actionsExecuted: [],
+                verified: false,
+                latencyMs: ms
+            ))
+            return (msg, true, "未找到目标文件", nil)
+
+        case .ambiguous(let query, let candidates):
+            let list = candidates.joined(separator: "、")
+            let msg = "找到多个和「\(query)」匹配的文件：\(list)，请告诉我要发哪一个。"
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: .fastPath,
+                outbound: .none,
+                summary: "[白名单文件发送] 多个匹配需澄清 · \(AuditRedactor.redact(query))",
+                actionsExecuted: [],
+                verified: false,
+                latencyMs: ms
+            ))
+            return (msg, true, "需明确文件名", nil)
+
+        case .ready(let attachment, let rootName, let relativePath):
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: .fastPath,
+                outbound: .none,
+                summary: "[白名单文件发送] 已发送 \(rootName)/\(relativePath)（\(attachment.formattedByteCount)）",
+                actionsExecuted: ["发送文件 · \(attachment.filename)"],
+                verified: true,
+                latencyMs: ms
+            ))
+            return ("已把「\(attachment.filename)」（\(attachment.formattedByteCount)）发送到对话里了。", false, "已发送文件 · \(attachment.filename)", attachment)
+        }
+    }
+
+    /// Unified single entry point for `generate_image` across Compatible, Standard, and Realtime paths.
+    func performGenerateImage(
+        prompt: String,
+        size: String? = nil,
+        utterance: String,
+        source: AuditSource
+    ) async throws -> (answer: String, warning: Bool, route: AuditRoute, actionLabel: String, attachment: MediaAttachment?) {
+        let actor = memberName.isEmpty ? "默认成员" : memberName
+        let decision = ExecutionPolicy.evaluateGenerateImage(
+            prompt: prompt,
+            size: size,
+            utterance: utterance,
+            memberRole: activeMemberRole
+        )
+        switch decision {
+        case .deny(let reason):
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: .fastPath,
+                outbound: .none,
+                summary: "[AI 绘图] 拦截 · \(AuditRedactor.redact(utterance)) → \(reason)",
+                actionsExecuted: [],
+                verified: false
+            ))
+            return (reason, true, .fastPath, "AI 绘图已拦截", nil)
+
+        case .allow(let approved):
+            // Never touch Keychain for cloud OpenAI credentials when in `.local` DataPolicy!
+            let openAIKey: String? = dataPolicy.allowsCloudModels ? cloudKeyLoader(.luna) : nil
+            let localKey: String? = {
+                guard imageGenerationSettings.hasLocalEndpoint else { return nil }
+                return try? compatibleCredentialStore.load(imageGenerationSettings.localAddress)
+            }()
+            let result = try await imageGenerator.generate(
+                approved,
+                settings: imageGenerationSettings,
+                policy: dataPolicy,
+                allowLAN: allowLAN,
+                openAIKey: openAIKey,
+                localAPIKey: localKey,
+                memberName: actor,
+                auditSource: source,
+                auditStore: auditLogStore
+            )
+            let label = result.warning ? result.provider : "AI 绘图（\(result.provider)）"
+            return (result.answer, result.warning, result.route, label, result.attachment)
+        }
+    }
+
+    private static func mediaFilenameTimestamp() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter.string(from: Date())
     }
 
     /// Unified single entry point for `speaker_announce` across Compatible, Standard, and Realtime paths.
@@ -4284,7 +4670,14 @@ final class Controller {
             )
             publishedClip = clip
 
-            let result = try await currentHub.announce(approved, mediaURL: clip.url)
+            let result = try await currentHub.announce(
+                approved,
+                mediaURL: clip.url,
+                timeoutSeconds: 30.0,
+                deliveryWaiter: { await clip.waitForAudioDelivery() },
+                postDeliveryGraceMs: 300,
+                onBackgroundSettled: { clip.invalidate() }
+            )
             await speakerAnnouncementLimiter.release(entityIDs: entityIDs, recordCooldown: true, now: announcementClock())
 
             let comps = started.duration(to: .now).components

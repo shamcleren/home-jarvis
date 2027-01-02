@@ -13,6 +13,7 @@ INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
 INFOPLIST_KEY_NSMicrophoneUsageDescription = 按住说话时向配对的 Mac 传送语音，免按键时向配对的 Mac 实时发送唤醒后的指令文字。
 INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = 免按键时由设备端识别唤醒词和口令。
 INFOPLIST_KEY_NSCameraUsageDescription = 扫描家庭助手配对码。
+INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = 保存 Jarvis 发来的图片到系统相册。
 INFOPLIST_KEY_NSLocalNetworkUsageDescription = 通过家庭局域网连接 Mac。
 ALWAYS_SEARCH_USER_PATHS = NO
 PRODUCT_BUNDLE_IDENTIFIER = local.homejarvis.remote

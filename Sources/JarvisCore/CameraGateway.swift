@@ -409,11 +409,13 @@ public struct CameraResolvedLook: Equatable, Sendable {
     public let binding: CameraBinding
     public let question: String
     public let rawUtterance: String
+    public let sendPhoto: Bool
 
-    init(binding: CameraBinding, question: String, rawUtterance: String) {
+    init(binding: CameraBinding, question: String, rawUtterance: String, sendPhoto: Bool = false) {
         self.binding = binding
         self.question = question
         self.rawUtterance = rawUtterance
+        self.sendPhoto = sendPhoto
     }
 }
 
@@ -440,8 +442,8 @@ public struct SpeakerResolvedAnnouncement: Equatable, Sendable {
 // MARK: - Pure In-Memory 4K JPEG Downsampler (Zero Disk I/O, Zero Third-Party Dependencies)
 
 public enum CameraImageProcessor {
-    public static let defaultMaxDimension = 1280
-    public static let defaultQuality: Double = 0.78
+    public static let defaultMaxDimension = 1024
+    public static let defaultQuality: Double = 0.76
 
     /// Decodes an incoming JPEG/PNG/HEIC snapshot purely in memory via `ImageIO` and downsamples it
     /// so the longest edge is `<= maxDimension` (e.g. 4K 3840x2160 -> 1280x720) and size `<= maxOutputBytes`.

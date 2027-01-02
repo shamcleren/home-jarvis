@@ -74,6 +74,10 @@ public enum Tool: String, Codable, CaseIterable, Sendable {
     case cameraLook, speakerAnnounce
     public var isCameraLook: Bool { self == .cameraLook }
     public var isSpeakerAnnounce: Bool { self == .speakerAnnounce }
+    case sendMacScreen, sendLibraryFile, generateImage
+    public var isRichMediaDelivery: Bool {
+        [.sendMacScreen, .sendLibraryFile, .generateImage].contains(self)
+    }
     case macAction, openApp, inspect, click, type, enter, tencentSearch, tencentPlay, orcaMessage
 
     public var media: Bool {
@@ -136,10 +140,17 @@ public struct ToolCall: Codable, Equatable, Sendable {
             }
             return true
         case .cameraLook:
-            return value == 0
+            return value == 0 || value == 1
         case .speakerAnnounce:
             let msg = text.trimmingCharacters(in: .whitespacesAndNewlines)
             return value == 0 && !msg.isEmpty && msg.count <= SpeakerAnnouncementSettings.maxMessageLength
+        case .sendMacScreen:
+            return value == 0
+        case .sendLibraryFile:
+            return value == 0 && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .generateImage:
+            let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value == 0 && !prompt.isEmpty
         case .macAction: return value == 0 && MacAction(rawValue:text) != nil
         case .seek: return text.isEmpty && (-3600...3600).contains(value) && value != 0
         case .systemVolume: return text.isEmpty && (0...100).contains(value)
@@ -184,6 +195,9 @@ public struct Plan: Codable, Sendable {
         }
         if steps.contains(where: { $0.action.isCameraLook || $0.action.isSpeakerAnnounce }), steps.count > 1 {
             throw Problem.message("查看摄像头画面或音箱播报请单独说。")
+        }
+        if steps.contains(where: { $0.action.isRichMediaDelivery }), steps.count > 1 {
+            throw Problem.message("发送截屏、发文件或画画请单独说。")
         }
         if steps.contains(where: { $0.action.household }), steps.count > 1 {
             let queries = steps.allSatisfy { $0.action == .homeStatus }
@@ -411,7 +425,8 @@ public struct CloudBrain: Sendable {
         本机运维与文件检索：查 Mac mini 磁盘/内存/服务健康用 macSystemStatus（text=""，value=0）；打开常用观影或系统应用（如 Infuse、IINA、Safari、Chrome、音乐、电视、访达、系统设置）优先用 macOpenApp（text 填应用名，value=0）；搜索已添加的 NAS/影音/文档目录用 librarySearch（text 填关键词，value=0）；遇到关机、重启、睡眠、强制退出进程或删文件等高危要求时只能提案 macDangerousAction（text 填 shutdown/restart/sleep/force_quit/delete_file，value=0），严禁声称已执行。
         家庭日常与复合情景：设提醒/倒计时用 familyTimerAdd（value 填秒数，text 填提醒内容如关火/喝水），查提醒用 familyTimerList，取消提醒用 familyTimerCancel（text 填标签或空串取消全部）；采购清单/待办/备忘增删改查用 familyListAdd/familyListRead/familyListComplete/familyListRemove/familyListClearCompleted（text 填条目，scope 可选列表名）；家庭早安/家居简报用 familyBriefing；触发复合情景（如看电影、晚安）用 familySceneRun（text 填情景名）。
         助手配置管理：用户查询当前设置或修改人设、运行模式（local/hybrid/realtime）、确认严格度、语音音色、唤醒词、房间设备归属、家庭成员或情景配置时，单步调用 assistantConfig（value=0，text 填紧凑 JSON，如 {"action":"get_summary"}、{"action":"set_persona","style":"butler","user_title":"主人"}、{"action":"set_policy","dataPolicy":"local","confirmationMode":"strict","wakeWordEnabled":false}、{"action":"set_voice","voicePreset":"kokoro_zf_xiaoxiao"}）。切勿索要或输出任何 API Key。
-        家用摄像头与音箱播报：当用户要求查看家里某台摄像头实时画面时，单步调用 cameraLook（value=0，scope 填摄像头别名或空串，text 填用户具体问题）；当用户要求通过家里音箱/HomePod 播报或全屋广播一段语音时，单步调用 speakerAnnounce（value=0，scope 填目标音箱别名/全屋/空串，text 填播报内容，不超过 80 字）。否定或转述句严禁调用。
+        家用摄像头与音箱播报：当用户要求查看家里某台摄像头实时画面时，单步调用 cameraLook（value=0，若明确要求拍图发到手机则 value=1，scope 填摄像头别名或空串，text 填用户具体问题）；当用户要求通过家里音箱/HomePod 播报或全屋广播一段语音时，单步调用 speakerAnnounce（value=0，scope 填目标音箱别名/全屋/空串，text 填播报内容，不超过 80 字）。否定或转述句严禁调用。
+        富媒体下行发送与画图：当用户明确要求把 Mac 当前屏幕截屏发到手机时单步调用 sendMacScreen（value=0，text=""）；要求把白名单 NAS/文档目录中的文件发到手机时单步调用 sendLibraryFile（value=0，text 填文件名或相对路径）；要求 AI 画图生成图片时单步调用 generateImage（value=0，text 填画面描述，scope 可选 1024x1024/1024x1536/1536x1024）。否定或转述句严禁调用。
         家电只用家庭工具。每个设备单独一个 step，text 必须精确复制一个「」内的别名，去掉括号，禁止包括类别或合并多个名字。查询多个设备必须分别生成多个 homeStatus。控制用 homeOn、homeOff、homeBrightness（仅调光灯，1到100）、homeTemperature（仅空调，value=16到30整数摄氏度）、homeClimateMode（仅空调，value=0，scope=cool/heat/dry/fan_only/auto）、homePosition（仅窗帘，value=0到100百分比）、homeStop（仅窗帘停止，value=0）、homeFanSpeed（仅风扇，value=0到100百分比）、homeMediaPlayPause（仅媒体播放器，value=0，scope=play/pause）、homeMediaVolume（仅媒体播放器，value=0到100）。传感器（温度/湿度/PM2.5等）仅支持 homeStatus 只读查询，严禁下发控制动作。查询与控制分开。已有场景 homeScene 必须单独调用。组和组内左右键不要重复操作。问哪些灯亮着时查询已配置的灯和照明开关。只执行明确要求的范围，纠正口误后每个目标最多一次，否定的动作不要调用。缺少范围时先追问，未配置的设备提示到「米家」添加，禁止代换、桌面操作或声称已执行。
         通用窗口和导航用 macAction，text 只填以下一个英文操作名：\(MacAction.names)。操作指定应用时先 openApp；还原最小化用 restore，最大化用 maximize。切回上一个应用只用 previousApp。用户纠正窗口位置时只用 leftHalf 或 rightHalf，不重复打开应用。切换标签是 nextTab 或 previousTab，翻页用 pageDown 或 pageUp。读前台应用用 frontApp。不要用键盘输入模拟快捷键。
         openApp 写应用名。窗口操作放最后，inspect 写问题，click 写控件，type 写原文，enter 必须最后。发送、提交、删除需用户确认。orcaMessage 仅填消息。腾讯视频搜片并播放时 steps 只有一项 tencentPlay；只搜索时只有一项 tencentSearch。它们已包含打开应用、搜索、点击，不另加 openApp、play、click 或其他步骤。text 仅为片名，value=0，默认原版正片，不付费。播放后全屏由本机处理，别追加步骤。单独要求全屏或退出全屏用 macAction 的 fullScreen 或 exitFullScreen。
@@ -540,7 +555,8 @@ public struct CloudBrain: Sendable {
             "打开", "启动", "关闭", "关掉", "关上", "调到", "调亮", "调暗", "窗口", "全屏", "屏幕", "腾讯视频", "搜一下", "搜索",
             "记住", "忘掉", "忘记", "记忆", "提醒", "倒计时", "闹钟", "清单", "待办", "备忘", "简报", "情景",
             "设置", "模式", "人设", "音色", "唤醒词", "tailscale", "远程", "关机", "重启", "睡眠", "删除", "文件", "磁盘", "内存",
-            "摄像头", "摄像机", "监控", "播报", "广播", "喊话", "喊一声", "音箱", "音响", "homepod"
+            "摄像头", "摄像机", "监控", "播报", "广播", "喊话", "喊一声", "音箱", "音响", "homepod",
+            "画一张", "画一幅", "画一只", "画一个", "画个", "帮我画", "给我画", "截屏", "截图", "发我", "发给我", "发手机", "发到手机"
         ]
         let lower = compact.lowercased()
         if toolTriggerHints.contains(where: { lower.contains($0) }) {

@@ -6,12 +6,12 @@ import Security
 // MARK: - Hi-Fi Announcement Audio Preprocessing (Zero Disk I/O)
 
 /// Prepares synthesized mono Int16 PCM speech for HomePod / HA `media_player` playback:
-/// - Prepends 0.35 s leading silence and appends 0.35 s trailing silence to avoid AirPlay/pyatv syllable clipping.
+/// - Prepends 0.20 s leading silence and appends 0.20 s trailing silence to avoid AirPlay/pyatv syllable clipping.
 /// - Gently peak-normalizes to ~88% full scale without clipping distortion.
 /// - Encodes a standard 16-bit PCM RIFF/WAVE payload purely in memory.
 public enum AnnouncementAudioProcessor {
-    public static let defaultLeadingSilenceSeconds: Double = 0.35
-    public static let defaultTrailingSilenceSeconds: Double = 0.35
+    public static let defaultLeadingSilenceSeconds: Double = 0.20
+    public static let defaultTrailingSilenceSeconds: Double = 0.20
     public static let defaultTargetPeakRatio: Double = 0.88
     public static let maxNormalizationGain: Double = 4.0
 
@@ -356,7 +356,8 @@ public final class LANAudioBroadcaster: @unchecked Sendable {
         public let token: String
         public let port: UInt16
         private let onInvalidate: @Sendable () -> Void
-        private let stateReader: @Sendable () -> (active: Bool, served: Int)
+        private let stateReader: @Sendable () -> (active: Bool, served: Int, delivered: Bool)
+        private let deliveryAwaiter: @Sendable () async -> Bool
 
         init(
             id: UUID,
@@ -364,7 +365,8 @@ public final class LANAudioBroadcaster: @unchecked Sendable {
             token: String,
             port: UInt16,
             onInvalidate: @escaping @Sendable () -> Void,
-            stateReader: @escaping @Sendable () -> (active: Bool, served: Int)
+            stateReader: @escaping @Sendable () -> (active: Bool, served: Int, delivered: Bool),
+            deliveryAwaiter: @escaping @Sendable () async -> Bool
         ) {
             self.id = id
             self.url = url
@@ -372,10 +374,19 @@ public final class LANAudioBroadcaster: @unchecked Sendable {
             self.port = port
             self.onInvalidate = onInvalidate
             self.stateReader = stateReader
+            self.deliveryAwaiter = deliveryAwaiter
         }
 
         public var isActive: Bool { stateReader().active }
         public var servedRequests: Int { stateReader().served }
+        /// True once a LAN client (HA / HomePod) has fully received the WAV audio body via GET 200 or 206.
+        public var hasDeliveredAudio: Bool { stateReader().delivered }
+
+        /// Suspends until the WAV audio body has been fully delivered to a client (`true`),
+        /// or until the clip is invalidated/cancelled before delivery (`false`).
+        public func waitForAudioDelivery() async -> Bool {
+            await deliveryAwaiter()
+        }
 
         public func invalidate() {
             onInvalidate()
@@ -397,6 +408,9 @@ public final class LANAudioBroadcaster: @unchecked Sendable {
         private var connections = [ObjectIdentifier: NWConnection]()
         private var ttlTimer: DispatchSourceTimer?
         private var servedCount = 0
+        private var deliveredAudio = false
+        private var deliveredBytesTotal = 0
+        private var deliveryWaiters = [UUID: CheckedContinuation<Bool, Never>]()
         private var invalidated = false
         private var readyResumed = false
 
@@ -437,9 +451,48 @@ public final class LANAudioBroadcaster: @unchecked Sendable {
             }
         }
 
-        func snapshotState() -> (active: Bool, served: Int) {
+        func snapshotState() -> (active: Bool, served: Int, delivered: Bool) {
             lock.withLock {
-                (!invalidated && wavData != nil, servedCount)
+                (!invalidated && wavData != nil, servedCount, deliveredAudio)
+            }
+        }
+
+        func waitForAudioDelivery() async -> Bool {
+            let waiterID = UUID()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let immediate: Bool? = lock.withLock {
+                        if deliveredAudio { return true }
+                        if invalidated || wavData == nil { return false }
+                        deliveryWaiters[waiterID] = continuation
+                        return nil
+                    }
+                    if let immediate {
+                        continuation.resume(returning: immediate)
+                    }
+                }
+            } onCancel: {
+                let cancelled: CheckedContinuation<Bool, Never>? = lock.withLock {
+                    deliveryWaiters.removeValue(forKey: waiterID)
+                }
+                cancelled?.resume(returning: false)
+            }
+        }
+
+        func recordCompletedGetDelivery(bytesSent: Int, reachedEnd: Bool, totalLength: Int) {
+            let waitersToResume: [CheckedContinuation<Bool, Never>] = lock.withLock {
+                guard !deliveredAudio else { return [] }
+                deliveredBytesTotal += max(0, bytesSent)
+                if reachedEnd || (totalLength > 0 && deliveredBytesTotal >= totalLength) {
+                    deliveredAudio = true
+                    let list = Array(deliveryWaiters.values)
+                    deliveryWaiters.removeAll()
+                    return list
+                }
+                return []
+            }
+            for waiter in waitersToResume {
+                waiter.resume(returning: true)
             }
         }
 
@@ -481,13 +534,13 @@ public final class LANAudioBroadcaster: @unchecked Sendable {
         }
 
         /// Builds the HTTP response for a parsed request and updates the served budget atomically.
-        func handleParsedRequest(_ req: LANAudioHTTPRequest) -> (response: Data, shouldInvalidateAfterSend: Bool) {
+        func handleParsedRequest(_ req: LANAudioHTTPRequest) -> (response: Data, deliveryBytes: Int, reachedEnd: Bool, totalLength: Int) {
             lock.withLock {
                 guard req.path == expectedPath else {
-                    return (LANAudioHTTPParser.simpleResponse(status: 404, reason: "Not Found"), false)
+                    return (LANAudioHTTPParser.simpleResponse(status: 404, reason: "Not Found"), 0, false, 0)
                 }
                 guard !invalidated, let data = wavData, servedCount < maxRequests else {
-                    return (LANAudioHTTPParser.simpleResponse(status: 410, reason: "Gone"), false)
+                    return (LANAudioHTTPParser.simpleResponse(status: 410, reason: "Gone"), 0, false, 0)
                 }
                 servedCount += 1
                 let response = LANAudioHTTPParser.buildResponse(
@@ -496,13 +549,25 @@ public final class LANAudioBroadcaster: @unchecked Sendable {
                     wavData: data,
                     isAvailable: true
                 )
-                return (response, false)
+                guard req.method == .get else {
+                    return (response, 0, false, data.count)
+                }
+                switch LANAudioHTTPParser.parseByteRange(req.rangeHeader, totalLength: data.count) {
+                case .full:
+                    return (response, data.count, true, data.count)
+                case .partial(let range):
+                    let sent = range.upperBound - range.lowerBound + 1
+                    let reachedEnd = range.upperBound >= data.count - 1
+                    return (response, sent, reachedEnd, data.count)
+                case .unsatisfiable:
+                    return (response, 0, false, data.count)
+                }
             }
         }
 
         func invalidate() {
-            let (listenerToCancel, connsToCancel, timerToCancel): (NWListener?, [NWConnection], DispatchSourceTimer?) = lock.withLock {
-                guard !invalidated else { return (nil, [], nil) }
+            let (listenerToCancel, connsToCancel, timerToCancel, pendingWaiters): (NWListener?, [NWConnection], DispatchSourceTimer?, [CheckedContinuation<Bool, Never>]) = lock.withLock {
+                guard !invalidated else { return (nil, [], nil, []) }
                 invalidated = true
                 wavData = nil
                 let l = listener
@@ -511,12 +576,17 @@ public final class LANAudioBroadcaster: @unchecked Sendable {
                 connections.removeAll()
                 let t = ttlTimer
                 ttlTimer = nil
-                return (l, c, t)
+                let w = Array(deliveryWaiters.values)
+                deliveryWaiters.removeAll()
+                return (l, c, t, w)
             }
             timerToCancel?.cancel()
             listenerToCancel?.cancel()
             for conn in connsToCancel {
                 conn.cancel()
+            }
+            for waiter in pendingWaiters {
+                waiter.resume(returning: false)
             }
         }
     }
@@ -661,7 +731,8 @@ public final class LANAudioBroadcaster: @unchecked Sendable {
             token: token,
             port: boundPort,
             onInvalidate: cleanup,
-            stateReader: { [box] in box.snapshotState() }
+            stateReader: { [box] in box.snapshotState() },
+            deliveryAwaiter: { [box] in await box.waitForAudioDelivery() }
         )
     }
 
@@ -713,8 +784,15 @@ public final class LANAudioBroadcaster: @unchecked Sendable {
                 let resp = LANAudioHTTPParser.simpleResponse(status: 405, reason: "Method Not Allowed")
                 connection.send(content: resp, completion: .contentProcessed { _ in connection.cancel() })
             case .parsed(let request):
-                let (responseData, _) = box.handleParsedRequest(request)
-                connection.send(content: responseData, completion: .contentProcessed { _ in
+                let result = box.handleParsedRequest(request)
+                connection.send(content: result.response, completion: .contentProcessed { error in
+                    if error == nil, result.deliveryBytes > 0 {
+                        box.recordCompletedGetDelivery(
+                            bytesSent: result.deliveryBytes,
+                            reachedEnd: result.reachedEnd,
+                            totalLength: result.totalLength
+                        )
+                    }
                     connection.cancel()
                 })
             }

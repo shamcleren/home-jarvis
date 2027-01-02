@@ -1140,6 +1140,12 @@ final class LocalVoicePipeline {
                 link.send(.phoneScene(name: scene))
             }
 
+            if let attachments = reply.attachments {
+                for attachment in attachments {
+                    _ = link.sendAttachment(turnID: turnID, attachment: attachment)
+                }
+            }
+
             let answerText = (reply.answer ?? reply.message).trimmingCharacters(in: .whitespacesAndNewlines)
 
             // Stage 3: Complete streaming TTS (including Ack-First FIFO continuation) or synthesize non-streamed reply
@@ -1237,10 +1243,11 @@ final class LocalVoicePipeline {
                 inProgress: false,
                 warning: reply.warning == true,
                 usage: reply.usage,
-                phoneScene: reply.phoneScene
+                phoneScene: reply.phoneScene,
+                attachments: reply.attachments
             )
             controller.finishRealtimeTurn(id: turnID, feedback: finalFeedback, fromPhone: true)
-            link.send(.turnDone(turnID: turnID, feedback: finalFeedback))
+            link.send(.turnDone(turnID: turnID, feedback: finalFeedback.withoutAttachments()))
             emitMetrics()
             clearTurnIfMatching(token: token)
         } catch is CancellationError {

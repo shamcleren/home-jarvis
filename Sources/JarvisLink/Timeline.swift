@@ -1,7 +1,12 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 /// A bounded UI history, separate from the much smaller context sent to the planner.
 public struct Timeline: Sendable {
+    public static let maxRetainedAttachmentBytes = 48 * 1024 * 1024
+
     public struct Turn: Identifiable, Sendable {
         public let id: UUID
         let time = Date()
@@ -16,12 +21,14 @@ public struct Timeline: Sendable {
         public var usage: String?
         public var warning = false
         public var pending = false
+        public var attachments: [MediaAttachment] = []
 
         public init(id: UUID = UUID(), request: String, actions: [String] = [],
                     answer: String? = nil, stage: String? = nil,
                     activity: JarvisActivity? = nil, observing: String? = nil,
                     provider: String? = nil, confidence: String? = nil,
-                    usage: String? = nil, warning: Bool = false, pending: Bool = false) {
+                    usage: String? = nil, warning: Bool = false, pending: Bool = false,
+                    attachments: [MediaAttachment] = []) {
             self.id = id
             self.request = request
             self.actions = actions
@@ -34,6 +41,7 @@ public struct Timeline: Sendable {
             self.usage = usage
             self.warning = warning
             self.pending = pending
+            self.attachments = attachments
         }
     }
     public private(set) var turns: [Turn] = []
@@ -98,6 +106,34 @@ public struct Timeline: Sendable {
         revision += 1
     }
 
+    public mutating func appendAttachment(id: UUID, attachment: MediaAttachment) {
+        if let idx = turns.firstIndex(where: { $0.id == id }) {
+            if !turns[idx].attachments.contains(where: { $0.id == attachment.id }) {
+                turns[idx].attachments.append(attachment)
+            }
+        } else {
+            turns.append(Turn(id: id, request: "媒体消息", attachments: [attachment]))
+            if turns.count > 30 { turns.removeFirst() }
+        }
+        evictOldAttachmentsIfNeeded(keepingTurnID: id)
+        revision += 1
+    }
+
+    private mutating func evictOldAttachmentsIfNeeded(keepingTurnID: UUID? = nil) {
+        var total = turns.reduce(0) { sum, t in
+            sum + t.attachments.reduce(0) { $0 + $1.data.count }
+        }
+        guard total > Self.maxRetainedAttachmentBytes else { return }
+        for i in turns.indices {
+            if total <= Self.maxRetainedAttachmentBytes { break }
+            if let keepingTurnID, turns[i].id == keepingTurnID { continue }
+            guard !turns[i].attachments.isEmpty else { continue }
+            let freed = turns[i].attachments.reduce(0) { $0 + $1.data.count }
+            turns[i].attachments.removeAll()
+            total -= freed
+        }
+    }
+
     public mutating func finishTurn(id: UUID, feedback: Feedback) {
         guard let idx = turns.firstIndex(where: { $0.id == id }) else { return }
         var turn = turns[idx]
@@ -113,7 +149,13 @@ public struct Timeline: Sendable {
         if !finalAnswer.isEmpty { turn.answer = finalAnswer }
         turn.pending = feedback.pending != nil
         turn.warning = feedback.warning == true
+        if let incoming = feedback.attachments, !incoming.isEmpty {
+            for att in incoming where !turn.attachments.contains(where: { $0.id == att.id }) {
+                turn.attachments.append(att)
+            }
+        }
         turns[idx] = turn
+        evictOldAttachmentsIfNeeded(keepingTurnID: id)
         revision += 1
     }
 
@@ -124,6 +166,11 @@ public struct Timeline: Sendable {
         if let actions = reply.actions { turn.actions = actions }
         turn.usage = reply.usage ?? turn.usage
         turn.provider = reply.provider ?? turn.provider
+        if let incoming = reply.attachments, !incoming.isEmpty {
+            for att in incoming where !turn.attachments.contains(where: { $0.id == att.id }) {
+                turn.attachments.append(att)
+            }
+        }
         if reply.inProgress == true {
             turn.activity = reply.activity
             turn.observing = reply.observing
@@ -141,6 +188,7 @@ public struct Timeline: Sendable {
             turn.warning = reply.warning == true
         }
         turns[turns.count-1] = turn
+        evictOldAttachmentsIfNeeded(keepingTurnID: turn.id)
         revision += 1
     }
 }
@@ -214,6 +262,9 @@ private struct ConversationTurn: View {
                     }
                 }.font(.callout)
                 Text(answer).lineSpacing(3).textSelection(.enabled)
+                if !item.attachments.isEmpty {
+                    MacAttachmentGallery(attachments: item.attachments)
+                }
                 if item.provider != nil || item.usage != nil || item.confidence != nil {
                     DisclosureGroup("本轮详情") {
                         VStack(alignment: .leading, spacing: 4) {
@@ -223,6 +274,9 @@ private struct ConversationTurn: View {
                         }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     }.font(.caption).foregroundStyle(.secondary)
                 }
+            } else if !item.attachments.isEmpty {
+                Divider()
+                MacAttachmentGallery(attachments: item.attachments)
             }
         }
         .padding(14)
@@ -251,6 +305,129 @@ private struct ConversationTurn: View {
         .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
     }
 }
+
+private struct MacAttachmentGallery: View {
+    let attachments: [MediaAttachment]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(attachments) { attachment in
+                #if os(macOS)
+                MacAttachmentCard(attachment: attachment)
+                #else
+                HStack(spacing: 8) {
+                    Image(systemName: attachment.kind == .image ? "photo" : "doc.fill")
+                    Text(attachment.filename).lineLimit(1)
+                    Spacer()
+                    Text(attachment.formattedByteCount).font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(10)
+                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+                #endif
+            }
+        }
+    }
+}
+
+#if os(macOS)
+private struct MacAttachmentCard: View {
+    let attachment: MediaAttachment
+
+    var body: some View {
+        if attachment.kind == .image, let image = NSImage(data: attachment.data) {
+            VStack(alignment: .leading, spacing: 6) {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 360, maxHeight: 240)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))
+                    .onTapGesture { openInSystemPreview() }
+
+                HStack(spacing: 8) {
+                    Text(attachment.caption ?? attachment.filename)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text("· \(attachment.formattedByteCount)")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: 0)
+                    Button("打开预览") { openInSystemPreview() }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    Button("另存为") { saveToDisk() }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                }
+            }
+            .padding(8)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        } else {
+            HStack(spacing: 10) {
+                Image(systemName: fileIconName(for: attachment.filename))
+                    .font(.title3)
+                    .foregroundStyle(.tint)
+                    .frame(width: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(attachment.filename)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(attachment.formattedByteCount)
+                        if let caption = attachment.caption {
+                            Text("· \(caption)")
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Button("打开") { openInSystemPreview() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("另存为") { saveToDisk() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private func fileIconName(for filename: String) -> String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "pdf": return "doc.richtext"
+        case "md", "txt", "rtf": return "doc.text"
+        case "xls", "xlsx", "csv", "numbers": return "tablecells"
+        case "mp4", "mov", "mkv": return "film"
+        case "mp3", "m4a", "wav", "flac": return "music.note"
+        case "zip", "tar", "gz": return "archivebox"
+        default: return "doc.fill"
+        }
+    }
+
+    private func openInSystemPreview() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("JarvisMacMediaPreview", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let target = dir.appendingPathComponent("\(attachment.id.uuidString)-\(attachment.filename)")
+        if (try? attachment.data.write(to: target, options: .atomic)) != nil {
+            NSWorkspace.shared.open(target)
+        }
+    }
+
+    private func saveToDisk() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = attachment.filename
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            try? attachment.data.write(to: url, options: .atomic)
+        }
+    }
+}
+#endif
 
 /// A compact counterpart to the voice halo. Only the active turn has a clock.
 public struct JarvisSignal: View {
