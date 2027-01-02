@@ -619,6 +619,7 @@ final class RealtimeHub {
                     "style": ["type": "string", "description": "说话风格：warmFamily/butler/concise"],
                     "data_policy": ["type": "string", "description": "运行模式：local/hybrid/realtime"],
                     "allow_lan": ["type": "boolean", "description": "是否允许局域网服务"],
+                    "allow_remote_in_local": ["type": "boolean", "description": "仅本地模式下是否允许 Tailscale 远程连回家（仍零云端大模型出网）"],
                     "confirmation_mode": ["type": "string", "description": "确认模式：autonomous/high_risk_only/strict"],
                     "wake_word_enabled": ["type": "boolean", "description": "离线唤醒词开关"],
                     "wake_words": ["type": "array", "items": ["type": "string"]],
@@ -893,7 +894,12 @@ final class RealtimeHub {
         case .interrupt:
             await interruptCurrentTurn(notifyLinks: true)
 
-        case .textTurn(let turnID, let text):
+        case .identify(let memberName, let deviceID):
+            if let controller {
+                _ = await controller.identifyConnectedDevice(memberName: memberName, deviceID: deviceID)
+            }
+
+        case .textTurn(let turnID, let text, let speakReply):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed.count <= 240 else {
                 link.send(.error(message: "请输入 1 到 240 字以内的指令"))
@@ -917,6 +923,14 @@ final class RealtimeHub {
                         observing: update.observing
                     ))
                 }
+                if speakReply && !isRealtimeReady && isLocalVoiceReady {
+                    let spoken = (reply.answer ?? reply.message).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !spoken.isEmpty {
+                        link.send(.assistantTranscriptDelta(turnID: turnID, delta: spoken))
+                        _ = await localVoicePipeline.speakAnnouncement(turnID: turnID, text: spoken, links: [link])
+                    }
+                }
+                guard activeTurnID == turnID else { return }
                 activeTurnID = nil
                 link.send(.turnDone(turnID: turnID, feedback: reply))
                 return
@@ -939,8 +953,22 @@ final class RealtimeHub {
                     guard activeTurnID == turnID else { return }
                     responseInFlight = false
                     removeTurnCache(for: turnID)
-                    // Fallback seamlessly to existing CloudBrain / local pipeline on Realtime error.
-                    await runFallbackTextTurn(turnID: turnID, text: trimmed, link: link, finishRealtimeTurn: true)
+                    if speakReply && isLocalVoiceReady {
+                        activeTurnID = nil
+                        activeTurnSourceLink = nil
+                        localVoicePipeline.startTextTurn(turnID: turnID, text: trimmed, speakReply: true, link: link) { [weak self] event in
+                            self?.broadcast(event)
+                        }
+                    } else {
+                        // Fallback seamlessly to existing CloudBrain / local pipeline on Realtime error.
+                        await runFallbackTextTurn(turnID: turnID, text: trimmed, link: link, finishRealtimeTurn: true)
+                    }
+                }
+            } else if speakReply && isLocalVoiceReady {
+                activeTurnID = nil
+                activeTurnSourceLink = nil
+                localVoicePipeline.startTextTurn(turnID: turnID, text: trimmed, speakReply: true, link: link) { [weak self] event in
+                    self?.broadcast(event)
                 }
             } else {
                 await runFallbackTextTurn(turnID: turnID, text: trimmed, link: link, finishRealtimeTurn: false)
@@ -1495,6 +1523,7 @@ final class RealtimeHub {
             aliasMode: args["alias_mode"] as? String,
             dataPolicy: args["data_policy"] as? String,
             allowLAN: args["allow_lan"] as? Bool,
+            allowRemoteInLocal: args["allow_remote_in_local"] as? Bool,
             confirmationMode: args["confirmation_mode"] as? String,
             wakeWordEnabled: args["wake_word_enabled"] as? Bool,
             wakeWords: args["wake_words"] as? [String],

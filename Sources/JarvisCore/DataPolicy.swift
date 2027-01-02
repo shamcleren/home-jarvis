@@ -22,6 +22,11 @@ public enum DataPolicy: String, CaseIterable, Codable, Sendable {
     /// UserDefaults key for explicitly authorizing LAN (RFC1918 / `.local`) endpoints in `.local` mode.
     public static let allowLANPreferenceKey = "jarvis.data.allowLAN"
 
+    /// UserDefaults key for explicitly authorizing private remote-to-home fallback
+    /// (such as user-owned Tailscale `100.64.0.0/10` / `.ts.net` overlay) in `.local` mode.
+    /// Never relaxes external cloud AI model or Realtime cloud restrictions.
+    public static let allowRemoteInLocalPreferenceKey = "jarvis.data.allowRemoteInLocal"
+
     public var label: String {
         switch self {
         case .local:
@@ -36,7 +41,7 @@ public enum DataPolicy: String, CaseIterable, Codable, Sendable {
     public var boundaryDescription: String {
         switch self {
         case .local:
-            "仅允许本机规则、设备端听写与本机回环推理（可选授权局域网端点）；默认拦截云端模型、外部 HTTP MCP 与远程地址回退，绝不暗中上云。"
+            "仅允许本机规则、设备端听写与本机回环推理（可选授权局域网端点），严格拦截所有外部云端 AI 服务与外部 HTTP MCP；如已配置自建 Tailscale 加密内网或开启允许离家连回家，可仅用于手机直连家中 Mac，全程仍零云端大模型出网。"
         case .hybrid:
             "高频媒体与家居操作优先本地完成，复杂规划与视觉分析可按需调用云端模型；不向云端传输原生实时语音流。"
         case .realtime:
@@ -48,9 +53,9 @@ public enum DataPolicy: String, CaseIterable, Codable, Sendable {
         switch self {
         case .local:
             [
-                "禁止访问云端文字/视觉模型及原生实时云端语音。",
+                "严格禁止访问任何外部云端 AI 服务（云端文字/视觉模型及原生实时云端语音均硬拦截）。",
                 "兼容模型与 HTTP MCP 仅允许本机回环地址，局域网地址需明确授权，公网地址一律硬拦截。",
-                "默认停用 Tailnet / 远程备选地址回退；自定义代理或本机转发不构成离线保证。"
+                "用户自建 Tailscale 加密内网连回家（100.64.0.0/10 或 .ts.net）仅用于 iPhone 直连家中 Mac，不属于外部云端 AI；未配置远程地址或显式关闭时仅监听局域网单网卡。"
             ]
         case .hybrid:
             [
@@ -87,8 +92,32 @@ public enum DataPolicy: String, CaseIterable, Codable, Sendable {
     }
 
     /// Evaluates remote fallback with an explicit per-call override escape hatch.
+    /// Does NOT relax cloud AI model or Realtime cloud boundaries (`allowsCloudModels` / `allowsRealtimeCloud` remain `false` in `.local`).
     public func allowsRemoteFallback(explicitOverride: Bool) -> Bool {
         self != .local || explicitOverride
+    }
+
+    /// Evaluates whether a configured remote-to-home host (e.g. Tailscale `100.64.0.0/10` or `.ts.net`)
+    /// is permitted under this policy.
+    ///
+    /// - Never permits external cloud AI models (`allowsCloudModels` / `allowsRealtimeCloud` stay `false` in `.local`).
+    /// - Returns `false` when `remoteHost` is empty.
+    /// - In `.hybrid` / `.realtime`: permits any valid non-empty remote host.
+    /// - In `.local`:
+    ///   - If `explicitPreference == true`: permits the configured remote host.
+    ///   - If `explicitPreference == false`: blocks remote fallback even if a Tailscale address is saved.
+    ///   - If `explicitPreference == nil` (default): permits only user-owned private Tailscale hosts (`100.64.0.0/10` or `.ts.net`).
+    public func allowsRemoteFallback(explicitPreference: Bool?, remoteHost: String?) -> Bool {
+        guard let raw = remoteHost?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        if self != .local {
+            return true
+        }
+        if let explicitPreference {
+            return explicitPreference
+        }
+        return Self.isTailscaleRemoteHost(raw)
     }
 
     /// Evaluates whether a `CompatibleEndpoint` is permitted under this policy.
@@ -261,6 +290,35 @@ public enum DataPolicy: String, CaseIterable, Codable, Sendable {
         }
 
         return isValidMDNSLocalHostname(withoutTrailingDot)
+    }
+
+    /// Returns `true` strictly for user-owned Tailscale private overlay hosts:
+    /// CGNAT IPv4 (`100.64.0.0/10`) or Tailscale MagicDNS (`.ts.net`).
+    /// Never classifies public domains or cloud AI endpoints as Tailscale hosts.
+    public static func isTailscaleRemoteHost(_ host: String) -> Bool {
+        guard let normalized = normalizeHost(host) else { return false }
+        let withoutTrailingDot = normalized.hasSuffix(".") ? String(normalized.dropLast()) : normalized
+        guard !withoutTrailingDot.isEmpty else { return false }
+        if let ipv4 = parseStrictIPv4(withoutTrailingDot) {
+            return ipv4.0 == 100 && (64...127).contains(ipv4.1)
+        }
+        return isValidTailscaleMagicDNSHostname(withoutTrailingDot)
+    }
+
+    private static func isValidTailscaleMagicDNSHostname(_ host: String) -> Bool {
+        guard host.hasSuffix(".ts.net"), host.count > ".ts.net".count else { return false }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 3,
+              labels[labels.count - 2] == "ts",
+              labels[labels.count - 1] == "net" else { return false }
+        for label in labels.dropLast(2) {
+            guard !label.isEmpty, label.count <= 63 else { return false }
+            guard label.first != "-", label.last != "-" else { return false }
+            guard label.allSatisfy({ ch in
+                ch.isASCII && (ch.isLowercase || ch.isNumber || ch == "-")
+            }) else { return false }
+        }
+        return true
     }
 
     private static func normalizeHost(_ raw: String) -> String? {

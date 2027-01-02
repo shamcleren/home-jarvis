@@ -55,6 +55,10 @@ private final class SpeechTap: @unchecked Sendable {
     public private(set) var hint = ""
     public private(set) var waiting = false
     public var speak = true
+    /// When `true`, replies are played externally via the 24 kHz `VoiceEngine` stream instead of
+    /// `AVSpeechSynthesizer`; microphone capture pauses immediately on commit to prevent self-wakeup
+    /// and resumes automatically once `finishExternalTurn(followUp:)` is called.
+    public var externalPlayback = false
     private let speaker = AVSpeechSynthesizer()
     public var listening:Bool { engine != nil }
     private var engine: AVAudioEngine?
@@ -243,15 +247,26 @@ private final class SpeechTap: @unchecked Sendable {
             case .stop: self.stop()
             case .awake:
                 self.discardDraft()
-                self.respond("我在")
+                if self.externalPlayback {
+                    self.hint = "我在，请说"
+                    self.follow()
+                } else {
+                    self.respond("我在")
+                }
             case .send:
                 guard let turn = self.turn else { self.cycle(); return }
                 self.waiting = true
                 self.interrupted = false
                 self.followUntil = nil
-                self.hint = "随时说「贾维斯，停一下」打断我"
-                self.submit?(.commit(turn))
-                self.cycle()
+                if self.externalPlayback {
+                    self.hint = "正在发送给 Jarvis…"
+                    self.releaseInput()
+                    self.submit?(.commit(turn))
+                } else {
+                    self.hint = "随时说「贾维斯，停一下」打断我"
+                    self.submit?(.commit(turn))
+                    self.cycle()
+                }
             }
         }
     }
@@ -264,6 +279,32 @@ private final class SpeechTap: @unchecked Sendable {
             do { try await Task.sleep(for:.milliseconds(150)) } catch { return }
             guard let self, self.generation == id else { return }
             self.listen()
+        }
+    }
+
+    public func beginExternalPlayback() {
+        guard enabled, externalPlayback else { return }
+        releaseInput()
+        speaking = true
+        hint = "正在播报 · 点击停止可打断"
+    }
+
+    public func finishExternalTurn(followUp: Bool = true, reason: String? = nil) {
+        guard enabled else { return }
+        turn = nil
+        lastDraft = ""
+        waiting = false
+        interrupted = false
+        speaking = false
+        if let reason, !reason.isEmpty {
+            stop(reason)
+            return
+        }
+        if followUp {
+            follow()
+        } else {
+            followUntil = nil
+            cycle()
         }
     }
 

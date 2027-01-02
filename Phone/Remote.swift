@@ -8,10 +8,16 @@ import VisionKit
     let voice = VoiceEngine()
     let persistent = PersistentClient()
 
+    private static let deviceIDKey = "jarvis.phone.deviceID"
+
     private let client = Client()
     private let interruptClient = Client()
+    let deviceID: String
 
     private var dictationID: UUID?
+    private var handsFreeTurnID: UUID?
+    private var handsFreeDraftText = ""
+    private var handsFreeWaitingForPlaybackEnd = false
     private var turn = PhoneTurnState()
     private var activeTurnID: UUID? { turn.activeTurnID }
     private var timeout: Task<Void, Never>?
@@ -48,6 +54,14 @@ import VisionKit
     }
 
     init() {
+        if let savedID = UserDefaults.standard.string(forKey: Self.deviceIDKey), !savedID.isEmpty {
+            self.deviceID = savedID
+        } else {
+            let generated = UUID().uuidString
+            UserDefaults.standard.set(generated, forKey: Self.deviceIDKey)
+            self.deviceID = generated
+        }
+
         voice.setMuted(voiceMuted)
         voice.setCallbacks(
             onAudioChunk: { [persistent] pcm in
@@ -57,7 +71,18 @@ import VisionKit
                 self?.audioLevel = level
             },
             onSpeakingChanged: { [weak self] isSpeaking in
-                self?.speaking = isSpeaking
+                guard let self else { return }
+                self.speaking = isSpeaking
+                if self.talk.enabled && self.talk.externalPlayback {
+                    if isSpeaking {
+                        self.talk.beginExternalPlayback()
+                    } else if self.handsFreeWaitingForPlaybackEnd {
+                        self.handsFreeWaitingForPlaybackEnd = false
+                        self.handsFreeTurnID = nil
+                        self.voice.coolDown()
+                        self.talk.finishExternalTurn(followUp: true)
+                    }
+                }
             }
         )
 
@@ -73,6 +98,7 @@ import VisionKit
             if state == .connected {
                 self.wasConnected = true
                 self.errorHint = nil
+                self.sendIdentify(for: self.pairing)
                 if self.status.contains("重连") || self.status.contains("断开") || self.status.contains("连接") {
                     self.status = self.connectedStatusLine()
                 }
@@ -90,6 +116,12 @@ import VisionKit
                     if let id = self.activeTurnID {
                         self.history.finishTurn(id: id, feedback: Feedback(message, warning: true))
                         self.turn = PhoneTurnState()
+                    }
+                    if self.talk.enabled && self.talk.externalPlayback {
+                        self.handsFreeTurnID = nil
+                        self.handsFreeWaitingForPlaybackEnd = false
+                        self.voice.coolDown()
+                        self.talk.stop("连接中断，免按键已关闭")
                     }
                     self.errorHint = message
                     self.status = message
@@ -118,6 +150,14 @@ import VisionKit
         } catch {
             status = "无法读取配对，请解锁手机后重新扫码"
         }
+    }
+
+    private func sendIdentify(for pair: Pairing?) {
+        persistent.sendControl(.identify(memberName: pair?.memberName, deviceID: deviceID), queueIfConnecting: true)
+    }
+
+    private var canUseUnifiedHandsFree: Bool {
+        connectionState == .connected && (realtimeEnabled || localVoiceEnabled)
     }
 
     private func connectedStatusLine() -> String {
@@ -153,14 +193,74 @@ import VisionKit
 
     func toggleTalk() async {
         if talk.enabled {
+            if talk.externalPlayback && (handsFreeTurnID != nil || sending || speaking) {
+                voice.interruptPlayback()
+                if connectionState == .connected {
+                    persistent.sendControl(.interrupt)
+                }
+                sending = false
+                turn.stop()
+            }
+            handsFreeTurnID = nil
+            handsFreeDraftText = ""
+            handsFreeWaitingForPlaybackEnd = false
             talk.stop()
+            talk.externalPlayback = false
             voice.warmUp()
             return
         }
         guard pairing != nil, !held, !sending, !stopping, pending == nil, scene == nil else { return }
+        let useUnified = canUseUnifiedHandsFree
+        talk.externalPlayback = useUnified
+        handsFreeTurnID = nil
+        handsFreeDraftText = ""
+        handsFreeWaitingForPlaybackEnd = false
         voice.coolDown()
         await talk.start { [weak self] event in
             guard let self else { return }
+            if self.talk.externalPlayback {
+                switch event {
+                case .draft(let id, let line):
+                    self.handsFreeTurnID = id
+                    self.handsFreeDraftText = line
+                case .commit(let id):
+                    guard self.handsFreeTurnID == id else { return }
+                    let text = self.handsFreeDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.handsFreeDraftText = ""
+                    guard !text.isEmpty else {
+                        self.handsFreeTurnID = nil
+                        self.talk.finishExternalTurn(followUp: true)
+                        return
+                    }
+                    guard self.canUseUnifiedHandsFree else {
+                        self.handsFreeTurnID = nil
+                        self.talk.stop("连接中断，免按键已关闭")
+                        return
+                    }
+                    self.errorHint = nil
+                    self.scene = nil
+                    self.pending = nil
+                    self.feedback = nil
+                    self.handsFreeWaitingForPlaybackEnd = false
+                    self.turn.begin(id, recording: false)
+                    self.sending = true
+                    self.history.beginTurn(id: id, request: text, stage: "我想想…", activity: .thinking)
+                    let wantVoice = self.talk.speak && !self.voiceMuted
+                    if wantVoice {
+                        self.voice.warmUp()
+                    }
+                    self.persistent.sendControl(.textTurn(turnID: id, text: text, speakReply: wantVoice))
+                    self.status = "我想想…"
+                case .discard(let id):
+                    if self.handsFreeTurnID == id {
+                        self.handsFreeTurnID = nil
+                        self.handsFreeDraftText = ""
+                    }
+                case .interrupt(let id):
+                    if self.handsFreeTurnID == id { self.stop() }
+                }
+                return
+            }
             switch event {
             case .draft(let id, let line):
                 if !sending {
@@ -205,6 +305,7 @@ import VisionKit
                 self.pairing = newPair
                 self.status = "连接成功，按住说话或输入文字"
                 self.persistent.connect(to: newPair)
+                self.sendIdentify(for: newPair)
                 self.voice.warmUp()
             } catch {
                 self.status = "未能保存配对，请解锁手机并重新扫码"
@@ -314,6 +415,12 @@ import VisionKit
             }
             turn.stop()
             status = "已打断"
+            if talk.enabled && talk.externalPlayback {
+                handsFreeTurnID = nil
+                handsFreeWaitingForPlaybackEnd = false
+                voice.coolDown()
+                talk.finishExternalTurn(followUp: true)
+            }
             return
         }
         guard sending, !stopping, let pairing else { return }
@@ -446,6 +553,21 @@ import VisionKit
             let finalText = reply.answer ?? reply.message
             errorHint = reply.warning == true ? finalText : nil
             status = finalText
+            if talk.enabled && talk.externalPlayback && handsFreeTurnID == turnID {
+                if reply.pending != nil || reply.phoneScene != nil {
+                    handsFreeTurnID = nil
+                    handsFreeWaitingForPlaybackEnd = false
+                    voice.coolDown()
+                    talk.stop("操作待确认或已中断，免按键已关闭")
+                } else if speaking {
+                    handsFreeWaitingForPlaybackEnd = true
+                } else {
+                    handsFreeTurnID = nil
+                    handsFreeWaitingForPlaybackEnd = false
+                    voice.coolDown()
+                    talk.finishExternalTurn(followUp: true)
+                }
+            }
 
         case .pending(let id, let summary):
             guard !recording else { return }
@@ -474,6 +596,12 @@ import VisionKit
             errorHint = nil
             history.finishTurn(id: turnID, feedback: Feedback("已打断", warning: true))
             status = "已打断"
+            if talk.enabled && talk.externalPlayback && handsFreeTurnID == turnID {
+                handsFreeTurnID = nil
+                handsFreeWaitingForPlaybackEnd = false
+                voice.coolDown()
+                talk.finishExternalTurn(followUp: true)
+            }
 
         case .error(let message):
             guard !recording else { return }
@@ -482,6 +610,12 @@ import VisionKit
             sending = false
             errorHint = message
             status = message
+            if talk.enabled && talk.externalPlayback && handsFreeTurnID != nil {
+                handsFreeTurnID = nil
+                handsFreeWaitingForPlaybackEnd = false
+                voice.coolDown()
+                talk.stop("请求异常，免按键已关闭")
+            }
         }
     }
 
@@ -859,12 +993,20 @@ private struct RemoteScreen: View {
             Text("家庭遥控").font(.title3.bold()).lineLimit(1)
             Spacer(minLength: 4)
             if phone.pairing != nil {
-                HStack(spacing: 5) {
-                    Circle().fill(connectionDotColor).frame(width: 6, height: 6)
-                    Text(connectionLabel)
-                        .font(.caption)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
+                VStack(alignment: .trailing, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Circle().fill(connectionDotColor).frame(width: 6, height: 6)
+                        Text(connectionLabel)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    if let member = phone.pairing?.memberName, !member.isEmpty {
+                        Text("成员 · \(member)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Palette.aqua.opacity(0.9))
+                            .lineLimit(1)
+                    }
                 }.foregroundStyle(Palette.subtle)
 
                 Button {

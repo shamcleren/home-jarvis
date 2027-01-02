@@ -503,3 +503,95 @@ import JarvisLink
     }
     #expect(foundOllama)
 }
+
+// MARK: - 5. Multi-Member Device Auto-Identification & Safe Member QR
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor func persistentIdentifySwitchesMemberRoleMemoryAndBlocksChildWrites() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis-identify-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let memberStore = FamilyMemberStore(fileURL: dir.appendingPathComponent("members.json"))
+    let memoryStore = MemoryStore(fileURL: dir.appendingPathComponent("memory.json"))
+    let auditStore = AuditLogStore(fileURL: dir.appendingPathComponent("audit.jsonl"))
+
+    let dad = try await memberStore.add(name: "爸爸", role: .owner, deviceIdentifier: "device-dad-001")
+    _ = try await memberStore.add(name: "小明", role: .child, deviceIdentifier: nil)
+    _ = try await memoryStore.remember(key: "喜欢的故事", value: "宇宙探险", scope: .personal("小明"))
+    _ = try await memoryStore.remember(key: "书房密码提示", value: "仅爸爸可见", scope: .personal("爸爸"))
+
+    let controller = Controller(
+        hub: nil,
+        memoryStore: memoryStore,
+        familyMemberStore: memberStore,
+        auditLogStore: auditStore
+    )
+    controller.applyDataPolicy(.local, allowLAN: false)
+    controller.setActiveMember(dad)
+    controller.bindings = try HomeBinding.parse("客厅灯=light.living")
+    controller.desktopEnabled = true
+
+    controller.start("127.0.0.1")
+    defer { controller.stop() }
+    for _ in 0..<60 where controller.pairing == nil {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    let basePair = try #require(controller.pairing)
+
+    // 1. Safe member pairing payload embeds memberName and zero cloud keys
+    let childPair = try #require(controller.pairingPayload(forMember: "小明"))
+    #expect(childPair.memberName == "小明")
+    let pairJSON = String(decoding: try JSONEncoder().encode(childPair), as: UTF8.self)
+    #expect(!pairJSON.contains("sk-"))
+    #expect(!pairJSON.contains("AIza"))
+    #expect(controller.qr(forMember: "小明") != nil)
+
+    // 2. Connect persistent client and send `.identify` for child member by memberName + new deviceID
+    let phone = PersistentClient()
+    defer { phone.disconnect() }
+    var events = [StreamEvent]()
+    phone.onEvent = { events.append($0) }
+    phone.connect(to: basePair)
+    for _ in 0..<80 where !events.contains(where: { if case .ready = $0 { return true }; return false }) {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+
+    phone.sendControl(.identify(memberName: "小明", deviceID: "device-child-002"))
+    for _ in 0..<80 where controller.activeMember?.name != "小明" {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(controller.activeMember?.name == "小明")
+    #expect(controller.activeMemberRole == .child)
+    // Personal memory context refreshed to child's scope (never leaks dad's private memory)
+    let instructions = controller.realtimeHub.buildInstructions()
+    #expect(instructions.contains("宇宙探险"))
+    #expect(!instructions.contains("仅爸爸可见"))
+
+    // 3. Child device is automatically blocked from high-risk / Mac control writes
+    let macDeny = await controller.realtimeHub.runSingleTool(
+        RealtimeFunctionCall(callID: "c1", name: "mac_control", arguments: #"{"action":"open_app","app":"Safari"}"#),
+        turnID: UUID()
+    )
+    #expect(macDeny.contains(FamilyRole.restrictedActionPrompt))
+
+    // 4. Subsequent reconnect by deviceIdentifier alone matches dad even if memberName is nil
+    phone.sendControl(.identify(memberName: nil, deviceID: "device-dad-001"))
+    for _ in 0..<80 where controller.activeMember?.name != "爸爸" {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(controller.activeMember?.name == "爸爸")
+    #expect(controller.activeMemberRole == .owner)
+
+    // 5. Unknown/legacy device gracefully preserves existing active member
+    phone.sendControl(.identify(memberName: "陌生设备", deviceID: "unknown-999"))
+    try await Task.sleep(for: .milliseconds(120))
+    #expect(controller.activeMember?.name == "爸爸")
+    #expect(controller.activeMemberRole == .owner)
+
+    // 6. Sanitized audit entries recorded without leaking raw device UUIDs
+    let entries = await auditStore.list(filter: .all, limit: 10)
+    #expect(entries.contains { $0.summary.contains("小明") && $0.actionsExecuted.contains("device_identify: child") })
+    #expect(entries.allSatisfy { !$0.summary.contains("device-child-002") })
+}
+

@@ -10,6 +10,7 @@ enum BrainSettings {
     static let realtimeVoicePreference = "jarvis.realtime.voice"
     static let dataPolicyPreference = DataPolicy.preferenceKey
     static let allowLANPreference = DataPolicy.allowLANPreferenceKey
+    static let allowRemoteInLocalPreference = DataPolicy.allowRemoteInLocalPreferenceKey
 
     static func savedDataPolicy(_ defaults: UserDefaults) -> DataPolicy? {
         defaults.string(forKey: dataPolicyPreference).flatMap(DataPolicy.init(rawValue:))
@@ -17,6 +18,14 @@ enum BrainSettings {
 
     static func allowLAN(_ defaults: UserDefaults) -> Bool {
         defaults.bool(forKey: allowLANPreference)
+    }
+
+    static func savedAllowRemoteInLocal(_ defaults: UserDefaults) -> Bool? {
+        defaults.object(forKey: allowRemoteInLocalPreference) as? Bool
+    }
+
+    static func saveAllowRemoteInLocal(_ allow: Bool, to defaults: UserDefaults) {
+        defaults.set(allow, forKey: allowRemoteInLocalPreference)
     }
 
     static func saveDataPolicy(_ policy: DataPolicy, allowLAN: Bool? = nil, to defaults: UserDefaults) {
@@ -306,6 +315,7 @@ struct BrainPanel: View {
     @State private var newMCPAllowTools = ""
     @State private var newMCPReadOnly = true
     @State private var familyMembers = [FamilyMember]()
+    @State private var pairingMemberForQR: FamilyMember?
     @State private var newFamilyMemberName = ""
     @State private var newFamilyMemberRole: FamilyRole = .member
     @State private var newFamilyMemberDevice = ""
@@ -547,6 +557,33 @@ struct BrainPanel: View {
         .disabled(testing)
         .interactiveDismissDisabled(testing)
         .sheet(isPresented: $showHomeSheet) { HomePanel(controller: controller) }
+        .sheet(item: $pairingMemberForQR) { member in
+            VStack(spacing: 12) {
+                Text("为「\(member.name)」配对 iPhone").font(.title3.bold())
+                if let qr = controller.qr(forMember: member.name) {
+                    Image(nsImage: qr)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 216, height: 216)
+                        .padding(12)
+                        .background(.white)
+                }
+                if let pair = controller.pairingPayload(forMember: member.name) {
+                    Text(FamilyPairingPayload.make(pairing: pair, member: member).summaryLine)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                Text("扫码后该 iPhone 连接时将自动识别为「\(member.name)（\(member.role.shortLabel)）」，配对码不含任何云端 API Key。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+                Button("关闭") { pairingMemberForQR = nil }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(24)
+        }
         .onChange(of: controller.configRevision) {
             syncFromController()
         }
@@ -1232,6 +1269,11 @@ struct BrainPanel: View {
                             .labelsHidden()
                             .frame(width: 100)
                             Spacer()
+                            if controller.pairing != nil {
+                                Button("配对码") {
+                                    pairingMemberForQR = member
+                                }.controlSize(.mini)
+                            }
                             if controller.activeMember?.id != member.id {
                                 Button("切换") {
                                     controller.setActiveMember(member)

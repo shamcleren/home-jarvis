@@ -65,6 +65,7 @@ final class Controller {
     @ObservationIgnored var cloudKeyLoader: (CloudModel) -> String? = BrainSettings.load
     @ObservationIgnored var compatibleCredentialStore: CompatibleSettings.CredentialStore = .keychain
     @ObservationIgnored var speechCredentialStore: LocalSpeechSettings.CredentialStore = .keychain
+    @ObservationIgnored var tailscaleAddressProvider: @MainActor () -> [String] = Controller.tailscaleAddresses
     @ObservationIgnored private(set) var visionAuditRecordedThisTurn = false
     @ObservationIgnored private var configAuditRecordedThisTurn = false
     @ObservationIgnored private let familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider?
@@ -122,14 +123,18 @@ final class Controller {
         realtimeHub.refreshSessionConfig()
     }
 
+    private var defaultsStore: UserDefaults {
+        userDefaults ?? .standard
+    }
+
     var memberName: String {
         get {
             if let active = activeMember, !active.name.isEmpty { return active.name }
-            return UserDefaults.standard.string(forKey: "jarvis.memberName") ?? ""
+            return defaultsStore.string(forKey: "jarvis.memberName") ?? ""
         }
         set {
             let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            UserDefaults.standard.set(clean, forKey: "jarvis.memberName")
+            defaultsStore.set(clean, forKey: "jarvis.memberName")
             if activeMember?.name != clean {
                 activeMember = nil
             }
@@ -141,8 +146,53 @@ final class Controller {
         activeMember = member
         activeMemberRole = member?.role ?? .owner
         let cleanName = member?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        UserDefaults.standard.set(cleanName, forKey: "jarvis.memberName")
+        defaultsStore.set(cleanName, forKey: "jarvis.memberName")
         Task { @MainActor in await realtimeHub.reloadExtensionContext() }
+    }
+
+    /// Identifies a connected iPhone client from `.identify(memberName:deviceID:)`.
+    /// Matches `FamilyMemberStore` by `deviceIdentifier` first, then by `memberName`.
+    /// Automatically switches `activeMember`, `activeMemberRole`, refreshes personal memory context & Realtime
+    /// instructions, and writes a sanitized audit entry. Unknown/legacy devices preserve the existing member.
+    @discardableResult
+    func identifyConnectedDevice(memberName: String?, deviceID: String?) async -> FamilyMember? {
+        let cleanDevice = deviceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = memberName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validDevice = (cleanDevice?.isEmpty == false) ? cleanDevice : nil
+        let validName = (cleanName?.isEmpty == false) ? cleanName : nil
+        guard validDevice != nil || validName != nil else { return nil }
+
+        var matched: FamilyMember?
+        if let validDevice {
+            matched = await familyMemberStore.find(deviceIdentifier: validDevice)
+        }
+        if matched == nil, let validName {
+            matched = await familyMemberStore.find(name: validName)
+            if var found = matched, found.deviceIdentifier == nil, let validDevice {
+                found.deviceIdentifier = validDevice
+                matched = (try? await familyMemberStore.upsert(found)) ?? found
+            }
+        }
+        guard let resolved = matched else { return nil }
+
+        let changed = activeMember?.id != resolved.id || activeMemberRole != resolved.role
+        activeMember = resolved
+        activeMemberRole = resolved.role
+        defaultsStore.set(resolved.name, forKey: "jarvis.memberName")
+        await realtimeHub.reloadExtensionContext(pushSessionUpdate: true)
+        if changed {
+            configRevision &+= 1
+        }
+        await auditLogStore.record(AuditLogEntry(
+            memberName: resolved.name,
+            source: .iphone,
+            route: .fastPath,
+            outbound: .none,
+            summary: "设备身份识别：已切换为「\(resolved.name)」（\(resolved.role.label)）",
+            actionsExecuted: ["device_identify: \(resolved.role.rawValue)"],
+            verified: true
+        ))
+        return resolved
     }
 
     func recordAuditEntry(_ entry: AuditLogEntry) {
@@ -347,6 +397,8 @@ final class Controller {
     private(set) var cloudVision = false
     private(set) var dataPolicy: DataPolicy = .realtime
     private(set) var allowLAN = false
+    private(set) var allowRemoteInLocalPreference: Bool? = UserDefaults.standard.object(forKey: DataPolicy.allowRemoteInLocalPreferenceKey) as? Bool
+    var selectedPairingMemberName: String?
     @ObservationIgnored private(set) var lastTurnUsedFastPath = false
     @ObservationIgnored private(set) var lastTurnRoute: AuditRoute = .fastPath
     @ObservationIgnored private(set) var lastTurnUsedHomeAssistant = false
@@ -486,7 +538,8 @@ final class Controller {
                 status = "当前数据策略已停用外部兼容模型，已切换为本地模式"
             }
         }
-        if let pair = pairing, pair.host != "127.0.0.1", pair.remoteHost != nil, !policy.allowsRemoteFallback {
+        let desiredRemote = effectiveRemoteHost(for: policy)
+        if let pair = pairing, pair.host != "127.0.0.1", pair.remoteHost != desiredRemote {
             start(pair.host, show: false)
         }
         configRevision &+= 1
@@ -616,7 +669,8 @@ final class Controller {
         Task { @MainActor in
             await mcpRegistry.updatePolicy(policy, allowLAN: nextAllowLAN)
         }
-        if let pair = pairing, pair.host != "127.0.0.1", pair.remoteHost != nil, !policy.allowsRemoteFallback {
+        let desiredRemote = effectiveRemoteHost(for: policy)
+        if let pair = pairing, pair.host != "127.0.0.1", pair.remoteHost != desiredRemote {
             start(pair.host, show: false)
         }
         configRevision &+= 1
@@ -790,6 +844,7 @@ final class Controller {
         let resolvedAllowLAN = BrainSettings.allowLAN(defaults)
         dataPolicy = resolvedPolicy
         allowLAN = resolvedAllowLAN
+        allowRemoteInLocalPreference = BrainSettings.savedAllowRemoteInLocal(defaults)
         Task { @MainActor in
             await mcpRegistry.updatePolicy(resolvedPolicy, allowLAN: resolvedAllowLAN)
         }
@@ -1063,14 +1118,48 @@ final class Controller {
     private var generation = UUID()
 
     var remoteHost: String {
-        get { UserDefaults.standard.string(forKey: "jarvis.remoteHost") ?? "" }
+        get { defaultsStore.string(forKey: "jarvis.remoteHost") ?? "" }
         set {
             let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            UserDefaults.standard.set(clean, forKey: "jarvis.remoteHost")
+            defaultsStore.set(clean, forKey: "jarvis.remoteHost")
+            configRevision &+= 1
             if let host = pairing?.host, host != "127.0.0.1" {
                 start(host, show: false)
             }
         }
+    }
+
+    /// True when `.local` mode currently permits private remote-to-home fallback (either explicitly enabled,
+    /// or implicitly authorized because a private Tailscale `100.64.0.0/10` / `.ts.net` address is configured
+    /// without an explicit `false` override). Never permits external cloud AI models.
+    var isRemoteAllowedInLocal: Bool {
+        if let pref = allowRemoteInLocalPreference {
+            return pref
+        }
+        let configured = remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !configured.isEmpty && DataPolicy.isTailscaleRemoteHost(configured)
+    }
+
+    func setAllowRemoteInLocal(_ allowed: Bool, defaults: UserDefaults? = nil) {
+        let targetDefaults = defaults ?? defaultsStore
+        BrainSettings.saveAllowRemoteInLocal(allowed, to: targetDefaults)
+        allowRemoteInLocalPreference = allowed
+        configRevision &+= 1
+        if let pair = pairing, pair.host != "127.0.0.1", pair.remoteHost != effectiveRemoteHost(for: dataPolicy) {
+            start(pair.host, show: false)
+        }
+    }
+
+    /// Resolves the effective remote host to advertise & bind under `policy`, or `nil` if single-NIC LAN only.
+    func effectiveRemoteHost(for policy: DataPolicy? = nil) -> String? {
+        let activePolicy = policy ?? dataPolicy
+        let configured = remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !configured.isEmpty, Pairing.isValidRemoteHost(configured) else { return nil }
+        guard activePolicy.allowsRemoteFallback(
+            explicitPreference: allowRemoteInLocalPreference,
+            remoteHost: configured
+        ) else { return nil }
+        return configured
     }
 
     func start(_ host: String, show: Bool = true, rotate: Bool = false) {
@@ -1087,11 +1176,7 @@ final class Controller {
             listeningEnabled = !loopback
             let configured = UserDefaults.standard.integer(forKey:"jarvis.listenPort")
             let port: UInt16 = (1024...65535).contains(configured) && configured != 8787 ? UInt16(configured) : 8788
-            let configuredRemote = loopback ? nil : (UserDefaults.standard.string(forKey: "jarvis.remoteHost") ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let activeRemote = dataPolicy.allowsRemoteFallback
-                ? configuredRemote.flatMap { Pairing.isValidRemoteHost($0) ? $0 : nil }
-                : nil
+            let activeRemote = loopback ? nil : effectiveRemoteHost(for: dataPolicy)
             connectionStatus = "正在连接"
             revealNextCode = revealNextCode || show
             remote.dictation = { [weak self] id,input,progress in
@@ -3197,8 +3282,23 @@ final class Controller {
         }
     }
 
-    var qr: NSImage? {
-        guard let pairing, let bytes = try? JSONEncoder().encode(pairing),
+    /// Builds a safe Pairing payload (strictly LAN/Tailnet host + port + TLS-PSK + optional memberName; zero cloud API keys).
+    func pairingPayload(forMember memberName: String? = nil) -> Pairing? {
+        guard let pairing else { return nil }
+        let cleanMember = memberName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedMember = (cleanMember?.isEmpty == false) ? cleanMember : nil
+        return Pairing(
+            host: pairing.host,
+            port: pairing.port,
+            key: pairing.key,
+            remoteHost: pairing.remoteHost,
+            memberName: resolvedMember
+        )
+    }
+
+    func qr(forMember memberName: String? = nil) -> NSImage? {
+        guard let payload = pairingPayload(forMember: memberName),
+              let bytes = try? JSONEncoder().encode(payload),
               let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
         filter.setValue(bytes, forKey: "inputMessage")
         guard let image = filter.outputImage?.transformed(by: .init(scaleX: 7, y: 7)) else { return nil }
@@ -3206,6 +3306,10 @@ final class Controller {
         let result = NSImage(size: rep.size)
         result.addRepresentation(rep)
         return result
+    }
+
+    var qr: NSImage? {
+        qr(forMember: selectedPairingMemberName)
     }
 
     // MARK: - RealtimeHub Helpers
@@ -3605,6 +3709,9 @@ final class Controller {
         return AssistantConfigSummary(
             dataPolicy: dataPolicy,
             allowLAN: allowLAN,
+            allowRemoteInLocal: isRemoteAllowedInLocal,
+            remoteHostConfigured: !remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && Pairing.isValidRemoteHost(remoteHost),
             activeBrainLabel: brainDesc,
             voiceSummary: voiceDesc,
             persona: persona,
@@ -3781,6 +3888,8 @@ final class Controller {
                         requestedPolicy: requestedPolicy,
                         currentAllowLAN: allowLAN,
                         requestedAllowLAN: payload.allowLAN,
+                        currentAllowRemoteInLocal: isRemoteAllowedInLocal,
+                        requestedAllowRemoteInLocal: payload.allowRemoteInLocal,
                         currentConfirm: confirmationMode,
                         requestedConfirm: requestedConfirm
                     )
@@ -3798,6 +3907,28 @@ final class Controller {
                     }
 
                     var changes = [String]()
+                    if let allowRemote = payload.allowRemoteInLocal {
+                        if allowRemote {
+                            var autoFilledTailscale = false
+                            if remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                               let detectedTS = tailscaleAddressProvider().first,
+                               Pairing.isValidRemoteHost(detectedTS) {
+                                defaults.set(detectedTS, forKey: "jarvis.remoteHost")
+                                autoFilledTailscale = true
+                            }
+                            setAllowRemoteInLocal(true, defaults: defaults)
+                            if autoFilledTailscale {
+                                changes.append("允许 Tailscale 远程连回家（已自动填入本机 Tailscale 地址，仍零云端大模型出网；请手机重新扫码生效）")
+                            } else if !remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                changes.append("允许 Tailscale 远程连回家（仍零云端大模型出网；请手机重新扫码生效）")
+                            } else {
+                                changes.append("允许仅本地模式下的远程连回家（未检测到本机 Tailscale 地址，请在 Mac 连接面板手动填入后重扫码）")
+                            }
+                        } else {
+                            setAllowRemoteInLocal(false, defaults: defaults)
+                            changes.append("关闭仅本地模式下的远程连回家（仅监听局域网）")
+                        }
+                    }
                     if requestedPolicy != nil || payload.allowLAN != nil {
                         let nextPolicy = requestedPolicy ?? dataPolicy
                         let nextAllowLAN = payload.allowLAN ?? allowLAN

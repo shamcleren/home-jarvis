@@ -718,6 +718,48 @@ final class LocalVoicePipeline {
         cancelActiveWork(notifyController: true, finishActiveTurnAsInterrupted: true)
     }
 
+    private enum TurnInput {
+        case audio(pcm24k: Data, appleStreamingTask: Task<Utterance, Error>?)
+        case text(String, speakReply: Bool)
+    }
+
+    /// Runs a text turn (such as iPhone hands-free `.textTurn(..., speakReply: true)`) through the unified
+    /// `Controller` pipeline and, when `speakReply == true`, synthesizes 24 kHz PCM `audioDown` with full
+    /// 0 ms LRU PCM cache reuse and strict barge-in isolation.
+    func startTextTurn(
+        turnID: UUID,
+        text: String,
+        speakReply: Bool,
+        link: RealtimeLink,
+        broadcast: (StreamEvent) -> Void
+    ) {
+        announcementGeneration &+= 1
+        turnGeneration &+= 1
+        if isActive {
+            let interruptedID = activeTurnID
+            cancelActiveWork(notifyController: true, finishActiveTurnAsInterrupted: true)
+            broadcast(.interrupted(turnID: interruptedID))
+        }
+
+        let token = turnGeneration
+        phase = .processing
+        activeTurnID = turnID
+        activeLink = link
+        pcm24kBuffer.removeAll(keepingCapacity: false)
+
+        controller?.beginRealtimeTurn(id: turnID, request: text, stage: "我想想…", activity: .thinking)
+
+        activeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runCommittedTurn(
+                turnID: turnID,
+                token: token,
+                input: .text(text, speakReply: speakReply),
+                link: link
+            )
+        }
+    }
+
     func commitTalk(turnID: UUID, link: RealtimeLink) {
         guard phase == .recording, activeTurnID == turnID, activeLink?.id == link.id else { return }
 
@@ -755,8 +797,7 @@ final class LocalVoicePipeline {
             await self.runCommittedTurn(
                 turnID: turnID,
                 token: token,
-                pcm24k: capturedPCM24k,
-                appleStreamingTask: streamingTask,
+                input: .audio(pcm24k: capturedPCM24k, appleStreamingTask: streamingTask),
                 link: link
             )
         }
@@ -767,8 +808,7 @@ final class LocalVoicePipeline {
     private func runCommittedTurn(
         turnID: UUID,
         token: UInt64,
-        pcm24k: Data,
-        appleStreamingTask: Task<Utterance, Error>?,
+        input: TurnInput,
         link: RealtimeLink
     ) async {
         let turnStart = ContinuousClock.now
@@ -910,27 +950,41 @@ final class LocalVoicePipeline {
             try checkActive(token: token)
             guard let controller else { return }
 
-            // Stage 1: Local ASR (24 kHz -> 16 kHz mono Int16)
-            controller.recordRealtimeStatus(id: turnID, label: "正在识别语音…", activity: .listening, completed: false)
-            link.send(.toolStatus(turnID: turnID, label: "正在识别语音…", activity: .listening, completed: false, observing: nil))
+            let transcript: String
+            let shouldSpeakReply: Bool
+            switch input {
+            case .audio(let pcm24k, let appleStreamingTask):
+                // Stage 1: Local ASR (24 kHz -> 16 kHz mono Int16)
+                controller.recordRealtimeStatus(id: turnID, label: "正在识别语音…", activity: .listening, completed: false)
+                link.send(.toolStatus(turnID: turnID, label: "正在识别语音…", activity: .listening, completed: false, observing: nil))
 
-            let asrStart = ContinuousClock.now
-            let rawTranscript = try await transcribeAudio(
-                pcm24k: pcm24k,
-                appleStreamingTask: appleStreamingTask,
-                controller: controller
-            )
-            asrMs = Self.elapsedMs(since: asrStart)
-            try checkActive(token: token)
+                let asrStart = ContinuousClock.now
+                let rawTranscript = try await transcribeAudio(
+                    pcm24k: pcm24k,
+                    appleStreamingTask: appleStreamingTask,
+                    controller: controller
+                )
+                asrMs = Self.elapsedMs(since: asrStart)
+                try checkActive(token: token)
 
-            let transcript = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !transcript.isEmpty else {
-                throw Problem.message("没有听清，请重说")
+                let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    throw Problem.message("没有听清，请重说")
+                }
+                transcript = trimmed
+                shouldSpeakReply = true
+                controller.updateRealtimeUserTranscript(id: turnID, text: transcript)
+                link.send(.userTranscript(turnID: turnID, text: transcript, isFinal: true))
+
+            case .text(let rawText, let speakReply):
+                let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    throw Problem.message("请输入有效指令")
+                }
+                transcript = trimmed
+                shouldSpeakReply = speakReply
             }
             recognizedTranscript = transcript
-
-            controller.updateRealtimeUserTranscript(id: turnID, text: transcript)
-            link.send(.userTranscript(turnID: turnID, text: transcript, isFinal: true))
 
             // Stage 2: Planning & execution through unified Controller pipeline
             // With compatible LLM streaming enabled, spoken clauses are piped directly into an ordered TTS queue
@@ -938,7 +992,7 @@ final class LocalVoicePipeline {
             controller.recordRealtimeStatus(id: turnID, label: "我想想…", activity: .thinking, completed: false)
             link.send(.toolStatus(turnID: turnID, label: "我想想…", activity: .thinking, completed: false, observing: nil))
 
-            let prefetchedTTS = try? resolveAndValidateTTS(controller: controller)
+            let prefetchedTTS = shouldSpeakReply ? (try? resolveAndValidateTTS(controller: controller)) : nil
             let (clauseStream, clauseContinuation) = AsyncStream<String>.makeStream()
             activeClauseContinuation = clauseContinuation
 
@@ -1089,7 +1143,12 @@ final class LocalVoicePipeline {
             let answerText = (reply.answer ?? reply.message).trimmingCharacters(in: .whitespacesAndNewlines)
 
             // Stage 3: Complete streaming TTS (including Ack-First FIFO continuation) or synthesize non-streamed reply
-            if ackState.streamedAnyText && prefetchedTTS != nil {
+            if !shouldSpeakReply {
+                cleanupStreamingTTS()
+                if !ackState.streamedAnyText && !answerText.isEmpty {
+                    link.send(.assistantTranscriptDelta(turnID: turnID, delta: answerText))
+                }
+            } else if ackState.streamedAnyText && prefetchedTTS != nil {
                 for tail in clauseBuffer.flush() {
                     ackState.streamedAnyClause = true
                     clauseContinuation.yield(tail)

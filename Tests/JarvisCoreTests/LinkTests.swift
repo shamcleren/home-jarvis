@@ -1,6 +1,6 @@
 import Testing
 import Foundation
-import JarvisLink
+@testable import JarvisLink
 
 @MainActor @Test(.timeLimit(.minutes(1))) func encryptedRoundTrip() async throws {
     let server = Remote(), phone = Client()
@@ -346,4 +346,111 @@ import JarvisLink
     #expect(client.activeRoute == .remote)
     #expect(observedRoutes.contains(.remote))
 }
+
+@Test @MainActor func shortClientFallsBackToRemoteHostWhenLANUnreachable() async throws {
+    let server = Remote()
+    defer { server.stop() }
+    var pairing: Pairing?
+    try server.start(host: "127.0.0.1", port: 0, key: Remote.newKey()) { pairing = $0 } handle: { request, _ in
+        if case .ping = request { return Feedback("已连接") }
+        return Feedback("收到")
+    }
+    for _ in 0..<50 where pairing == nil { try await Task.sleep(for: .milliseconds(20)) }
+    let realPair = try #require(pairing)
+
+    // Unreachable LAN host + reachable remoteHost
+    let dualPair = Pairing(host: "192.0.2.1", port: realPair.port, key: realPair.key, remoteHost: "127.0.0.1")
+    let client = Client()
+    client.lanConnectTimeout = .milliseconds(250)
+    client.lanWaitingFallbackDelay = .milliseconds(100)
+    client.remoteConnectTimeout = .seconds(3)
+
+    let reply = await withCheckedContinuation { c in
+        client.send(.ping, to: dualPair) { c.resume(returning: $0) }
+    }
+    #expect(reply?.message == "已连接")
+    #expect(client.lastUsedRoute == .remote)
+    #expect(client.failure == nil)
+}
+
+@Test @MainActor func persistentClientFastFallbacksToRemoteOnWaitingState() async throws {
+    let server = Remote()
+    defer { server.stop() }
+    var readySent = false
+    server.realtimeSession = { link in
+        readySent = true
+        link.send(.ready(model: "fast-fallback", realtimeEnabled: false, localVoiceEnabled: true))
+        for await _ in link.incoming { break }
+    }
+
+    var pairing: Pairing?
+    try server.start(host: "127.0.0.1", port: 0, key: Remote.newKey()) { pairing = $0 } handle: { _, _ in
+        Feedback("ok")
+    }
+    for _ in 0..<50 where pairing == nil { try await Task.sleep(for: .milliseconds(20)) }
+    let realPair = try #require(pairing)
+
+    // Give LAN probe a long timeout (5s) so ONLY the 80ms `.waiting` fast-fallback can complete quickly.
+    let dualPair = Pairing(host: "192.0.2.1", port: realPair.port, key: realPair.key, remoteHost: "127.0.0.1")
+    let client = PersistentClient()
+    client.lanProbeTimeout = .seconds(5)
+    client.lanWaitingFallbackDelay = .milliseconds(80)
+    client.remoteProbeTimeout = .seconds(3)
+    defer { client.disconnect() }
+
+    var gotReady = false
+    client.onEvent = {
+        if case .ready = $0 { gotReady = true }
+    }
+
+    let start = ContinuousClock.now
+    client.connect(to: dualPair)
+    #expect(client.state == .connecting)
+    #expect(client.activeRoute == .lan)
+    client.triggerWaitingStateForTesting()
+
+    for _ in 0..<80 where !gotReady { try await Task.sleep(for: .milliseconds(25)) }
+    let elapsed = start.duration(to: .now)
+
+    #expect(gotReady)
+    #expect(readySent)
+    #expect(client.state == .connected)
+    #expect(client.activeRoute == .remote)
+    #expect(elapsed < .seconds(2))
+}
+
+@Test func streamControlIdentifyAndTextTurnSpeakReplyBackwardCompatibility() throws {
+    let turnID = UUID()
+
+    // 1. Legacy textTurn JSON without `speakReply` decodes cleanly with `speakReply == false`
+    let legacyTextJSON = """
+    {"textTurn":{"turnID":"\(turnID.uuidString)","text":"客厅灯开着吗"}}
+    """
+    let decodedLegacy = try JSONDecoder().decode(StreamControl.self, from: Data(legacyTextJSON.utf8))
+    #expect(decodedLegacy == .textTurn(turnID: turnID, text: "客厅灯开着吗", speakReply: false))
+
+    // 2. textTurn with speakReply: true round-trips cleanly
+    let spokenControl = StreamControl.textTurn(turnID: turnID, text: "现在几点了", speakReply: true)
+    let encodedSpoken = try StreamFrame.control(spokenControl).encode()
+    let parsedSpoken = try #require(StreamFrame(wireData: encodedSpoken)?.decodeControl())
+    #expect(parsedSpoken == spokenControl)
+
+    // 3. identify control frame round-trips cleanly (full and partial nil)
+    let fullID = StreamControl.identify(memberName: "小明", deviceID: "dev-uuid-1")
+    let decodedFullID = try #require(StreamFrame(wireData: try StreamFrame.control(fullID).encode())?.decodeControl())
+    #expect(decodedFullID == fullID)
+
+    let partialIDJSON = """
+    {"identify":{"memberName":"妈妈"}}
+    """
+    let decodedPartialID = try JSONDecoder().decode(StreamControl.self, from: Data(partialIDJSON.utf8))
+    #expect(decodedPartialID == .identify(memberName: "妈妈", deviceID: nil))
+
+    let emptyIDJSON = """
+    {"identify":{}}
+    """
+    let decodedEmptyID = try JSONDecoder().decode(StreamControl.self, from: Data(emptyIDJSON.utf8))
+    #expect(decodedEmptyID == .identify(memberName: nil, deviceID: nil))
+}
+
 

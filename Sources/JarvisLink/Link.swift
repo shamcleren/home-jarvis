@@ -165,11 +165,138 @@ public enum StreamControl: Codable, Equatable, Sendable {
     case commitTalk(turnID: UUID)
     case cancelTalk(turnID: UUID)
     case interrupt
-    case textTurn(turnID: UUID, text: String)
+    case textTurn(turnID: UUID, text: String, speakReply: Bool = false)
     case confirm(id: UUID)
     case cancelPending(id: UUID)
     case ping
     case imageTurn(turnID: UUID, question: String, jpeg: Data)
+    case identify(memberName: String?, deviceID: String?)
+
+    private enum CodingKeys: String, CodingKey {
+        case startTalk
+        case commitTalk
+        case cancelTalk
+        case interrupt
+        case textTurn
+        case confirm
+        case cancelPending
+        case ping
+        case imageTurn
+        case identify
+    }
+
+    private enum EmptyCodingKeys: CodingKey {}
+
+    private enum TurnIDCodingKeys: String, CodingKey {
+        case turnID
+    }
+
+    private enum IDCodingKeys: String, CodingKey {
+        case id
+    }
+
+    private enum TextTurnCodingKeys: String, CodingKey {
+        case turnID, text, speakReply
+    }
+
+    private enum ImageTurnCodingKeys: String, CodingKey {
+        case turnID, question, jpeg
+    }
+
+    private enum IdentifyCodingKeys: String, CodingKey {
+        case memberName, deviceID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard let key = container.allKeys.first else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Missing StreamControl case key"))
+        }
+        switch key {
+        case .startTalk:
+            let nested = try container.nestedContainer(keyedBy: TurnIDCodingKeys.self, forKey: .startTalk)
+            self = .startTalk(turnID: try nested.decode(UUID.self, forKey: .turnID))
+        case .commitTalk:
+            let nested = try container.nestedContainer(keyedBy: TurnIDCodingKeys.self, forKey: .commitTalk)
+            self = .commitTalk(turnID: try nested.decode(UUID.self, forKey: .turnID))
+        case .cancelTalk:
+            let nested = try container.nestedContainer(keyedBy: TurnIDCodingKeys.self, forKey: .cancelTalk)
+            self = .cancelTalk(turnID: try nested.decode(UUID.self, forKey: .turnID))
+        case .interrupt:
+            _ = try container.nestedContainer(keyedBy: EmptyCodingKeys.self, forKey: .interrupt)
+            self = .interrupt
+        case .textTurn:
+            let nested = try container.nestedContainer(keyedBy: TextTurnCodingKeys.self, forKey: .textTurn)
+            self = .textTurn(
+                turnID: try nested.decode(UUID.self, forKey: .turnID),
+                text: try nested.decode(String.self, forKey: .text),
+                speakReply: try nested.decodeIfPresent(Bool.self, forKey: .speakReply) ?? false
+            )
+        case .confirm:
+            let nested = try container.nestedContainer(keyedBy: IDCodingKeys.self, forKey: .confirm)
+            self = .confirm(id: try nested.decode(UUID.self, forKey: .id))
+        case .cancelPending:
+            let nested = try container.nestedContainer(keyedBy: IDCodingKeys.self, forKey: .cancelPending)
+            self = .cancelPending(id: try nested.decode(UUID.self, forKey: .id))
+        case .ping:
+            _ = try container.nestedContainer(keyedBy: EmptyCodingKeys.self, forKey: .ping)
+            self = .ping
+        case .imageTurn:
+            let nested = try container.nestedContainer(keyedBy: ImageTurnCodingKeys.self, forKey: .imageTurn)
+            self = .imageTurn(
+                turnID: try nested.decode(UUID.self, forKey: .turnID),
+                question: try nested.decode(String.self, forKey: .question),
+                jpeg: try nested.decode(Data.self, forKey: .jpeg)
+            )
+        case .identify:
+            let nested = try container.nestedContainer(keyedBy: IdentifyCodingKeys.self, forKey: .identify)
+            self = .identify(
+                memberName: try nested.decodeIfPresent(String.self, forKey: .memberName),
+                deviceID: try nested.decodeIfPresent(String.self, forKey: .deviceID)
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .startTalk(let turnID):
+            var nested = container.nestedContainer(keyedBy: TurnIDCodingKeys.self, forKey: .startTalk)
+            try nested.encode(turnID, forKey: .turnID)
+        case .commitTalk(let turnID):
+            var nested = container.nestedContainer(keyedBy: TurnIDCodingKeys.self, forKey: .commitTalk)
+            try nested.encode(turnID, forKey: .turnID)
+        case .cancelTalk(let turnID):
+            var nested = container.nestedContainer(keyedBy: TurnIDCodingKeys.self, forKey: .cancelTalk)
+            try nested.encode(turnID, forKey: .turnID)
+        case .interrupt:
+            _ = container.nestedContainer(keyedBy: EmptyCodingKeys.self, forKey: .interrupt)
+        case .textTurn(let turnID, let text, let speakReply):
+            var nested = container.nestedContainer(keyedBy: TextTurnCodingKeys.self, forKey: .textTurn)
+            try nested.encode(turnID, forKey: .turnID)
+            try nested.encode(text, forKey: .text)
+            if speakReply {
+                try nested.encode(true, forKey: .speakReply)
+            }
+        case .confirm(let id):
+            var nested = container.nestedContainer(keyedBy: IDCodingKeys.self, forKey: .confirm)
+            try nested.encode(id, forKey: .id)
+        case .cancelPending(let id):
+            var nested = container.nestedContainer(keyedBy: IDCodingKeys.self, forKey: .cancelPending)
+            try nested.encode(id, forKey: .id)
+        case .ping:
+            _ = container.nestedContainer(keyedBy: EmptyCodingKeys.self, forKey: .ping)
+        case .imageTurn(let turnID, let question, let jpeg):
+            var nested = container.nestedContainer(keyedBy: ImageTurnCodingKeys.self, forKey: .imageTurn)
+            try nested.encode(turnID, forKey: .turnID)
+            try nested.encode(question, forKey: .question)
+            try nested.encode(jpeg, forKey: .jpeg)
+        case .identify(let memberName, let deviceID):
+            var nested = container.nestedContainer(keyedBy: IdentifyCodingKeys.self, forKey: .identify)
+            try nested.encodeIfPresent(memberName, forKey: .memberName)
+            try nested.encodeIfPresent(deviceID, forKey: .deviceID)
+        }
+    }
 }
 
 /// The phone owns the recording ID until release. A legacy interrupt has no
@@ -756,7 +883,12 @@ public final class Client {
     }
     private var link: NWConnection?
     private var deadline: Task<Void,Never>?
+    private var waitingFallback: Task<Void,Never>?
     public private(set) var failure: String?
+    public private(set) var lastUsedRoute: PersistentClient.Route = .lan
+    public var lanConnectTimeout: Duration = .milliseconds(1500)
+    public var lanWaitingFallbackDelay: Duration = .milliseconds(300)
+    public var remoteConnectTimeout: Duration = .seconds(5)
     public init() {}
 
     public func send(_ request: Request, to pair: Pairing,
@@ -770,18 +902,51 @@ public final class Client {
             return
         }
         deadline?.cancel()
+        deadline = nil
+        waitingFallback?.cancel()
+        waitingFallback = nil
         link?.cancel()
+        link = nil
         switch request {
         case .live: voiceQueue = []; capturing = true; dictating = false
         case .dictation: voiceQueue = []; capturing = true; dictating = true
         default: voiceQueue = nil; capturing = false; dictating = false
         }
-        let connection = NWConnection(host:.init(pair.host), port:port, using:Pairing.parameters(key:pair.key))
+        let hasRemote = pair.remoteHost.map(Pairing.isValidRemoteHost) == true
+        attemptSend(data: data, to: pair, port: port, useRemote: false, hasRemote: hasRemote,
+                    progress: progress, done: done)
+    }
+
+    private func attemptSend(data: Data, to pair: Pairing, port: NWEndpoint.Port,
+                             useRemote: Bool, hasRemote: Bool,
+                             progress: @escaping Remote.Progress,
+                             done: @escaping @MainActor @Sendable (Feedback?) -> Void) {
+        deadline?.cancel()
+        deadline = nil
+        waitingFallback?.cancel()
+        waitingFallback = nil
+        link?.cancel()
+
+        let targetHost = useRemote ? (pair.remoteHost ?? pair.host) : pair.host
+        lastUsedRoute = useRemote ? .remote : .lan
+        let connection = NWConnection(
+            host: .init(targetHost),
+            port: port,
+            using: Pairing.parameters(key: pair.key, allowCellular: useRemote)
+        )
         link = connection
+
+        var didBecomeReady = false
+        let offline = hasRemote
+            ? "连不上 Mac。请确认 Mac 已唤醒、家庭助手在运行，以及局域网或 Tailscale 远程网络正常。"
+            : "连不上 Mac。请确认 Mac 已唤醒、家庭助手在运行、两端同一网络。地址或配对码变更后请重新扫码。"
+
         let complete: RemoteCompletion = { [weak self, weak connection] reply, error in
             guard let self, let connection, self.link === connection else { return }
             self.deadline?.cancel()
             self.deadline = nil
+            self.waitingFallback?.cancel()
+            self.waitingFallback = nil
             self.link = nil
             self.voiceQueue = nil
             self.capturing = false
@@ -789,30 +954,70 @@ public final class Client {
             connection.cancel()
             done(reply)
         }
-        let offline = "连不上 Mac。请确认 Mac 已唤醒、家庭助手在运行、两端同一网络。地址或配对码变更后请重新扫码。"
-        arm(seconds:5, message:offline, complete:complete)
+
+        let fallbackToRemote: @MainActor () -> Void = { [weak self, weak connection] in
+            guard let self, let connection, self.link === connection, !didBecomeReady, hasRemote, !useRemote else { return }
+            self.deadline?.cancel()
+            self.deadline = nil
+            self.waitingFallback?.cancel()
+            self.waitingFallback = nil
+            self.link = nil
+            connection.cancel()
+            self.attemptSend(data: data, to: pair, port: port, useRemote: true, hasRemote: hasRemote,
+                             progress: progress, done: done)
+        }
+
+        let connectTimeout: Duration = useRemote ? remoteConnectTimeout : (hasRemote ? lanConnectTimeout : .seconds(5))
+        deadline = Task { @MainActor [weak self, weak connection] in
+            do { try await Task.sleep(for: connectTimeout) } catch { return }
+            guard let self, let connection, self.link === connection else { return }
+            if hasRemote && !useRemote && !didBecomeReady {
+                fallbackToRemote()
+            } else {
+                complete(nil, offline)
+            }
+        }
+
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             Task { @MainActor in
                 guard let self, let connection, self.link === connection else { return }
                 switch state {
                 case .ready:
-                    self.arm(seconds:8,message:"Mac 已连接但未回执，请检查家庭助手。",complete:complete)
-                    Packet.send(data,on:connection) { [weak self] in
-                        Task { @MainActor in self?.receive(connection, progress:progress, complete:complete) }
+                    didBecomeReady = true
+                    self.waitingFallback?.cancel()
+                    self.waitingFallback = nil
+                    self.arm(seconds: 8, message: "Mac 已连接但未回执，请检查家庭助手。", complete: complete)
+                    Packet.send(data, on: connection) { [weak self] in
+                        Task { @MainActor in self?.receive(connection, progress: progress, complete: complete) }
                     }
                     if let frames = self.voiceQueue {
                         self.voiceQueue = nil
-                        for frame in frames { Packet.send(frame,on:connection) {} }
+                        for frame in frames { Packet.send(frame, on: connection) {} }
+                    }
+                case .waiting:
+                    if hasRemote && !useRemote && !didBecomeReady && self.waitingFallback == nil {
+                        let delay = self.lanWaitingFallbackDelay
+                        self.waitingFallback = Task { @MainActor [weak self, weak connection] in
+                            do { try await Task.sleep(for: delay) } catch { return }
+                            guard let self, let connection, self.link === connection, !didBecomeReady else { return }
+                            fallbackToRemote()
+                        }
                     }
                 case .failed(let error):
-                    if case .tls = error { complete(nil,"配对验证失败，请在 Mac 打开配对码并重新扫码。") }
-                    else { complete(nil,offline) }
-                case .cancelled: complete(nil,offline)
+                    if hasRemote && !useRemote && !didBecomeReady {
+                        fallbackToRemote()
+                    } else if case .tls = error {
+                        complete(nil, "配对验证失败，请在 Mac 打开配对码并重新扫码。")
+                    } else {
+                        complete(nil, offline)
+                    }
+                case .cancelled:
+                    complete(nil, offline)
                 default: break
                 }
             }
         }
-        connection.start(queue:.main)
+        connection.start(queue: .main)
     }
 
     private typealias RemoteCompletion = @MainActor @Sendable (Feedback?, String?) -> Void
@@ -948,6 +1153,7 @@ public final class PersistentClient {
     private var heartbeatTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var connectTimeoutTask: Task<Void, Never>?
+    private var waitingFallbackTask: Task<Void, Never>?
     private var lastReceivedAt = ContinuousClock.now
     private var retryAttempt = 0
     private var shouldRun = false
@@ -956,6 +1162,7 @@ public final class PersistentClient {
     public var heartbeatInterval: Duration = .seconds(20)
     public var staleTimeout: Duration = .seconds(45)
     public var lanProbeTimeout: Duration = .milliseconds(1500)
+    public var lanWaitingFallbackDelay: Duration = .milliseconds(300)
     public var remoteProbeTimeout: Duration = .seconds(5)
     public var reconnectBaseDelay: Duration = .milliseconds(250)
     public var reconnectMaxDelay: Duration = .seconds(4)
@@ -1031,6 +1238,7 @@ public final class PersistentClient {
         if suspended {
             suspended = false
             retryAttempt = 0
+            preferRemoteOnNextTry = false
             reconnectTask?.cancel()
             reconnectTask = nil
             openConnection()
@@ -1064,10 +1272,30 @@ public final class PersistentClient {
         heartbeatTask = nil
         connectTimeoutTask?.cancel()
         connectTimeoutTask = nil
+        waitingFallbackTask?.cancel()
+        waitingFallbackTask = nil
         let old = connection
         connection = nil
         wire.deactivate(old, keepBuffer: keepBuffer)
         old?.cancel()
+    }
+
+    private func scheduleWaitingRemoteFallback(for conn: NWConnection) {
+        guard waitingFallbackTask == nil else { return }
+        let delay = lanWaitingFallbackDelay
+        waitingFallbackTask = Task { @MainActor [weak self, weak conn] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, let conn, self.connection === conn, self.state == .connecting else { return }
+            self.handleDrop(conn, fastFallbackToRemote: true)
+        }
+    }
+
+    /// Exposed internally so unit tests can deterministically exercise the `.waiting` fast-fallback timer.
+    func triggerWaitingStateForTesting() {
+        guard let conn = connection, state == .connecting, activeRoute == .lan,
+              pairing?.remoteHost.map(Pairing.isValidRemoteHost) == true else { return }
+        lastError = "局域网不可达，正在切换远程连接…"
+        scheduleWaitingRemoteFallback(for: conn)
     }
 
     private func openConnection() {
@@ -1109,6 +1337,8 @@ public final class PersistentClient {
                 case .ready:
                     self.connectTimeoutTask?.cancel()
                     self.connectTimeoutTask = nil
+                    self.waitingFallbackTask?.cancel()
+                    self.waitingFallbackTask = nil
                     self.retryAttempt = 0
                     self.lastReceivedAt = .now
                     let wire = self.wire
@@ -1125,7 +1355,12 @@ public final class PersistentClient {
                         }
                     }
                 case .waiting:
-                    self.lastError = useRemote ? "等待远程网络恢复…" : "等待家庭网络恢复…"
+                    if hasRemote && !useRemote {
+                        self.lastError = "局域网不可达，正在切换远程连接…"
+                        self.scheduleWaitingRemoteFallback(for: conn)
+                    } else {
+                        self.lastError = useRemote ? "等待远程网络恢复…" : "等待家庭网络恢复…"
+                    }
                 case .failed(let error):
                     if case .tls = error {
                         self.lastError = "配对验证失败，请在 Mac 打开配对码并重新扫码。"

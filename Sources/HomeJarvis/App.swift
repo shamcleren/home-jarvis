@@ -208,6 +208,7 @@ private struct Console: View {
     @State private var confirmReset = false
     @State private var connection = false
     @State private var servicesPopover = false
+    @State private var pairingMembers = [FamilyMember]()
     @FocusState private var editing: Bool
 
     private var provider: String {
@@ -327,12 +328,43 @@ private struct Console: View {
         .sheet(isPresented:$model.showCode) {
             VStack(spacing:12) {
                 Text("配对家庭遥控").font(.title2.bold())
-                if let qr = model.qr {
+                if !pairingMembers.isEmpty {
+                    Picker("为哪位家庭成员生成配对码", selection: Binding<String?>(
+                        get: { model.selectedPairingMemberName },
+                        set: { model.selectedPairingMemberName = $0 }
+                    )) {
+                        Text("默认（当前 / 主人）").tag(String?.none)
+                        ForEach(pairingMembers) { member in
+                            Text("\(member.name)（\(member.role.shortLabel)）").tag(Optional(member.name))
+                        }
+                    }
+                    .frame(maxWidth: 280)
+                }
+                if let qr = model.qr(forMember: model.selectedPairingMemberName) {
                     Image(nsImage:qr).interpolation(.none).resizable().frame(width:228,height:228).padding(14).background(.white)
                 }
-                Text("在 iPhone 上扫码一次即可。配对码长期有效，请勿分享。").font(.callout)
+                if let chosenName = model.selectedPairingMemberName,
+                   let chosen = pairingMembers.first(where: { $0.name == chosenName }) {
+                    Text("扫码后将自动识别为「\(chosen.name)（\(chosen.role.shortLabel)）」，自动应用对应权限与个人记忆；配对码不含任何云端 API Key。")
+                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 300)
+                } else {
+                    Text("在 iPhone 上扫码一次即可。配对码长期有效（不含云端 API Key），请勿分享。")
+                        .font(.callout).multilineTextAlignment(.center)
+                }
+                if model.pairing?.remoteHost != nil {
+                    Text("已包含离家远程地址（Tailscale），手机离家时将自动切到远程直连。")
+                        .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
                 Button("关闭") { model.showCode = false }.keyboardShortcut(.cancelAction)
-            }.padding(24)
+            }
+            .padding(24)
+            .task {
+                pairingMembers = await model.familyMemberStore.list()
+                if let selected = model.selectedPairingMemberName,
+                   !pairingMembers.contains(where: { $0.name == selected }) {
+                    model.selectedPairingMemberName = nil
+                }
+            }
         }
         .confirmationDialog("重置后所有手机需要重新扫码",isPresented:$confirmReset,titleVisibility:.visible) {
             Button("重置配对码",role:.destructive) { model.resetPairing() }
@@ -515,12 +547,30 @@ private struct Console: View {
                         Button("清除") { model.remoteHost = "" }.controlSize(.small)
                     }
                 }
+                if model.dataPolicy == .local {
+                    Toggle("仅本地模式下允许 Tailscale 远程连回家", isOn: Binding(
+                        get: { model.isRemoteAllowedInLocal },
+                        set: { enabled in
+                            if enabled && model.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                               let ts = Controller.tailscaleAddresses().first {
+                                model.remoteHost = ts
+                            }
+                            model.setAllowRemoteInLocal(enabled)
+                        }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    Text("仅用于手机经自建 Tailscale 加密内网直连家中 Mac，仍零云端大模型出网；修改后请让手机重新扫码生效。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 270, alignment: .leading)
+                }
                 if !model.remoteHost.isEmpty && !Pairing.isValidRemoteHost(model.remoteHost) {
                     Text("请输入有效的 Tailscale IPv4 或域名").font(.caption2).foregroundStyle(.orange)
-                } else if !model.remoteHost.isEmpty && !model.dataPolicy.allowsRemoteFallback {
-                    Text("当前本地策略已停用远程备选地址。").font(.caption2).foregroundStyle(.secondary)
                 } else if model.pairing?.remoteHost != nil {
-                    Text("修改后请重新扫码，手机在局域网不可达时将自动切到远程。").font(.caption2).foregroundStyle(.secondary)
+                    Text("已监听局域网 + 远程（需重扫码同步到手机）").font(.caption2).foregroundStyle(.green)
+                } else if !model.remoteHost.isEmpty && model.dataPolicy == .local && !model.isRemoteAllowedInLocal {
+                    Text("当前本地策略已停用远程备选地址（开启上方开关即可放行）。").font(.caption2).foregroundStyle(.secondary)
                 }
             }
             Divider()

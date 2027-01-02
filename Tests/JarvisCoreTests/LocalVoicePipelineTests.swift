@@ -1143,4 +1143,121 @@ struct LocalVoicePipelineTests {
         #expect(!metrics.canceled)
         #expect(metrics.ttsTTFBMs >= 0)
     }
+
+    @Test(.timeLimit(.minutes(1)))
+    @MainActor func localTextTurnRespectsSpeakReplyCacheAndZeroResidualInterrupt() async throws {
+        let ttsCalls = Counter()
+        let ttsTexts = Recorder<String>()
+        let slowChunks = (0..<6).map { i in Data(repeating: UInt8(0x40 + i), count: 1920) }
+
+        let controller = Controller(hub: nil)
+        controller.applyDataPolicy(.local, allowLAN: false)
+        let brain = try CompatibleBrain(
+            endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
+            model: "qwen2.5:7b",
+            policy: .local
+        ) { _ in
+            let payload: JSONDict = [
+                "choices": [[
+                    "finish_reason": "stop",
+                    "message": ["role": "assistant", "content": "今天天气很舒服，适合出门散步。"]
+                ]]
+            ]
+            return (try JSONSerialization.data(withJSONObject: payload), 200)
+        }
+        controller.configureCompatible(brain)
+        controller.configureLocalSpeech(
+            asrMode: .externalOpenAICompatible,
+            externalASR: ScriptedASR(
+                reply: "unused",
+                calls: Counter(),
+                receivedPrompts: Recorder(),
+                receivedPCMBytes: Recorder()
+            ),
+            asrEndpoint: try SpeechServiceEndpoint("http://127.0.0.1:8080/v1"),
+            ttsMode: .externalOpenAICompatible,
+            externalTTS: ScriptedTTS(
+                chunks: slowChunks,
+                chunkDelay: .milliseconds(30),
+                calls: ttsCalls,
+                receivedTexts: ttsTexts
+            ),
+            ttsEndpoint: try SpeechServiceEndpoint("http://127.0.0.1:8880/v1")
+        )
+
+        controller.start("127.0.0.1")
+        defer { controller.stop() }
+        for _ in 0..<60 where controller.pairing == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let pair = try #require(controller.pairing)
+
+        let phone = PersistentClient()
+        defer { phone.disconnect() }
+        var events = [StreamEvent]()
+        var audioChunks = 0
+        var interrupted = false
+        var staleAfterInterrupt = 0
+        phone.onEvent = { ev in
+            events.append(ev)
+            if case .interrupted = ev { interrupted = true }
+        }
+        phone.onAudioDown = { pcm in
+            audioChunks += 1
+            if interrupted { staleAfterInterrupt += pcm.count }
+        }
+        phone.connect(to: pair)
+        for _ in 0..<80 where !events.contains(where: { if case .ready = $0 { return true }; return false }) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        // 1. Keyboard textTurn (speakReply: false) stays 100% silent (0 TTS calls, 0 audioDown frames)
+        let silentTurn = UUID()
+        phone.sendControl(.textTurn(turnID: silentTurn, text: "今天天气怎么样", speakReply: false))
+        for _ in 0..<120 where !events.contains(where: { if case .turnDone(let id, _) = $0 { return id == silentTurn }; return false }) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(await ttsCalls.count == 0)
+        #expect(audioChunks == 0)
+
+        // 2. Hands-free textTurn (speakReply: true) streams 24kHz PCM audioDown + assistantAudioDone
+        let spokenTurn1 = UUID()
+        phone.sendControl(.textTurn(turnID: spokenTurn1, text: "今天天气怎么样", speakReply: true))
+        for _ in 0..<160 where !events.contains(where: { if case .turnDone(let id, _) = $0 { return id == spokenTurn1 }; return false }) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(await ttsCalls.count == 1)
+        #expect(audioChunks == slowChunks.count)
+        #expect(events.contains(.assistantAudioDone(turnID: spokenTurn1)))
+
+        // 3. Second identical spoken textTurn hits 0ms PCM cache (0 additional TTS calls, same 24kHz audioDown)
+        let spokenTurn2 = UUID()
+        phone.sendControl(.textTurn(turnID: spokenTurn2, text: "今天天气怎么样", speakReply: true))
+        for _ in 0..<120 where !events.contains(where: { if case .turnDone(let id, _) = $0 { return id == spokenTurn2 }; return false }) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(await ttsCalls.count == 1)
+        #expect(audioChunks == slowChunks.count * 2)
+        let cachedMetrics = try #require(controller.realtimeHub.localVoicePipeline.lastTurnMetrics)
+        #expect(cachedMetrics.ttsCacheHit)
+
+        // 4. Clear cache and verify immediate barge-in interrupt leaves 0 residual audioDown bytes
+        controller.realtimeHub.localVoicePipeline.ttsCache.removeAll()
+        let beforeCut = audioChunks
+        interrupted = false
+        staleAfterInterrupt = 0
+        let cutTurn = UUID()
+        phone.sendControl(.textTurn(turnID: cutTurn, text: "今天天气怎么样", speakReply: true))
+        for _ in 0..<120 where audioChunks < beforeCut + 2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        phone.sendControl(.interrupt)
+        for _ in 0..<80 where !interrupted {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await Task.sleep(for: .milliseconds(240))
+        #expect(staleAfterInterrupt == 0)
+        let canceledMetrics = try #require(controller.realtimeHub.localVoicePipeline.lastTurnMetrics)
+        #expect(canceledMetrics.canceled)
+    }
 }

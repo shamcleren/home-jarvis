@@ -957,6 +957,7 @@ extension CompatibleBrain: TextPlanner {
         let alias_mode: String?
         let data_policy: String?
         let allow_lan: Bool?
+        let allow_remote_in_local: Bool?
         let confirmation_mode: String?
         let wake_word_enabled: Bool?
         let wake_words: [String]?
@@ -1500,7 +1501,7 @@ extension CompatibleBrain: TextPlanner {
             "user_title", "assistant_name", "style", "custom_trait",
             "member_name", "role", "bind_current_device",
             "room", "device_name", "device_names", "alias_mode",
-            "data_policy", "allow_lan", "confirmation_mode", "wake_word_enabled", "wake_words",
+            "data_policy", "allow_lan", "allow_remote_in_local", "confirmation_mode", "wake_word_enabled", "wake_words",
             "voice_preset", "tts_enabled",
             "routine_name", "triggers", "routine_actions", "description"
         ]
@@ -1552,6 +1553,7 @@ extension CompatibleBrain: TextPlanner {
             }
         }
         let resolvedAllowLAN = decoded.allow_lan
+        let resolvedAllowRemoteInLocal = decoded.allow_remote_in_local
         let resolvedWakeEnabled = decoded.wake_word_enabled ?? (action == .setPolicy ? decoded.enabled : nil)
         let resolvedWakeWords = decoded.wake_words ?? (action == .setPolicy ? decoded.items : nil)
         let resolvedVoicePreset = decoded.voice_preset ?? (action == .setVoice ? (decoded.value ?? decoded.name) : nil)
@@ -1574,6 +1576,7 @@ extension CompatibleBrain: TextPlanner {
             aliasMode: try cleanOpt(decoded.alias_mode, maxLen: 16),
             dataPolicy: try cleanOpt(resolvedDataPolicy, maxLen: 24),
             allowLAN: resolvedAllowLAN,
+            allowRemoteInLocal: resolvedAllowRemoteInLocal,
             confirmationMode: try cleanOpt(resolvedConfirmMode, maxLen: 24),
             wakeWordEnabled: resolvedWakeEnabled,
             wakeWords: try cleanList(resolvedWakeWords, maxItems: 8, maxLen: 24),
@@ -1601,7 +1604,7 @@ extension CompatibleBrain: TextPlanner {
                 throw Problem.message("请告诉我要把哪台设备归到哪个房间。")
             }
         case .setPolicy:
-            guard payload.dataPolicy != nil || payload.allowLAN != nil || payload.confirmationMode != nil || payload.wakeWordEnabled != nil || !(payload.wakeWords?.isEmpty ?? true) else {
+            guard payload.dataPolicy != nil || payload.allowLAN != nil || payload.allowRemoteInLocal != nil || payload.confirmationMode != nil || payload.wakeWordEnabled != nil || !(payload.wakeWords?.isEmpty ?? true) else {
                 throw Problem.message("请告诉我要修改运行模式、确认策略还是唤醒词配置。")
             }
         case .setVoice:

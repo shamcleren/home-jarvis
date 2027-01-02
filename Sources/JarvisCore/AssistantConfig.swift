@@ -177,6 +177,7 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
     // set_policy
     public let dataPolicy: String?
     public let allowLAN: Bool?
+    public let allowRemoteInLocal: Bool?
     public let confirmationMode: String?
     public let wakeWordEnabled: Bool?
     public let wakeWords: [String]?
@@ -206,6 +207,7 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         aliasMode: String? = nil,
         dataPolicy: String? = nil,
         allowLAN: Bool? = nil,
+        allowRemoteInLocal: Bool? = nil,
         confirmationMode: String? = nil,
         wakeWordEnabled: Bool? = nil,
         wakeWords: [String]? = nil,
@@ -230,6 +232,7 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         self.aliasMode = aliasMode
         self.dataPolicy = dataPolicy
         self.allowLAN = allowLAN
+        self.allowRemoteInLocal = allowRemoteInLocal
         self.confirmationMode = confirmationMode
         self.wakeWordEnabled = wakeWordEnabled
         self.wakeWords = wakeWords
@@ -376,6 +379,8 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         requestedPolicy: DataPolicy?,
         currentAllowLAN: Bool,
         requestedAllowLAN: Bool?,
+        currentAllowRemoteInLocal: Bool = false,
+        requestedAllowRemoteInLocal: Bool? = nil,
         currentConfirm: ExecutionConfirmationMode,
         requestedConfirm: ExecutionConfirmationMode?
     ) -> Bool {
@@ -397,6 +402,9 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
             return true
         }
         if let requestedAllowLAN, requestedAllowLAN && !currentAllowLAN {
+            return true
+        }
+        if let requestedAllowRemoteInLocal, requestedAllowRemoteInLocal && !currentAllowRemoteInLocal {
             return true
         }
         if let requestedConfirm, confirmStrictness(requestedConfirm) < confirmStrictness(currentConfirm) {
@@ -423,6 +431,8 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
 public struct AssistantConfigSummary: Equatable, Sendable {
     public let dataPolicy: DataPolicy
     public let allowLAN: Bool
+    public let allowRemoteInLocal: Bool
+    public let remoteHostConfigured: Bool
     public let activeBrainLabel: String
     public let voiceSummary: String
     public let persona: AssistantPersona
@@ -436,6 +446,8 @@ public struct AssistantConfigSummary: Equatable, Sendable {
     public init(
         dataPolicy: DataPolicy,
         allowLAN: Bool,
+        allowRemoteInLocal: Bool = false,
+        remoteHostConfigured: Bool = false,
         activeBrainLabel: String,
         voiceSummary: String,
         persona: AssistantPersona,
@@ -448,6 +460,8 @@ public struct AssistantConfigSummary: Equatable, Sendable {
     ) {
         self.dataPolicy = dataPolicy
         self.allowLAN = allowLAN
+        self.allowRemoteInLocal = allowRemoteInLocal
+        self.remoteHostConfigured = remoteHostConfigured
         self.activeBrainLabel = activeBrainLabel
         self.voiceSummary = voiceSummary
         self.persona = persona
@@ -461,16 +475,35 @@ public struct AssistantConfigSummary: Equatable, Sendable {
 
     public func formattedSummary() -> String {
         let modeText: String = switch dataPolicy {
-        case .local: allowLAN ? "仅本地（允许局域网）" : "仅本地"
+        case .local:
+            if allowLAN && allowRemoteInLocal {
+                "仅本地（允许局域网 · 允许 Tailscale 远程连回家）"
+            } else if allowLAN {
+                "仅本地（允许局域网）"
+            } else if allowRemoteInLocal {
+                "仅本地（允许 Tailscale 远程连回家，零云端出网）"
+            } else {
+                "仅本地"
+            }
         case .hybrid: "混合模式"
         case .realtime: "实时语音模式"
         }
+        let remoteStatus: String = {
+            if dataPolicy == .local {
+                if allowRemoteInLocal {
+                    return remoteHostConfigured ? "已开启（Tailscale 内网直连，零云端大模型出网）" : "已允许（待填入 Tailscale 地址）"
+                }
+                return "已关闭（仅局域网）"
+            }
+            return remoteHostConfigured ? "已配置远程备选" : "未配置远程地址"
+        }()
         let wakeText = wakeWordEnabled
             ? "已开启（\(wakeWords.isEmpty ? "贾维斯" : wakeWords.joined(separator: "、"))）"
             : "已关闭"
         let titlePart = persona.userTitle.isEmpty ? "未指定" : persona.userTitle
         var parts = [
             "运行模式：\(modeText)",
+            "离家远程：\(remoteStatus)",
             "当前大脑：\(Self.redactSensitive(activeBrainLabel))",
             "语音：\(Self.redactSensitive(voiceSummary))",
             "人设：\(persona.assistantName)（称呼你「\(titlePart)」，\(persona.style.label)）",
@@ -528,10 +561,24 @@ public enum ConversationalConfigParser {
             "查看当前配置", "当前配置", "查看配置", "看看配置", "配置摘要",
             "查看当前设置", "当前设置", "查看设置", "看看设置", "我的设置",
             "现在是什么模式", "现在什么模式", "现在什么设置", "当前什么模式",
-            "现在是什么配置", "现在用的什么模型", "当前状态摘要"
+            "现在是什么配置", "现在用的什么模型", "当前状态摘要",
+            "远程连接状态", "tailscale开了吗", "tailscale远程开了吗", "离家远程开了吗"
         ]
-        if summaryPhrases.contains(where: compact.contains) {
+        let lowerCompact = compact.lowercased()
+        if summaryPhrases.contains(where: lowerCompact.contains) {
             return AssistantConfigPayload(action: .getSummary)
+        }
+
+        // 1.5. Tailscale / remote-to-home connection toggles (zero cloud AI egress)
+        if lowerCompact.contains("tailscale") || lowerCompact.contains("远程连接") || lowerCompact.contains("远程连回家") || lowerCompact.contains("离家远程") || lowerCompact.contains("连回家") {
+            let disableRemoteMarkers = ["关闭", "关掉", "停用", "禁止", "取消", "禁用", "别开", "不要开", "不允许"]
+            let enableRemoteMarkers = ["开启", "打开", "启用", "允许", "连回家"]
+            if disableRemoteMarkers.contains(where: compact.contains) {
+                return AssistantConfigPayload(action: .setPolicy, allowRemoteInLocal: false)
+            }
+            if enableRemoteMarkers.contains(where: compact.contains) {
+                return AssistantConfigPayload(action: .setPolicy, allowRemoteInLocal: true)
+            }
         }
 
         // 2. Wake word toggles & custom wake words
