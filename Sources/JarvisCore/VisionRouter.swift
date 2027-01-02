@@ -55,14 +55,18 @@ public struct LocalVisionSettings: Equatable, Sendable {
 
 // MARK: - Vision Scene & Result
 
-public enum VisionScene: String, Sendable, Equatable {
+public enum VisionScene: Sendable, Equatable {
     case phonePhoto
     case macScreen
+    case cameraSnapshot(String)
 
     public var label: String {
         switch self {
-        case .phonePhoto: "拍照识图"
-        case .macScreen: "Mac 屏幕识图"
+        case .phonePhoto: return "拍照识图"
+        case .macScreen: return "Mac 屏幕识图"
+        case .cameraSnapshot(let name):
+            let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? "摄像头识图" : "摄像头识图 · \(clean)"
         }
     }
 
@@ -70,7 +74,13 @@ public enum VisionScene: String, Sendable, Equatable {
         switch self {
         case .phonePhoto: .iphone
         case .macScreen: .mac
+        case .cameraSnapshot: .mac
         }
+    }
+
+    public var isCameraSnapshot: Bool {
+        if case .cameraSnapshot = self { return true }
+        return false
     }
 }
 
@@ -274,7 +284,8 @@ public struct VisionRouter: Sendable {
                 jpeg: jpeg,
                 maxImageBytes: maxImageBytes
             )
-            let outbound: AuditOutbound = (endpoint.isLoopback || endpoint.isLAN) ? .none : .cloud
+            let localOutbound: AuditOutbound = scene.isCameraSnapshot ? .lanCamera : .none
+            let outbound: AuditOutbound = (endpoint.isLoopback || endpoint.isLAN) ? localOutbound : .cloud
             let route: AuditRoute = outbound == .cloud ? .cloud : .localLLM
             return await recordAndReturn(
                 answer: answer,
@@ -449,6 +460,165 @@ public struct VisionRouter: Sendable {
             memberName: memberName,
             auditSource: auditSource,
             auditQuestion: rawQuestion,
+            auditStore: auditStore
+        )
+    }
+
+    // MARK: - On-Demand Camera Snapshot Inspection (Policy-, Privacy-, & DataPolicy-Gated)
+
+    /// Inspects a single on-demand camera snapshot authorized by an `ExecutionPolicy`-issued `CameraResolvedLook`.
+    /// Enforces gates strictly in order BEFORE capturing any frame:
+    /// 1. `DataPolicy` vision model readiness (so unconfigured `.local` mode performs 0 snapshots & 0 outbound calls).
+    /// 2. Optional Home Assistant privacy/power switch pre-check (never auto-unmasks a sleeping/masked camera).
+    /// 3. In-memory snapshot capture + 4K downsampling (zero disk writes).
+    /// 4. `VisionRouter.analyze(...)` with redacted audit recording (zero base64/image bytes persisted).
+    public func inspectCamera(
+        _ approved: CameraResolvedLook,
+        memberName: String = "默认成员",
+        policy: DataPolicy,
+        allowLAN: Bool = false,
+        localSettings: LocalVisionSettings,
+        cloudBrain: CloudBrain? = nil,
+        cloudVisionEnabled: Bool = false,
+        auditSource: AuditSource = .mac,
+        auditStore: AuditLogStore? = nil,
+        privacyStateProvider: (@Sendable (CameraBinding) async throws -> CameraPrivacyState)? = nil,
+        snapshotCapture: @Sendable (CameraResolvedLook) async throws -> CameraSnapshotResult
+    ) async throws -> VisionResult {
+        let scene = VisionScene.cameraSnapshot(approved.binding.alias)
+        let summaryQuestion = approved.rawUtterance.isEmpty ? approved.question : approved.rawUtterance
+
+        // 1. Check vision model readiness BEFORE checking HA or pulling any camera frame.
+        let hasLocalConfig = localSettings.enabled && !localSettings.address.isEmpty && !localSettings.model.isEmpty
+        let hasCloudConfig = cloudVisionEnabled && (cloudBrain != nil || cloudVisionOverride != nil)
+        let unconfiguredAnswer: (answer: String, provider: String)? = switch policy {
+        case .local:
+            hasLocalConfig ? nil : (Self.localUnconfiguredPrompt, "本地视觉未配置")
+        case .hybrid, .realtime:
+            (hasLocalConfig || hasCloudConfig) ? nil : (Self.hybridUnconfiguredPrompt, "视觉未配置")
+        }
+        if let unconfigured = unconfiguredAnswer {
+            if let auditStore {
+                await auditStore.record(AuditLogEntry(
+                    memberName: memberName.isEmpty ? "默认成员" : memberName,
+                    source: auditSource,
+                    route: .fastPath,
+                    outbound: .none,
+                    summary: "[\(scene.label)] \(summaryQuestion) → \(unconfigured.answer)",
+                    actionsExecuted: [],
+                    verified: false,
+                    latencyMs: 0,
+                    canceled: false
+                ))
+            }
+            return VisionResult(
+                answer: unconfigured.answer,
+                route: .fastPath,
+                outbound: .none,
+                provider: unconfigured.provider,
+                warning: true,
+                latencyMs: 0
+            )
+        }
+
+        // 2. Read-only Home Assistant privacy/power switch pre-check (dual-semantics, fail-closed, never auto-opens lens).
+        if approved.binding.privacySwitchEntityID != nil, let privacyStateProvider {
+            let privacyState: CameraPrivacyState
+            do {
+                privacyState = try await privacyStateProvider(approved.binding)
+            } catch {
+                let msg = "无法核对「\(approved.binding.alias)」的隐私开关状态，为安全起见未抓拍画面。"
+                if let auditStore {
+                    await auditStore.record(AuditLogEntry(
+                        memberName: memberName.isEmpty ? "默认成员" : memberName,
+                        source: auditSource,
+                        route: .fastPath,
+                        outbound: .lanHomeAssistant,
+                        summary: "[\(scene.label)] 隐私开关状态核对失败，已拒拍",
+                        actionsExecuted: [],
+                        verified: false,
+                        latencyMs: 0,
+                        canceled: false
+                    ))
+                }
+                return VisionResult(
+                    answer: msg,
+                    route: .fastPath,
+                    outbound: .lanHomeAssistant,
+                    provider: "隐私开关预检拦截",
+                    warning: true,
+                    latencyMs: 0
+                )
+            }
+            switch privacyState {
+            case .open:
+                break
+            case .masked:
+                let msg = "「\(approved.binding.alias)」当前已开启物理隐私遮蔽或处于关闭休眠状态，未抓拍画面；如需查看请先手动开启摄像头。"
+                if let auditStore {
+                    await auditStore.record(AuditLogEntry(
+                        memberName: memberName.isEmpty ? "默认成员" : memberName,
+                        source: auditSource,
+                        route: .fastPath,
+                        outbound: .lanHomeAssistant,
+                        summary: "[\(scene.label)] 物理隐私遮蔽/休眠中，已拒拍",
+                        actionsExecuted: [],
+                        verified: false,
+                        latencyMs: 0,
+                        canceled: false
+                    ))
+                }
+                return VisionResult(
+                    answer: msg,
+                    route: .fastPath,
+                    outbound: .lanHomeAssistant,
+                    provider: "物理隐私遮蔽",
+                    warning: true,
+                    latencyMs: 0
+                )
+            case .unavailable:
+                let msg = "「\(approved.binding.alias)」的隐私/电源状态当前不可用，为安全起见未抓拍画面。"
+                if let auditStore {
+                    await auditStore.record(AuditLogEntry(
+                        memberName: memberName.isEmpty ? "默认成员" : memberName,
+                        source: auditSource,
+                        route: .fastPath,
+                        outbound: .lanHomeAssistant,
+                        summary: "[\(scene.label)] 隐私开关不可用，已拒拍",
+                        actionsExecuted: [],
+                        verified: false,
+                        latencyMs: 0,
+                        canceled: false
+                    ))
+                }
+                return VisionResult(
+                    answer: msg,
+                    route: .fastPath,
+                    outbound: .lanHomeAssistant,
+                    provider: "隐私状态不可用",
+                    warning: true,
+                    latencyMs: 0
+                )
+            }
+        }
+
+        // 3. On-demand single-frame capture + pure in-memory 4K -> 1280px downsampling.
+        let snapshot = try await snapshotCapture(approved)
+
+        // 4. Analyze via unified DataPolicy-gated VisionRouter (zero base64 in audit log).
+        let normalizedQuestion = SpokenChineseNormalizer.normalize(approved.question)
+        return try await analyze(
+            question: normalizedQuestion,
+            jpeg: snapshot.jpegData,
+            scene: scene,
+            policy: policy,
+            allowLAN: allowLAN,
+            localSettings: localSettings,
+            cloudBrain: cloudBrain,
+            cloudVisionEnabled: cloudVisionEnabled,
+            memberName: memberName,
+            auditSource: auditSource,
+            auditQuestion: summaryQuestion,
             auditStore: auditStore
         )
     }

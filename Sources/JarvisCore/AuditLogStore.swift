@@ -33,12 +33,14 @@ public enum AuditRoute: String, Codable, CaseIterable, Sendable {
 public enum AuditOutbound: String, Codable, CaseIterable, Sendable {
     case none
     case lanHomeAssistant
+    case lanCamera
     case cloud
 
     public var label: String {
         switch self {
         case .none: "零外连（本机）"
         case .lanHomeAssistant: "仅局域网（Home Assistant）"
+        case .lanCamera: "仅局域网（摄像头）"
         case .cloud: "云端"
         }
     }
@@ -78,7 +80,9 @@ public enum AuditRedactor {
             // Key-value secrets / tokens / keychain values
             #"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|authorization|keychain)\s*[:=]\s*[^\s,;'"）)]+"#,
             // Inline base64 data URIs (never leak raw image payloads into audit logs)
-            #"(?i)data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+"#
+            #"(?i)data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+"#,
+            // Embedded URL credentials (e.g. rtsp://user:pass@host or http://user:pass@host)
+            #"(?i)(?:https?|rtsp|rtsps)://[^\s/@:]+:[^\s/@]+@"#
         ]
         return rawPatterns.compactMap { try? NSRegularExpression(pattern: $0) }
     }()
@@ -145,7 +149,7 @@ public struct AuditLogEntry: Codable, Identifiable, Equatable, Sendable {
         if outbound == .lanHomeAssistant { return true }
         return actionsExecuted.contains { action in
             action.contains("已打开") || action.contains("已关闭") || action.contains("亮度")
-                || action.contains("场景") || action.contains("设备")
+                || action.contains("场景") || action.contains("设备") || action.contains("音箱播报")
         }
     }
 

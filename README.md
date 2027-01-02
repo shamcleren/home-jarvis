@@ -19,7 +19,8 @@
 | **Mac mini 运维与 NAS 只读检索** | 安全受控的 Mac 媒体/系统运维与本机/NAS 只读影音文档检索（白名单根目录、零写风险） | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.3） |
 | **家庭日常工具与复合情景** | 家庭计时器、采购/待办清单、出门简报、自定义多步复合情景（如晚安/看电影） | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.4） |
 | **7×24 自启、Tailscale 远程、多成员识别与审计** | `launchd` 服务托管、Local 模式独立放行 Tailscale 加密内网连回家（含 5G `.waiting` 300ms 快切，零云端出网）、按成员扫码配对与 `StreamControl.identify` 自动切角色与记忆、脱敏本地审计台账 | 已完成实现与 MBP 全量自动化回归，待 Mac mini + 多机真机验收（v0.4.5 / v0.5.x） |
-| **多模态视觉与离线唤醒词** | 本地/云端视觉路由（`VisionRouter` / `qwen3-vl`）+ iPhone 拍照提问 UI；`MacWakeWordListener` 接入原生 Mac 麦克风离线唤醒（默认关闭、播报防自唤醒、与按住说话互斥） | 已完成实现与自动化回归，待 Mac mini 真机验收（客厅 24 小时误唤醒率仍待实机连续验收）（v0.4.7 / v0.5.x） |
+| **多模态视觉、摄像头按需识图与离线唤醒词** | 本地/云端视觉路由（`VisionRouter` / `qwen3-vl`）、iPhone 拍照提问、通用 `go2rtc` / HA 4K 摄像头按需单帧识图（`camera_look`，内存缩图零落盘 + 隐私开关双语义预检）；`MacWakeWordListener` 接入原生 Mac 麦克风离线唤醒 | 已完成实现与自动化回归，待 Mac mini 真机验收（客厅 24 小时误唤醒率仍待实机连续验收）（v0.4.7 / v0.5.x） |
+| **家庭音箱高保真播报（口）** | 通用 HA `media_player.play_media` 播报（`speaker_announce`，支持 HomePod / AirPlay / 小爱等全平台音箱）；纯内存 `LANAudioBroadcaster`（`HEAD`/`GET`/`Range 206`、128-bit Token、25s TTL、仅 RFC1918/回环）、前后 0.35s 静音与归一化、夜间/全屋广播二次确认与 `child`/`guest` 硬拦截 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 实机验收（v0.5.x） |
 | **首次上手向导、一键体检与开源打包** | 设置页 6 项只读就绪度向导、`Scripts/doctor.sh` 纯只读体检、`Scripts/acceptance.sh` 真机量化验收采集、`Scripts/package-dmg.sh` DMG 打包、GitHub Actions CI | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.5.0） |
 
 ---
@@ -81,6 +82,7 @@ Scripts/acceptance.sh --report-only --window 2h --expect-local
 
 ## 文档导航
 
+- **整体技术架构（五官全景图）**：[Docs/Architecture.md](Docs/Architecture.md)（Mermaid 全景图、眼/口/手脚/耳数据流与安全隐私边界）
 - **真机终验手册**：[Docs/AcceptanceChecklist.md](Docs/AcceptanceChecklist.md)（Mac mini + iPhone 升级与逐模块验收清单）
 - **产品全量总规划**：[Docs/ProductMasterPlan.md](Docs/ProductMasterPlan.md)（v0.3.1 → v0.5.0 阶段状态与提交追踪）
 - **可复现评测说明**：[Docs/ReproducibleEvaluation.md](Docs/ReproducibleEvaluation.md)（评测矩阵、脚本与口径）

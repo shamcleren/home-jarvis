@@ -197,6 +197,47 @@ public enum DataPolicy: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    /// Evaluates whether a `CameraGatewayEndpoint` (e.g. local/LAN `go2rtc`) is permitted under this policy.
+    ///
+    /// - In `.local`: allows loopback (`127.0.0.1` / `localhost` / `::1`), allows RFC1918 private IPv4 /
+    ///   `.local` mDNS hosts when `allowLAN == true`, and strictly rejects all public internet camera gateways.
+    /// - In `.hybrid` / `.realtime`: allows loopback/LAN HTTP or valid HTTPS endpoints.
+    public func allowsCameraGateway(_ endpoint: CameraGatewayEndpoint, allowLAN: Bool = false) -> Bool {
+        let scheme = endpoint.baseURL.scheme?.lowercased()
+        let isLocalNet = endpoint.isLoopback || endpoint.isLAN
+        guard scheme == "https" || (scheme == "http" && isLocalNet) else {
+            return false
+        }
+        switch self {
+        case .local:
+            if endpoint.isLoopback { return true }
+            if allowLAN, endpoint.isLAN { return true }
+            return false
+        case .hybrid, .realtime:
+            return true
+        }
+    }
+
+    /// Returns a clear Chinese rejection reason if a camera gateway endpoint is blocked under this policy, or `nil` when allowed.
+    public func cameraGatewayRejectionReason(_ endpoint: CameraGatewayEndpoint, allowLAN: Bool = false) -> String? {
+        if allowsCameraGateway(endpoint, allowLAN: allowLAN) { return nil }
+        let host = endpoint.baseURL.host ?? endpoint.baseURL.absoluteString
+        if self == .local {
+            if endpoint.isLAN, !allowLAN {
+                return "当前为本地数据策略（Local），局域网摄像头网关「\(host)」未获明确授权，已阻止访问；请开启局域网授权后再试"
+            }
+            return "当前为本地数据策略（Local），已阻止访问公网摄像头网关「\(host)」；请改用局域网网关地址"
+        }
+        return "摄像头网关「\(host)」不符合当前数据策略要求，仅本机/局域网地址允许 HTTP，其他地址须使用 HTTPS"
+    }
+
+    /// Throws `Problem.message` if a camera gateway endpoint is disallowed under this policy.
+    public func validateCameraGateway(_ endpoint: CameraGatewayEndpoint, allowLAN: Bool = false) throws {
+        if let reason = cameraGatewayRejectionReason(endpoint, allowLAN: allowLAN) {
+            throw Problem.message(reason)
+        }
+    }
+
     /// Evaluates whether an MCP server transport is permitted under this policy.
     ///
     /// - Local stdio subprocesses (`isStdio == true`) are permitted across policies.

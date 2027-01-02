@@ -330,6 +330,23 @@ struct BrainPanel: View {
     @State private var localVisionPreferLocal: Bool
     @State private var wakeWordEnabled: Bool
     @State private var wakeWordsText: String
+    // Camera gateway ("eye") & HA speaker announce ("mouth") optional advanced settings
+    @State private var cameraGatewayAddress: String
+    @State private var cameraGatewayKey = ""
+    @State private var cameraBindings: [CameraBinding]
+    @State private var discoveredCameraStreams = [String]()
+    @State private var newCameraAlias = ""
+    @State private var newCameraStream = ""
+    @State private var newCameraRoom = ""
+    @State private var newCameraPrivacyZone = false
+    @State private var newCameraHAEntity = ""
+    @State private var newCameraPrivacySwitch = ""
+    @State private var newCameraPrivacySwitchMeansOn = true
+    @State private var defaultAnnouncementSpeakerID: String
+    @State private var quietHoursEnabled: Bool
+    @State private var quietHoursStart: Int
+    @State private var quietHoursEnd: Int
+    @State private var cameraOrSpeakerBusy = false
 
     init(
         controller: Controller,
@@ -420,6 +437,24 @@ struct BrainPanel: View {
             : WakeWordConfig.load(from: defaults)
         _wakeWordEnabled = State(initialValue: savedWake.enabled)
         _wakeWordsText = State(initialValue: savedWake.wakeWords.joined(separator: ", "))
+        let savedCamAddr = defaults === UserDefaults.standard
+            ? controller.cameraGatewayAddress
+            : CameraSettings.loadGatewayAddress(from: defaults)
+        let savedCamBindings = defaults === UserDefaults.standard
+            ? controller.cameraBindings
+            : CameraSettings.loadBindings(from: defaults)
+        let savedSpeakerID = defaults === UserDefaults.standard
+            ? controller.defaultAnnouncementSpeakerEntityID
+            : SpeakerAnnouncementSettings.loadDefaultEntityID(from: defaults)
+        let savedQuiet = defaults === UserDefaults.standard
+            ? controller.announcementQuietHours
+            : SpeakerAnnouncementSettings.loadQuietHours(from: defaults)
+        _cameraGatewayAddress = State(initialValue: savedCamAddr)
+        _cameraBindings = State(initialValue: savedCamBindings)
+        _defaultAnnouncementSpeakerID = State(initialValue: savedSpeakerID)
+        _quietHoursEnabled = State(initialValue: savedQuiet.enabled)
+        _quietHoursStart = State(initialValue: savedQuiet.startHour)
+        _quietHoursEnd = State(initialValue: savedQuiet.endHour)
     }
 
     // MARK: - Computed Helpers & Synchronization
@@ -499,6 +534,12 @@ struct BrainPanel: View {
         localVisionAddress = controller.visionSettings.address
         localVisionModel = controller.visionSettings.model
         localVisionPreferLocal = controller.visionSettings.preferLocal
+        cameraGatewayAddress = controller.cameraGatewayAddress
+        cameraBindings = controller.cameraBindings
+        defaultAnnouncementSpeakerID = controller.defaultAnnouncementSpeakerEntityID
+        quietHoursEnabled = controller.announcementQuietHours.enabled
+        quietHoursStart = controller.announcementQuietHours.startHour
+        quietHoursEnd = controller.announcementQuietHours.endHour
         asrDraft = LocalSpeechSettings.ASRDraft(from: LocalSpeechSettings.savedASR(in: defaults))
         ttsDraft = LocalSpeechSettings.TTSDraft(from: LocalSpeechSettings.savedTTS(in: defaults))
         Task {
@@ -987,6 +1028,7 @@ struct BrainPanel: View {
             VStack(alignment: .leading, spacing: 10) {
                 setupAndHealthDisclosure
                 serviceEndpointsDisclosure
+                cameraAndSpeakerDisclosure
                 householdDataDisclosure
                 extensionsDisclosure
                 auditLogDisclosure
@@ -1182,6 +1224,141 @@ struct BrainPanel: View {
                         Toggle("拍照优先走本地视觉", isOn: $localVisionPreferLocal)
                             .controlSize(.small)
                             .onChange(of: localVisionPreferLocal) { saveVisionSettingsOnly(silent: true) }
+                    }
+                }
+            }
+            .padding(.top, 8)
+        }
+        .font(.callout)
+    }
+
+    private var cameraAndSpeakerDisclosure: some View {
+        let speakers = controller.effectiveHomeBindings.filter(\.isMediaPlayer)
+        return DisclosureGroup("摄像头与音箱播报（可选 · \(cameraBindings.count) 摄像头 · \(speakers.count) 音箱）") {
+            VStack(alignment: .leading, spacing: 10) {
+                // 1. Generic go2rtc / HA Camera Gateway ("Eye")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("摄像头网关（go2rtc / HA，留空即禁用）").font(.caption.weight(.semibold))
+                    HStack(spacing: 6) {
+                        TextField("http://homeassistant.local:1984", text: $cameraGatewayAddress)
+                            .textFieldStyle(.roundedBorder)
+                        Button("保存") { saveCameraGatewayOnly() }
+                            .controlSize(.small)
+                        Button("发现流") { discoverCameraStreams() }
+                            .controlSize(.small)
+                            .disabled(cameraOrSpeakerBusy || cameraGatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    SecureField("可选网关凭证（Bearer 或 user:pass，留空不变）", text: $cameraGatewayKey)
+                        .textFieldStyle(.roundedBorder)
+
+                    if !discoveredCameraStreams.isEmpty {
+                        Menu("选择发现的流（\(discoveredCameraStreams.count)）") {
+                            ForEach(discoveredCameraStreams, id: \.self) { stream in
+                                Button(stream) {
+                                    newCameraStream = stream
+                                    if newCameraAlias.isEmpty { newCameraAlias = stream }
+                                }
+                            }
+                        }
+                        .controlSize(.mini)
+                    }
+
+                    ForEach($cameraBindings) { $cam in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(cam.alias).font(.caption.weight(.medium))
+                                Text(cam.streamName.isEmpty ? (cam.haCameraEntityID ?? "") : cam.streamName)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Toggle("隐私区", isOn: $cam.privacyZone)
+                                    .toggleStyle(.checkbox)
+                                    .controlSize(.mini)
+                                    .onChange(of: cam.privacyZone) { persistCameraBindings() }
+                                Button("测试抓拍") { probeCamera(cam) }
+                                    .controlSize(.mini)
+                                    .disabled(cameraOrSpeakerBusy)
+                                Button(role: .destructive) {
+                                    cameraBindings.removeAll { $0.id == cam.id }
+                                    persistCameraBindings()
+                                } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless)
+                            }
+                            if let priv = cam.privacySwitchEntityID, !priv.isEmpty {
+                                Text("隐私/开关联动：\(priv)（\(cam.privacySwitchMeansCameraOn ? "off=遮蔽拒拍" : "on=遮蔽拒拍")）")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            TextField("别名（如 客厅摄像头）", text: $newCameraAlias)
+                            TextField("流名（如 living_room）", text: $newCameraStream)
+                            TextField("房间", text: $newCameraRoom).frame(width: 68)
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        HStack(spacing: 6) {
+                            TextField("可选 HA camera.xxx", text: $newCameraHAEntity)
+                            TextField("可选隐私/电源 switch.xxx", text: $newCameraPrivacySwitch)
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        HStack(spacing: 8) {
+                            Toggle("隐私区", isOn: $newCameraPrivacyZone).controlSize(.mini)
+                            Toggle("开关 off=遮蔽/休眠", isOn: $newCameraPrivacySwitchMeansOn).controlSize(.mini)
+                            Spacer()
+                            Button("添加摄像头") { addCameraBinding() }
+                                .controlSize(.small)
+                                .disabled(newCameraAlias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                }
+
+                Divider()
+
+                // 2. HA media_player Hi-Fi Announcement ("Mouth")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("音箱高保真播报（HomePod / HA media_player）").font(.caption.weight(.semibold))
+                    HStack(spacing: 6) {
+                        Text("默认播报音箱").font(.caption)
+                        Picker("", selection: $defaultAnnouncementSpeakerID) {
+                            Text("自动（单音箱时默认）").tag("")
+                            ForEach(speakers, id: \.entity) { sp in
+                                Text("\(sp.name) · \(sp.entity)").tag(sp.entity)
+                            }
+                        }
+                        .labelsHidden()
+                        .onChange(of: defaultAnnouncementSpeakerID) {
+                            controller.updateDefaultAnnouncementSpeaker(defaultAnnouncementSpeakerID, defaults: defaults)
+                        }
+                        Button("测试播报") { testAnnouncementSpeaker() }
+                            .controlSize(.small)
+                            .disabled(cameraOrSpeakerBusy || speakers.isEmpty || controller.hub == nil)
+                    }
+                    HStack(spacing: 8) {
+                        Toggle("夜间静默需确认", isOn: $quietHoursEnabled)
+                            .controlSize(.small)
+                            .onChange(of: quietHoursEnabled) { saveQuietHoursOnly() }
+                        if quietHoursEnabled {
+                            Picker("起", selection: $quietHoursStart) {
+                                ForEach(0..<24, id: \.self) { h in Text(String(format: "%02d:00", h)).tag(h) }
+                            }
+                            .frame(width: 82)
+                            .onChange(of: quietHoursStart) { saveQuietHoursOnly() }
+                            Text("至").font(.caption)
+                            Picker("止", selection: $quietHoursEnd) {
+                                ForEach(0..<24, id: \.self) { h in Text(String(format: "%02d:00", h)).tag(h) }
+                            }
+                            .frame(width: 82)
+                            .onChange(of: quietHoursEnd) { saveQuietHoursOnly() }
+                        }
+                    }
+                    if speakers.isEmpty {
+                        Text("连接 Home Assistant 并同步设备后，已接入的 HomePod、小爱音箱等 media_player 会自动出现在此处。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -1718,6 +1895,119 @@ struct BrainPanel: View {
         wakeWordsText = next.wakeWords.joined(separator: ", ")
         controller.updateWakeWordConfig(next, defaults: defaults)
         if !silent { summary = wakeWordEnabled ? "已开启离线唤醒词" : "已关闭离线唤醒词" }
+    }
+
+    private func saveCameraGatewayOnly() {
+        let trimmed = cameraGatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            controller.updateCameraGatewayAddress("", defaults: defaults)
+            cameraGatewayKey = ""
+            discoveredCameraStreams = []
+            summary = "已清空摄像头网关地址（摄像头按需视觉已静默禁用）"
+            return
+        }
+        do {
+            let endpoint = try CameraGatewayEndpoint(trimmed)
+            try endpoint.validate(against: dataPolicy, allowLAN: allowLAN)
+            controller.updateCameraGatewayAddress(endpoint.baseURL.absoluteString, defaults: defaults)
+            cameraGatewayAddress = endpoint.baseURL.absoluteString
+            let keyTrimmed = cameraGatewayKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !keyTrimmed.isEmpty {
+                try Controller.saveCameraGatewayCredential(keyTrimmed, for: endpoint, defaults: defaults)
+                cameraGatewayKey = ""
+            }
+            summary = "已保存摄像头网关地址"
+        } catch {
+            summary = error.localizedDescription
+        }
+    }
+
+    private func persistCameraBindings() {
+        controller.updateCameraBindings(cameraBindings, defaults: defaults)
+        cameraBindings = controller.cameraBindings
+    }
+
+    private func addCameraBinding() {
+        let candidate = CameraBinding(
+            alias: newCameraAlias,
+            streamName: newCameraStream,
+            room: newCameraRoom,
+            privacyZone: newCameraPrivacyZone,
+            canLook: true,
+            haCameraEntityID: newCameraHAEntity.isEmpty ? nil : newCameraHAEntity,
+            privacySwitchEntityID: newCameraPrivacySwitch.isEmpty ? nil : newCameraPrivacySwitch,
+            privacySwitchMeansCameraOn: newCameraPrivacySwitchMeansOn
+        )
+        guard candidate.isValid else {
+            summary = "请填写有效的摄像头别名，并至少提供一个合法的 go2rtc 流名或 HA camera.xxx 实体"
+            return
+        }
+        cameraBindings.append(candidate)
+        persistCameraBindings()
+        newCameraAlias = ""
+        newCameraStream = ""
+        newCameraRoom = ""
+        newCameraPrivacyZone = false
+        newCameraHAEntity = ""
+        newCameraPrivacySwitch = ""
+        newCameraPrivacySwitchMeansOn = true
+        summary = "已添加摄像头「\(candidate.alias)」"
+    }
+
+    private func discoverCameraStreams() {
+        let trimmed = cameraGatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        cameraOrSpeakerBusy = true
+        Task {
+            defer { cameraOrSpeakerBusy = false }
+            do {
+                let endpoint = try CameraGatewayEndpoint(trimmed)
+                let key = cameraGatewayKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? controller.cameraCredentialLoader(endpoint)
+                    : cameraGatewayKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                let streams = try await controller.cameraGatewayClient.listStreams(
+                    endpoint: endpoint,
+                    key: key,
+                    policy: dataPolicy,
+                    allowLAN: allowLAN
+                )
+                discoveredCameraStreams = streams
+                summary = streams.isEmpty ? "网关可达，但尚未发现可用流" : "发现 \(streams.count) 路摄像头流：\(streams.joined(separator: "、"))"
+            } catch {
+                summary = "发现摄像头流失败 · \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func probeCamera(_ binding: CameraBinding) {
+        cameraOrSpeakerBusy = true
+        Task {
+            defer { cameraOrSpeakerBusy = false }
+            do {
+                summary = try await controller.probeCameraSnapshot(binding: binding)
+            } catch {
+                summary = "测试抓拍失败 · \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func testAnnouncementSpeaker() {
+        cameraOrSpeakerBusy = true
+        Task {
+            defer { cameraOrSpeakerBusy = false }
+            do {
+                summary = try await controller.testSpeakerAnnouncement()
+            } catch {
+                summary = "测试播报失败 · \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func saveQuietHoursOnly() {
+        controller.updateAnnouncementQuietHours(
+            QuietHours(enabled: quietHoursEnabled, startHour: quietHoursStart, endHour: quietHoursEnd),
+            defaults: defaults
+        )
     }
 
     private func submitMemoryDraft() {

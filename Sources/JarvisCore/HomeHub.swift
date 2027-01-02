@@ -181,9 +181,31 @@ public struct HomeVerificationResult: Equatable, Sendable {
     }
 }
 
+/// Structured outcome of a Home Assistant `media_player.play_media` announcement.
+public struct SpeakerAnnouncementResult: Equatable, Sendable {
+    public let verified: Bool
+    public let usedAnnounceFlag: Bool
+    public let spokenReply: String
+    public let detail: String
+
+    public init(
+        verified: Bool,
+        usedAnnounceFlag: Bool,
+        spokenReply: String,
+        detail: String
+    ) {
+        self.verified = verified
+        self.usedAnnounceFlag = usedAnnounceFlag
+        self.spokenReply = spokenReply
+        self.detail = detail
+    }
+}
+
 public struct HomeHub: Sendable {
     public typealias Transport = @Sendable (URLRequest) async throws -> (Data,Int)
     let root:URL
+    public var host: String { root.host ?? "" }
+    public var port: Int { root.port ?? (root.scheme == "https" ? 443 : 80) }
     private let key:String
     private let transport:Transport
     private let verificationDelaysMs:[Int]
@@ -232,8 +254,14 @@ public struct HomeHub: Sendable {
             return (bytes,(response as? HTTPURLResponse)?.statusCode ?? 0)
         }
     }
-    private func request(_ path:String,body:[String:Any]? = nil) async throws -> Data {
-        var request = URLRequest(url:root.appendingPathComponent("api/" + path),timeoutInterval:5)
+    private func request(_ path:String,body:[String:Any]? = nil, timeoutInterval: TimeInterval = 5) async throws -> Data {
+        let (data, code) = try await requestRaw(path, body: body, timeoutInterval: timeoutInterval)
+        guard code == 200 else { throw Problem.message("Home Assistant 返回 HTTP \(code)，请核对地址、权限和设备") }
+        return data
+    }
+
+    private func requestRaw(_ path: String, body: [String: Any]? = nil, timeoutInterval: TimeInterval = 5) async throws -> (Data, Int) {
+        var request = URLRequest(url:root.appendingPathComponent("api/" + path),timeoutInterval: timeoutInterval)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("Bearer " + key, forHTTPHeaderField:"Authorization")
         if let body {
@@ -242,11 +270,112 @@ public struct HomeHub: Sendable {
             request.httpBody = try JSONSerialization.data(withJSONObject:body)
         }
         try Task.checkCancellation()
-        let data:Data, code:Int
-        do { (data,code) = try await transport(request) }
+        do { return try await transport(request) }
         catch { throw Self.networkError(error) }
-        guard code == 200 else { throw Problem.message("Home Assistant 返回 HTTP \(code)，请核对地址、权限和设备") }
+    }
+
+    /// Reads the raw state string of an explicitly validated HA entity (e.g. camera privacy/power switch).
+    public func readEntityStateRaw(_ entityID: String) async throws -> String {
+        let clean = entityID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CameraGatewayEndpoint.isValidPrivacySwitchEntityID(clean)
+            || CameraGatewayEndpoint.isValidHACameraEntityID(clean)
+            || HomeBinding.validID(clean) else {
+            throw Problem.message("无效的 Home Assistant 实体标识")
+        }
+        let data = try await request("states/" + clean)
+        guard let status = try? JSONDecoder().decode(State.self, from: data), status.entity_id == clean else {
+            throw Problem.message("无法核对 Home Assistant 实体状态")
+        }
+        return status.state
+    }
+
+    /// Fetches a single camera snapshot frame via Home Assistant's built-in `/api/camera_proxy/<entity_id>`.
+    public func fetchCameraProxyJPEG(
+        _ entityID: String,
+        timeoutSeconds: TimeInterval = CameraGatewayClient.snapshotTimeoutSeconds,
+        maxBytes: Int = CameraGatewayClient.maxRawSnapshotBytes
+    ) async throws -> Data {
+        let clean = entityID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CameraGatewayEndpoint.isValidHACameraEntityID(clean) else {
+            throw Problem.message("无效的 Home Assistant 摄像头实体标识")
+        }
+        let (data, code) = try await requestRaw("camera_proxy/" + clean, body: nil, timeoutInterval: timeoutSeconds)
+        guard code == 200 else {
+            throw Problem.message("Home Assistant 摄像头抓拍失败（HTTP \(code)），请核对摄像头实体与权限。")
+        }
+        guard !data.isEmpty, data.count <= maxBytes else {
+            throw Problem.message("Home Assistant 返回的摄像头画面为空或超过 8 MB 安全上限。")
+        }
         return data
+    }
+
+    /// Pushes an internal LAN WAV announcement URL to one or more `media_player.*` entities via
+    /// `POST /api/services/media_player/play_media`, strictly gated by an `ExecutionPolicy`-issued
+    /// `SpeakerResolvedAnnouncement` token. Automatically retries once without `"announce": true` if a
+    /// target integration returns HTTP 400 or 500.
+    public func announce(
+        _ approved: SpeakerResolvedAnnouncement,
+        mediaURL: URL,
+        timeoutSeconds: TimeInterval = 15.0
+    ) async throws -> SpeakerAnnouncementResult {
+        guard !approved.targets.isEmpty,
+              approved.targets.allSatisfy(\.isMediaPlayer) else {
+            throw Problem.message("播报目标必须是已绑定的 Home Assistant 音箱实体。")
+        }
+        guard let scheme = mediaURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = mediaURL.host,
+              DataPolicy.isLANHost(host) || scheme == "https" else {
+            throw Problem.message("无效的局域网播报音频地址。")
+        }
+
+        let entityIDs = approved.targets.map(\.entity)
+        let entityValue: Any = entityIDs.count == 1 ? entityIDs[0] : entityIDs
+        let primaryBody: [String: Any] = [
+            "entity_id": entityValue,
+            "media_content_id": mediaURL.absoluteString,
+            "media_content_type": "music",
+            "announce": true
+        ]
+
+        let (_, firstCode) = try await requestRaw(
+            "services/media_player/play_media",
+            body: primaryBody,
+            timeoutInterval: timeoutSeconds
+        )
+        let label = approved.targetNamesSummary
+        if (200..<300).contains(firstCode) {
+            return SpeakerAnnouncementResult(
+                verified: true,
+                usedAnnounceFlag: true,
+                spokenReply: "已在\(label)播报了。",
+                detail: "已通过 \(label) 播报（announce）"
+            )
+        }
+
+        if firstCode == 400 || firstCode == 500 {
+            let fallbackBody: [String: Any] = [
+                "entity_id": entityValue,
+                "media_content_id": mediaURL.absoluteString,
+                "media_content_type": "music"
+            ]
+            let (_, retryCode) = try await requestRaw(
+                "services/media_player/play_media",
+                body: fallbackBody,
+                timeoutInterval: timeoutSeconds
+            )
+            if (200..<300).contains(retryCode) {
+                return SpeakerAnnouncementResult(
+                    verified: true,
+                    usedAnnounceFlag: false,
+                    spokenReply: "已在\(label)播报了。",
+                    detail: "已通过 \(label) 播报（兼容模式）"
+                )
+            }
+            throw Problem.message("音箱「\(label)」播报失败（HTTP \(retryCode)），请检查 Home Assistant 与音箱连接状态。")
+        }
+
+        throw Problem.message("音箱「\(label)」播报失败（HTTP \(firstCode)），请检查 Home Assistant 权限与音箱在线状态。")
     }
 
     private struct State:Decodable {

@@ -19,7 +19,8 @@ Licensed under **Apache-2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 | **Safe Mac mini Ops & Read-Only NAS** | Controlled Mac media/system operations and whitelisted read-only local/NAS library search | Implemented & passing full MBP automated regression; pending unified Mac mini hardware acceptance (v0.4.3) |
 | **Family Utilities & Compound Scenes** | Family timers, shopping/todo lists, departure briefings, custom multi-step compound scenes | Implemented & passing full MBP automated regression; pending unified Mac mini hardware acceptance (v0.4.4) |
 | **7×24 Ops, Tailscale Remote & Multi-Member Identify** | `launchd` service helper, opt-in Tailscale private overlay in Local mode (zero cloud AI egress, 300ms cellular `.waiting` fallback), per-member QR pairing with `StreamControl.identify` auto-role/memory switching, redacted audit ledger | Implemented & passing full MBP automated regression; pending Mac mini & multi-device hardware acceptance (v0.4.5 / v0.5.x) |
-| **Multimodal Vision & Offline Wake Word** | Local/cloud vision router (`VisionRouter` / `qwen3-vl`) + iPhone photo-ask UI; `MacWakeWordListener` wired to native Mac mic 16 kHz capture (opt-in, playback echo suppression, exclusive mic coordination) | Implemented & passing automated regression; pending Mac mini hardware acceptance (24h living-room false-wake rate pending continuous hardware soak) (v0.4.7 / v0.5.x) |
+| **Multimodal Vision, Camera Look & Offline Wake Word** | Local/cloud vision router (`VisionRouter` / `qwen3-vl`), iPhone photo-ask UI, generic `go2rtc` / HA 4K on-demand camera inspection (`camera_look`, pure in-memory downsampling with zero disk writes + dual-semantics HA privacy switch pre-check); `MacWakeWordListener` wired to native Mac mic 16 kHz capture | Implemented & passing automated regression; pending Mac mini hardware acceptance (24h living-room false-wake rate pending continuous hardware soak) (v0.4.7 / v0.5.x) |
+| **Hi-Fi Speaker Announcements** | Generic HA `media_player.play_media` TTS announcements (`speaker_announce`, supporting HomePod / AirPlay / Sonos / XiaoAi); ephemeral in-memory `LANAudioBroadcaster` (`HEAD`/`GET`/`Range 206`, 128-bit token, 25s TTL, RFC1918/loopback only), 0.35s lead/tail silence & normalization, quiet-hours/broadcast confirmation & `child`/`guest` hard guardrails | Implemented & passing full MBP automated regression; pending Mac mini hardware acceptance (v0.5.x) |
 | **First-Run Guide, Doctor & Packaging** | 6-item read-only setup readiness card, `Scripts/doctor.sh` read-only check, `Scripts/acceptance.sh` hardware acceptance collector, `Scripts/package-dmg.sh` DMG packager, GitHub Actions CI | Implemented & passing full MBP automated regression; pending unified Mac mini hardware acceptance (v0.5.0) |
 
 ---
@@ -81,6 +82,7 @@ Scripts/acceptance.sh --report-only --window 2h --expect-local
 
 ## Documentation
 
+- **System Architecture (Five-Senses Overview)**: [Docs/Architecture.md](Docs/Architecture.md)
 - **Hardware Acceptance Checklist**: [Docs/AcceptanceChecklist.md](Docs/AcceptanceChecklist.md)
 - **Product Master Plan**: [Docs/ProductMasterPlan.md](Docs/ProductMasterPlan.md)
 - **Reproducible Evaluation**: [Docs/ReproducibleEvaluation.md](Docs/ReproducibleEvaluation.md)

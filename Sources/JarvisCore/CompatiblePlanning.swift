@@ -77,6 +77,10 @@ extension CompatibleBrain: TextPlanner {
     public static let familyUtilityToolName = "family_utility"
     /// Conversational configuration tool for persona, family members, room aliases, policies, and routines.
     public static let assistantConfigToolName = "assistant_config"
+    /// On-demand camera snapshot vision tool (only registered when cameras are configured).
+    public static let cameraLookToolName = "camera_look"
+    /// Home Assistant `media_player` TTS announcement tool (only registered when speakers are available).
+    public static let speakerAnnounceToolName = "speaker_announce"
 
     /// Household tools permitted in compatible mode (still subject to unified `ExecutionPolicy`
     /// whitelist verification, risk tiering, and high-risk confirmation).
@@ -117,6 +121,11 @@ extension CompatibleBrain: TextPlanner {
     /// Conversational assistant configuration operations (subject to owner/member role guardrails & audit logging).
     public static let allowedAssistantConfigTools: Set<Tool> = [
         .assistantConfig
+    ]
+
+    /// On-demand camera snapshot look & HA speaker announcement tools (gated by ExecutionPolicy approval tokens).
+    public static let allowedCameraAndAnnounceTools: Set<Tool> = [
+        .cameraLook, .speakerAnnounce
     ]
 
     private static let homeControlActionNames = [
@@ -184,6 +193,33 @@ extension CompatibleBrain: TextPlanner {
             fixtures: fixtures,
             persona: persona,
             memoryContext: memoryContext,
+            cameraAliases: [],
+            speakerAliases: [],
+            allowTools: true
+        )
+    }
+
+    public func plan(
+        _ text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]?,
+        persona: AssistantPersona,
+        memoryContext: String,
+        cameraAliases: [String],
+        speakerAliases: [String]
+    ) async throws -> Plan {
+        try await planInternal(
+            text,
+            context: context,
+            state: state,
+            mediaOnly: mediaOnly,
+            fixtures: fixtures,
+            persona: persona,
+            memoryContext: memoryContext,
+            cameraAliases: cameraAliases,
+            speakerAliases: speakerAliases,
             allowTools: true
         )
     }
@@ -206,6 +242,35 @@ extension CompatibleBrain: TextPlanner {
             fixtures: fixtures,
             persona: persona,
             memoryContext: memoryContext,
+            cameraAliases: [],
+            speakerAliases: [],
+            allowTools: true,
+            onContentDelta: onContentDelta
+        )
+    }
+
+    public func planStreaming(
+        _ text: String,
+        context: [String],
+        state: String,
+        mediaOnly: Bool,
+        fixtures: [String]?,
+        persona: AssistantPersona,
+        memoryContext: String,
+        cameraAliases: [String],
+        speakerAliases: [String],
+        onContentDelta: (@Sendable (String) async -> Void)?
+    ) async throws -> Plan {
+        try await planStreamingInternal(
+            text,
+            context: context,
+            state: state,
+            mediaOnly: mediaOnly,
+            fixtures: fixtures,
+            persona: persona,
+            memoryContext: memoryContext,
+            cameraAliases: cameraAliases,
+            speakerAliases: speakerAliases,
             allowTools: true,
             onContentDelta: onContentDelta
         )
@@ -218,14 +283,18 @@ extension CompatibleBrain: TextPlanner {
     public func prewarmKVPrefix(
         fixtures: [String]?,
         persona: AssistantPersona = .default,
-        memoryContext: String = ""
+        memoryContext: String = "",
+        cameraAliases: [String] = [],
+        speakerAliases: [String] = []
     ) async throws {
         try Task.checkCancellation()
         let allowedFixtures = try Self.normalizedFixtures(fixtures)
         let body = try buildPrewarmRequestBody(
             fixtures: allowedFixtures,
             persona: persona,
-            memoryContext: memoryContext
+            memoryContext: memoryContext,
+            cameraAliases: cameraAliases,
+            speakerAliases: speakerAliases
         )
         _ = try await postChat(body)
     }
@@ -235,13 +304,17 @@ extension CompatibleBrain: TextPlanner {
     public func buildPrewarmRequestBody(
         fixtures: [String]?,
         persona: AssistantPersona = .default,
-        memoryContext: String = ""
+        memoryContext: String = "",
+        cameraAliases: [String] = [],
+        speakerAliases: [String] = []
     ) throws -> Data {
         let allowedFixtures = try Self.normalizedFixtures(fixtures)
         let (systemPrompt, tools) = Self.buildStableSystemAndTools(
             fixtures: allowedFixtures,
             persona: persona,
             memoryContext: memoryContext,
+            cameraAliases: cameraAliases,
+            speakerAliases: speakerAliases,
             allowTools: true
         )
         var payload: [String: Any] = [
@@ -302,6 +375,7 @@ extension CompatibleBrain: TextPlanner {
             || allowedLibraryTools.contains(step.action)
             || allowedFamilyUtilityTools.contains(step.action)
             || allowedAssistantConfigTools.contains(step.action)
+            || allowedCameraAndAnnounceTools.contains(step.action)
         )
     }
 
@@ -330,7 +404,8 @@ extension CompatibleBrain: TextPlanner {
                     || allowedMacTools.contains(step.action)
                     || allowedLibraryTools.contains(step.action)
                     || allowedFamilyUtilityTools.contains(step.action)
-                    || allowedAssistantConfigTools.contains(step.action) else {
+                    || allowedAssistantConfigTools.contains(step.action)
+                    || allowedCameraAndAnnounceTools.contains(step.action) else {
                 throw Problem.message("这个操作我暂时还办不到。")
             }
         }
@@ -342,11 +417,12 @@ extension CompatibleBrain: TextPlanner {
         let hasLibrary = plan.steps.contains { allowedLibraryTools.contains($0.action) }
         let hasFamily = plan.steps.contains { allowedFamilyUtilityTools.contains($0.action) }
         let hasConfig = plan.steps.contains { allowedAssistantConfigTools.contains($0.action) }
-        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory, hasMac, hasLibrary, hasFamily, hasConfig].filter { $0 }.count
+        let hasCameraOrAnnounce = plan.steps.contains { allowedCameraAndAnnounceTools.contains($0.action) }
+        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory, hasMac, hasLibrary, hasFamily, hasConfig, hasCameraOrAnnounce].filter { $0 }.count
         guard categoryCount <= 1 else {
-            throw Problem.message("请把查询、控制设备、媒体、本机操作、搜文件、家庭工具和配置分开说。")
+            throw Problem.message("请把查询、控制设备、媒体、本机操作、搜文件、家庭工具、摄像头播报和配置分开说。")
         }
-        if (hasMemory || hasMac || hasLibrary || hasFamily || hasConfig) && plan.steps.count > 1 {
+        if (hasMemory || hasMac || hasLibrary || hasFamily || hasConfig || hasCameraOrAnnounce) && plan.steps.count > 1 {
             throw Problem.message("这项操作请一次说一条。")
         }
         if hasHomeStatus || hasHomeWrite {
@@ -387,6 +463,8 @@ extension CompatibleBrain: TextPlanner {
         fixtures: [String]?,
         persona: AssistantPersona,
         memoryContext: String,
+        cameraAliases: [String] = [],
+        speakerAliases: [String] = [],
         allowTools: Bool
     ) async throws -> Plan {
         try Task.checkCancellation()
@@ -405,6 +483,8 @@ extension CompatibleBrain: TextPlanner {
             fixtures: allowedFixtures,
             persona: persona,
             memoryContext: memoryContext,
+            cameraAliases: cameraAliases,
+            speakerAliases: speakerAliases,
             allowTools: allowTools
         )
 
@@ -438,6 +518,8 @@ extension CompatibleBrain: TextPlanner {
         fixtures: [String]?,
         persona: AssistantPersona,
         memoryContext: String,
+        cameraAliases: [String] = [],
+        speakerAliases: [String] = [],
         allowTools: Bool,
         onContentDelta: (@Sendable (String) async -> Void)?
     ) async throws -> Plan {
@@ -457,6 +539,8 @@ extension CompatibleBrain: TextPlanner {
             fixtures: allowedFixtures,
             persona: persona,
             memoryContext: memoryContext,
+            cameraAliases: cameraAliases,
+            speakerAliases: speakerAliases,
             allowTools: allowTools,
             stream: true
         )
@@ -654,14 +738,25 @@ extension CompatibleBrain: TextPlanner {
         fixtures: [String]?,
         persona: AssistantPersona,
         memoryContext: String,
+        cameraAliases: [String] = [],
+        speakerAliases: [String] = [],
         allowTools: Bool
     ) -> (systemPrompt: String, tools: [[String: Any]]?) {
         guard allowTools else {
             return (Self.probeSystemPrompt, nil)
         }
+        let cleanCameras = Array(Set(cameraAliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+        let cleanSpeakers = Array(Set(speakerAliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+
         var sections = [persona.systemPrefix(), Self.toolSystemBasePrefix]
         if let fixtures {
             sections.append(Self.homeToolsSystemSuffix + "\n已绑定设备：" + Self.compactFixtureInventory(fixtures))
+        }
+        if !cleanCameras.isEmpty {
+            sections.append("看摄像头画面调\(cameraLookToolName)（仅限已配置：\(cleanCameras.joined(separator: "、"))）。")
+        }
+        if !cleanSpeakers.isEmpty {
+            sections.append("音箱语音播报/全屋广播调\(speakerAnnounceToolName)（可用音箱：\(cleanSpeakers.joined(separator: "、"))，最多80字）。")
         }
         let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanMemory.isEmpty {
@@ -802,11 +897,16 @@ extension CompatibleBrain: TextPlanner {
                 "parameters": familyUtilityParameters
             ]
         ])
+        let activeConfigActions = AssistantConfigAction.allCases.compactMap { action -> String? in
+            if action == .manageCamera && cleanCameras.isEmpty { return nil }
+            if action == .setAnnouncementSpeaker && cleanSpeakers.isEmpty { return nil }
+            return action.rawValue
+        }
         let assistantConfigParameters: [String: Any] = [
             "type": "object",
             "required": ["action"],
             "properties": [
-                "action": ["type": "string", "enum": Self.assistantConfigActionNames],
+                "action": ["type": "string", "enum": activeConfigActions],
                 "name": ["type": "string"],
                 "value": ["type": "string"],
                 "room": ["type": "string"],
@@ -822,6 +922,44 @@ extension CompatibleBrain: TextPlanner {
                 "parameters": assistantConfigParameters
             ]
         ])
+        if !cleanCameras.isEmpty {
+            let cameraLookParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["question"],
+                "properties": [
+                    "camera": ["type": "string"],
+                    "question": ["type": "string"]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.cameraLookToolName,
+                    "description": "看摄像头画面",
+                    "parameters": cameraLookParameters
+                ]
+            ])
+        }
+        if !cleanSpeakers.isEmpty {
+            let speakerAnnounceParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["message"],
+                "properties": [
+                    "message": ["type": "string"],
+                    "target": ["type": "string"]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.speakerAnnounceToolName,
+                    "description": "音箱播报",
+                    "parameters": speakerAnnounceParameters
+                ]
+            ])
+        }
         return (systemPrompt, tools)
     }
 
@@ -832,6 +970,8 @@ extension CompatibleBrain: TextPlanner {
         fixtures: [String]?,
         persona: AssistantPersona,
         memoryContext: String,
+        cameraAliases: [String] = [],
+        speakerAliases: [String] = [],
         allowTools: Bool,
         stream: Bool = false
     ) throws -> Data {
@@ -839,6 +979,8 @@ extension CompatibleBrain: TextPlanner {
             fixtures: fixtures,
             persona: persona,
             memoryContext: memoryContext,
+            cameraAliases: cameraAliases,
+            speakerAliases: speakerAliases,
             allowTools: allowTools
         )
 
@@ -977,6 +1119,19 @@ extension CompatibleBrain: TextPlanner {
         let triggers: [String]?
         let routine_actions: [AssistantConfigRoutineAction]?
         let description: String?
+        let camera_name: String?
+        let privacy_zone: Bool?
+        let speaker_name: String?
+    }
+
+    private struct CameraLookArguments: Decodable {
+        let camera: String?
+        let question: String?
+    }
+
+    private struct SpeakerAnnounceArguments: Decodable {
+        let message: String
+        let target: String?
     }
 
     private static func parseResponse(_ data: Data, fixtures: [String]?, allowTools: Bool) throws -> Plan {
@@ -1137,6 +1292,12 @@ extension CompatibleBrain: TextPlanner {
         case assistantConfigToolName:
             let step = try parseAssistantConfigArguments(argumentsText)
             return ([step], defaultAssistantConfigReply(for: step))
+        case cameraLookToolName:
+            let step = try parseCameraLookArguments(argumentsText)
+            return ([step], defaultCameraLookReply(for: step))
+        case speakerAnnounceToolName:
+            let step = try parseSpeakerAnnounceArguments(argumentsText)
+            return ([step], defaultSpeakerAnnounceReply(for: step))
         default:
             throw Problem.message("这个操作我暂时还办不到。")
         }
@@ -1551,7 +1712,8 @@ extension CompatibleBrain: TextPlanner {
             "room", "device_name", "device_names", "alias_mode",
             "data_policy", "allow_lan", "allow_remote_in_local", "confirmation_mode", "wake_word_enabled", "wake_words",
             "voice_preset", "tts_enabled",
-            "routine_name", "triggers", "routine_actions", "description"
+            "routine_name", "triggers", "routine_actions", "description",
+            "camera_name", "privacy_zone", "speaker_name"
         ]
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
               rawObject["action"] is String,
@@ -1608,6 +1770,9 @@ extension CompatibleBrain: TextPlanner {
         let resolvedTTSEnabled = decoded.tts_enabled ?? (action == .setVoice ? decoded.enabled : nil)
         let resolvedRoutineName = decoded.routine_name ?? (action == .saveRoutine ? decoded.name : nil)
         let resolvedDescription = decoded.description ?? (action == .saveRoutine ? decoded.value : nil)
+        let resolvedCameraName = decoded.camera_name ?? (action == .manageCamera ? decoded.name : nil)
+        let resolvedPrivacyZone = decoded.privacy_zone ?? (action == .manageCamera ? decoded.enabled : nil)
+        let resolvedSpeakerName = decoded.speaker_name ?? (action == .setAnnouncementSpeaker ? (decoded.name ?? decoded.value) : nil)
 
         let payload = AssistantConfigPayload(
             action: action,
@@ -1633,7 +1798,10 @@ extension CompatibleBrain: TextPlanner {
             routineName: try cleanOpt(resolvedRoutineName, maxLen: 32),
             triggers: try cleanList(decoded.triggers, maxItems: 8, maxLen: 24),
             routineActions: decoded.routine_actions,
-            description: try cleanOpt(resolvedDescription, maxLen: 120)
+            description: try cleanOpt(resolvedDescription, maxLen: 120),
+            cameraName: try cleanOpt(resolvedCameraName, maxLen: 32),
+            privacyZone: resolvedPrivacyZone,
+            speakerName: try cleanOpt(resolvedSpeakerName, maxLen: 32)
         )
 
         switch action {
@@ -1664,12 +1832,66 @@ extension CompatibleBrain: TextPlanner {
                   !(payload.routineActions?.isEmpty ?? true) || payload.description != nil else {
                 throw Problem.message("请告诉我要保存的情景名称和具体动作。")
             }
+        case .manageCamera:
+            guard payload.cameraName != nil, payload.privacyZone != nil else {
+                throw Problem.message("请告诉我要设置哪台摄像头的隐私区状态。")
+            }
+        case .setAnnouncementSpeaker:
+            guard payload.speakerName != nil else {
+                throw Problem.message("请告诉我要把哪台音箱设为默认播报音箱。")
+            }
         }
 
         let encoded = try payload.encodedText()
         let step = ToolCall(.assistantConfig, text: encoded, scope: action.rawValue)
         guard step.valid, allowedAssistantConfigTools.contains(step.action) else {
             throw Problem.message("设置参数没理顺，麻烦再说一遍。")
+        }
+        return step
+    }
+
+    private static func parseCameraLookArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        let allowedKeys: Set<String> = ["camera", "question"]
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              Set(rawObject.keys).isSubset(of: allowedKeys),
+              let decoded = try? JSONDecoder().decode(CameraLookArguments.self, from: argumentsData) else {
+            throw Problem.message("没听清你要看哪台摄像头，麻烦再说一遍。")
+        }
+        let camera = (decoded.camera ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let question = (decoded.question ?? "看看现在画面里是什么情况").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard camera.count <= 32, !containsIllegalControlCharacter(camera),
+              !question.isEmpty, question.count <= 200, !containsIllegalControlCharacter(question) else {
+            throw Problem.message("查看摄像头参数不太对，麻烦再说一遍。")
+        }
+        let step = ToolCall(.cameraLook, value: 0, text: question, scope: camera.isEmpty ? nil : camera)
+        guard step.valid else {
+            throw Problem.message("查看摄像头参数不太对，麻烦再说一遍。")
+        }
+        return step
+    }
+
+    private static func parseSpeakerAnnounceArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        let allowedKeys: Set<String> = ["message", "target"]
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["message"] is String,
+              Set(rawObject.keys).isSubset(of: allowedKeys),
+              let decoded = try? JSONDecoder().decode(SpeakerAnnounceArguments.self, from: argumentsData) else {
+            throw Problem.message("没听清要在音箱播报什么内容，麻烦再说一遍。")
+        }
+        let cleanMsg = decoded.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTarget = (decoded.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanMsg.isEmpty, !containsIllegalControlCharacter(cleanMsg),
+              cleanTarget.count <= 32, !containsIllegalControlCharacter(cleanTarget) else {
+            throw Problem.message("音箱播报内容格式不太对，麻烦再说一遍。")
+        }
+        guard cleanMsg.count <= SpeakerAnnouncementSettings.maxMessageLength else {
+            throw Problem.message("单次音箱播报最多支持 \(SpeakerAnnouncementSettings.maxMessageLength) 个字，麻烦精简一下再说。")
+        }
+        let step = ToolCall(.speakerAnnounce, value: 0, text: cleanMsg, scope: cleanTarget.isEmpty ? nil : cleanTarget)
+        guard step.valid else {
+            throw Problem.message("音箱播报参数不太对，麻烦再说一遍。")
         }
         return step
     }
@@ -1813,5 +2035,19 @@ extension CompatibleBrain: TextPlanner {
             return "好的，我来调整一下设置。"
         }
         return "好的，我来\(action.label)。"
+    }
+
+    private static func defaultCameraLookReply(for step: ToolCall) -> String {
+        if let cam = step.scope, !cam.isEmpty {
+            return "好的，我来看看「\(cam)」的画面。"
+        }
+        return "好的，我来看看摄像头画面。"
+    }
+
+    private static func defaultSpeakerAnnounceReply(for step: ToolCall) -> String {
+        if let target = step.scope, !target.isEmpty {
+            return "好的，我来在\(target)播报。"
+        }
+        return "好的，我来通过音箱播报。"
     }
 }

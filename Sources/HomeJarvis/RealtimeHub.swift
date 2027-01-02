@@ -333,6 +333,15 @@ final class RealtimeHub {
         parts.append("长期记忆：用户要求「记住/以后注意/忘掉某事」或查询以往记住的偏好事实时，调用 memory_manage（默认存家庭共享，个人私事标 personal）。")
         parts.append("Mac mini 与 NAS：查本机磁盘内存与服务状态或打开常用应用调用 mac_control（system_status / open_app）；搜索已添加的 NAS 影音或家庭文档目录调用 library_search（仅只读）。")
         parts.append("家庭工具与情景：设/查/取消计时器提醒、管理采购清单/待办/备忘录、播报家居简报，或执行自定义复合情景（如看电影、晚安）调用 family_utility。")
+        let cameraAliases = controller.effectiveCameraAliases
+        if !cameraAliases.isEmpty {
+            parts.append("家用摄像头：可按需查看实时画面（仅限：\(cameraAliases.joined(separator: "、"))），调用 \(CompatibleBrain.cameraLookToolName)。")
+        }
+        let speakerAliases = controller.effectiveAnnouncementSpeakerAliases
+        if !speakerAliases.isEmpty {
+            let defNote = controller.resolvedDefaultAnnouncementSpeakerName.map { "，默认「\($0)」" } ?? ""
+            parts.append("音箱语音播报：可通过家庭音箱播报或全屋广播（可用：\(speakerAliases.joined(separator: "、"))\(defNote)），调用 \(CompatibleBrain.speakerAnnounceToolName)（单次最多80字）；若返回 requires_confirmation=true，请简短复述并询问确认后调用 confirm_pending。")
+        }
         if !cachedMemoryPrompt.isEmpty {
             parts.append("已记住的长期信息：\n" + cachedMemoryPrompt)
         }
@@ -673,12 +682,59 @@ final class RealtimeHub {
                     "member_name": ["type": "string", "description": "家庭成员名称"],
                     "role": ["type": "string", "description": "成员角色：owner/member/child/guest"],
                     "routine_name": ["type": "string", "description": "情景名称"],
-                    "description": ["type": "string", "description": "情景动作描述"]
+                    "description": ["type": "string", "description": "情景动作描述"],
+                    "camera_name": ["type": "string", "description": "摄像头别名"],
+                    "privacy_zone": ["type": "boolean", "description": "是否设为隐私区"],
+                    "speaker_name": ["type": "string", "description": "默认播报音箱别名"]
                 ] as [String: Any],
                 "required": ["action"]
             ]
         ) {
             list.append(configTool)
+        }
+
+        if let controller, !controller.effectiveCameraAliases.isEmpty,
+           let cameraTool = try? RealtimeTool(
+            name: CompatibleBrain.cameraLookToolName,
+            description: "按需抓拍并识别已配置家用摄像头的实时画面（严格遵守本地隐私与遮蔽开关）。可用摄像头：" + controller.effectiveCameraAliases.joined(separator: "、"),
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "camera": [
+                        "type": "string",
+                        "description": "目标摄像头别名或房间名（单台摄像头时可留空）"
+                    ],
+                    "question": [
+                        "type": "string",
+                        "description": "要观察回答的问题，如「看看客厅现在什么情况」「门口有没有快递」"
+                    ]
+                ] as [String: Any],
+                "required": ["question"]
+            ]
+           ) {
+            list.append(cameraTool)
+        }
+
+        if let controller, !controller.effectiveAnnouncementSpeakerAliases.isEmpty,
+           let announceTool = try? RealtimeTool(
+            name: CompatibleBrain.speakerAnnounceToolName,
+            description: "通过家庭 Home Assistant 音箱（如 HomePod / 小爱音箱）播报语音或全屋广播（单次最多 80 字）。可用音箱：" + controller.effectiveAnnouncementSpeakerAliases.joined(separator: "、"),
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "message": [
+                        "type": "string",
+                        "description": "要播报的简体中文内容，最多 80 字"
+                    ],
+                    "target": [
+                        "type": "string",
+                        "description": "目标音箱别名、房间名、「全屋」或留空使用默认播报音箱"
+                    ]
+                ] as [String: Any],
+                "required": ["message"]
+            ]
+           ) {
+            list.append(announceTool)
         }
 
         return list
@@ -779,7 +835,9 @@ final class RealtimeHub {
             try await compatibleBrain.prewarmKVPrefix(
                 fixtures: stableFixtures,
                 persona: controller.persona,
-                memoryContext: memoryContext
+                memoryContext: memoryContext,
+                cameraAliases: controller.effectiveCameraAliases,
+                speakerAliases: controller.effectiveAnnouncementSpeakerAliases
             )
             controller.markCompatibleLLMActiveNow()
             return true
@@ -1480,6 +1538,10 @@ final class RealtimeHub {
             return await executeMemoryTool(args: args, turnID: turnID)
         case CompatibleBrain.assistantConfigToolName:
             return await executeAssistantConfigTool(args: args, turnID: turnID)
+        case CompatibleBrain.cameraLookToolName:
+            return await executeCameraLookTool(args: args, turnID: turnID)
+        case CompatibleBrain.speakerAnnounceToolName:
+            return await executeSpeakerAnnounceTool(args: args, turnID: turnID)
         case "vault_notes":
             return await executeVaultTool(args: args, turnID: turnID)
         case "mcp_tool":
@@ -1574,7 +1636,10 @@ final class RealtimeHub {
             ttsEnabled: args["tts_enabled"] as? Bool,
             routineName: args["routine_name"] as? String,
             triggers: args["triggers"] as? [String],
-            description: args["description"] as? String
+            description: args["description"] as? String,
+            cameraName: args["camera_name"] as? String,
+            privacyZone: args["privacy_zone"] as? Bool,
+            speakerName: args["speaker_name"] as? String
         )
         let utterance = turnUserTranscript[turnID] ?? action.label
         do {
@@ -1593,6 +1658,74 @@ final class RealtimeHub {
             ])
         } catch {
             return Self.json(["ok": false, "error": error.localizedDescription])
+        }
+    }
+
+    private func executeCameraLookTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let camera = (args["camera"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let question = (args["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let utterance = turnUserTranscript[turnID] ?? question
+        emitToolStatus(turnID: turnID, label: "正在查看摄像头画面…", activity: .looking, completed: false)
+        do {
+            turnDelegatedAuditTools[turnID, default: 0] += 1
+            let result = try await controller.performCameraLook(
+                cameraQuery: camera,
+                question: question.isEmpty ? "看看画面里现在是什么情况" : question,
+                utterance: utterance,
+                source: .iphone
+            )
+            emitToolStatus(turnID: turnID, label: result.actionLabel, activity: .looking, completed: true)
+            return Self.json([
+                "ok": !result.warning,
+                "spoken": result.answer,
+                "answer": result.answer
+            ])
+        } catch {
+            emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .looking, completed: true)
+            return Self.json(["ok": false, "error": error.localizedDescription])
+        }
+    }
+
+    private func executeSpeakerAnnounceTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let message = (args["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = (args["target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let utterance = turnUserTranscript[turnID] ?? message
+        do {
+            turnDelegatedAuditTools[turnID, default: 0] += 1
+            let outcome = try await controller.prepareOrPerformSpeakerAnnounce(
+                message: message,
+                targetQuery: target,
+                utterance: utterance,
+                source: .iphone
+            )
+            switch outcome {
+            case .denied(let reason):
+                emitToolStatus(turnID: turnID, label: "播报已拦截", activity: .acting, completed: true)
+                return Self.json(["ok": false, "denied": true, "spoken": reason, "error": reason])
+            case .needsConfirmation(let approval):
+                controller.stageSpeakerAnnounceApproval(approval)
+                broadcast(.pending(id: approval.id, summary: approval.prompt))
+                emitToolStatus(turnID: turnID, label: "待确认 · \(approval.summary)", activity: .acting, completed: true)
+                return Self.json([
+                    "ok": true,
+                    "requires_confirmation": true,
+                    "pending_id": approval.id.uuidString,
+                    "spoken": approval.prompt
+                ])
+            case .executed(let spoken, let detail):
+                emitToolStatus(turnID: turnID, label: detail, activity: .acting, completed: true)
+                return Self.json([
+                    "ok": true,
+                    "verified": true,
+                    "spoken": spoken,
+                    "detail": detail
+                ])
+            }
+        } catch {
+            emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .acting, completed: true)
+            return Self.json(["ok": false, "verified": false, "error": error.localizedDescription])
         }
     }
 

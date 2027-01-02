@@ -81,9 +81,18 @@ final class Controller {
     @ObservationIgnored let serviceSupervisor: ServiceSupervisor
     @ObservationIgnored let visionRouter: VisionRouter
     @ObservationIgnored let wakeWordEngine: WakeWordEngine
+    @ObservationIgnored let cameraGatewayClient: CameraGatewayClient
+    @ObservationIgnored let lanAudioBroadcaster: LANAudioBroadcaster
+    @ObservationIgnored let speakerAnnouncementLimiter: SpeakerAnnouncementLimiter
     @ObservationIgnored var cloudKeyLoader: (CloudModel) -> String? = BrainSettings.load
     @ObservationIgnored var compatibleCredentialStore: CompatibleSettings.CredentialStore = .keychain
     @ObservationIgnored var speechCredentialStore: LocalSpeechSettings.CredentialStore = .keychain
+    @ObservationIgnored var cameraCredentialLoader: (CameraGatewayEndpoint) -> String = Controller.loadCameraGatewayCredential
+    @ObservationIgnored var announcementClock: @Sendable () -> Date = { Date() }
+    @ObservationIgnored var announcementRouteResolver: @Sendable (String, UInt16) -> String? = { host, port in
+        LANRouteResolver.resolveLocalIP(forTargetHost: host, targetPort: port)
+    }
+    @ObservationIgnored var announcementTTSOverride: (@Sendable (String) async throws -> Data)?
     @ObservationIgnored var tailscaleAddressProvider: @MainActor () -> [String] = Controller.tailscaleAddresses
     @ObservationIgnored private(set) var visionAuditRecordedThisTurn = false
     @ObservationIgnored private var configAuditRecordedThisTurn = false
@@ -96,6 +105,10 @@ final class Controller {
     var persona: AssistantPersona = AssistantPersona.load()
     var visionSettings: LocalVisionSettings = LocalVisionSettings.load()
     var wakeWordConfig: WakeWordConfig = WakeWordConfig.load()
+    var cameraGatewayAddress: String = CameraSettings.loadGatewayAddress()
+    var cameraBindings: [CameraBinding] = CameraSettings.loadBindings()
+    var defaultAnnouncementSpeakerEntityID: String = SpeakerAnnouncementSettings.loadDefaultEntityID()
+    var announcementQuietHours: QuietHours = SpeakerAnnouncementSettings.loadQuietHours()
     var activeMemberRole: FamilyRole = .owner
     var activeMember: FamilyMember?
     var servicesSnapshot: LocalServicesSnapshot?
@@ -134,6 +147,101 @@ final class Controller {
         wakeWordEngine.updateConfig(next)
         wakeWordListener.syncWithConfig()
         configRevision &+= 1
+    }
+
+    func updateCameraGatewayAddress(_ address: String, defaults: UserDefaults? = nil) {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        cameraGatewayAddress = trimmed
+        CameraSettings.saveGatewayAddress(trimmed, to: defaults ?? userDefaults ?? .standard)
+        configRevision &+= 1
+        realtimeHub.refreshSessionConfig()
+    }
+
+    func updateCameraBindings(_ bindings: [CameraBinding], defaults: UserDefaults? = nil) {
+        let clean = CameraSettings.normalize(bindings)
+        cameraBindings = clean
+        CameraSettings.saveBindings(clean, to: defaults ?? userDefaults ?? .standard)
+        configRevision &+= 1
+        realtimeHub.refreshSessionConfig()
+    }
+
+    func updateDefaultAnnouncementSpeaker(_ entityID: String, defaults: UserDefaults? = nil) {
+        let clean = entityID.trimmingCharacters(in: .whitespacesAndNewlines)
+        defaultAnnouncementSpeakerEntityID = clean
+        SpeakerAnnouncementSettings.saveDefaultEntityID(clean, to: defaults ?? userDefaults ?? .standard)
+        configRevision &+= 1
+        realtimeHub.refreshSessionConfig()
+    }
+
+    func updateAnnouncementQuietHours(_ next: QuietHours, defaults: UserDefaults? = nil) {
+        announcementQuietHours = next
+        SpeakerAnnouncementSettings.saveQuietHours(next, to: defaults ?? userDefaults ?? .standard)
+        configRevision &+= 1
+    }
+
+    var effectiveCameraAliases: [String] {
+        cameraBindings.filter(\.canLook).map(\.alias).sorted()
+    }
+
+    var effectiveAnnouncementSpeakerAliases: [String] {
+        effectiveHomeBindings.filter(\.isMediaPlayer).map(\.name).sorted()
+    }
+
+    var resolvedDefaultAnnouncementSpeakerName: String? {
+        let speakers = effectiveHomeBindings.filter(\.isMediaPlayer)
+        if !defaultAnnouncementSpeakerEntityID.isEmpty,
+           let matched = speakers.first(where: { $0.entity == defaultAnnouncementSpeakerEntityID }) {
+            return matched.name
+        }
+        if speakers.count == 1 {
+            return speakers[0].name
+        }
+        return nil
+    }
+
+    nonisolated static func loadCameraGatewayCredential(_ endpoint: CameraGatewayEndpoint) -> String {
+        guard UserDefaults.standard.bool(forKey: CameraSettings.hasKeyPreferenceKey) else {
+            return ""
+        }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: "HomeJarvis",
+            kSecAttrService as String: endpoint.keychainService,
+            kSecReturnData as String: true
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let key = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return key
+    }
+
+    static func saveCameraGatewayCredential(_ key: String, for endpoint: CameraGatewayEndpoint, defaults: UserDefaults = .standard) throws {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: "HomeJarvis",
+            kSecAttrService as String: endpoint.keychainService
+        ]
+        if trimmed.isEmpty {
+            _ = SecItemDelete(base as CFDictionary)
+            defaults.set(false, forKey: CameraSettings.hasKeyPreferenceKey)
+            return
+        }
+        let attrs = [kSecValueData as String: Data(trimmed.utf8)]
+        var code = SecItemUpdate(base as CFDictionary, attrs as CFDictionary)
+        if code == errSecItemNotFound {
+            var input = base
+            input[kSecValueData as String] = Data(trimmed.utf8)
+            input[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            code = SecItemAdd(input as CFDictionary, nil)
+        }
+        guard code == errSecSuccess else {
+            throw Problem.message("无法写入摄像头网关凭证到钥匙串（\(code)）")
+        }
+        defaults.set(true, forKey: CameraSettings.hasKeyPreferenceKey)
     }
 
     /// Speaks a reply on the Mac using high-quality local TTS (when configured & allowed by `DataPolicy`)
@@ -330,6 +438,9 @@ final class Controller {
         visionSettings: LocalVisionSettings? = nil,
         wakeWordEngine: WakeWordEngine? = nil,
         wakeWordConfig: WakeWordConfig? = nil,
+        cameraGatewayClient: CameraGatewayClient = CameraGatewayClient(),
+        lanAudioBroadcaster: LANAudioBroadcaster = LANAudioBroadcaster(),
+        speakerAnnouncementLimiter: SpeakerAnnouncementLimiter = SpeakerAnnouncementLimiter(),
         familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider? = nil,
         dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)? = nil
     ) {
@@ -346,6 +457,9 @@ final class Controller {
         self.auditLogStore = auditLogStore
         self.serviceSupervisor = serviceSupervisor
         self.visionRouter = visionRouter
+        self.cameraGatewayClient = cameraGatewayClient
+        self.lanAudioBroadcaster = lanAudioBroadcaster
+        self.speakerAnnouncementLimiter = speakerAnnouncementLimiter
         let resolvedWakeConfig = wakeWordConfig ?? WakeWordConfig.load()
         self.wakeWordConfig = resolvedWakeConfig
         self.wakeWordEngine = wakeWordEngine ?? WakeWordEngine(config: resolvedWakeConfig)
@@ -1108,18 +1222,32 @@ final class Controller {
         }
     }
 
+    struct SpeakerAnnounceApproval {
+        let id = UUID()
+        let expires = ContinuousClock.now + .seconds(45)
+        let resolved: SpeakerResolvedAnnouncement
+        let sentence: String
+        let prompt: String
+
+        var summary: String {
+            "音箱播报「\(resolved.targetNamesSummary)」"
+        }
+    }
+
     var hub:HomeHub?
     enum Approval {
         case desktop(Desktop.Proposal)
         case home(HomeApproval)
         case macDangerous(MacDangerousApproval)
         case familyScene(FamilySceneApproval)
+        case speakerAnnounce(SpeakerAnnounceApproval)
         var id:UUID {
             switch self {
             case .desktop(let item): item.id
             case .home(let item): item.id
             case .macDangerous(let item): item.id
             case .familyScene(let item): item.id
+            case .speakerAnnounce(let item): item.id
             }
         }
         var summary:String {
@@ -1128,6 +1256,7 @@ final class Controller {
             case .home(let item): item.summary
             case .macDangerous(let item): item.summary
             case .familyScene(let item): item.summary
+            case .speakerAnnounce(let item): item.summary
             }
         }
     }
@@ -2048,6 +2177,65 @@ final class Controller {
             remember(sentence + " → " + outcome.spoken, channel: channel)
             return reply(outcome.spoken)
         }
+        func executeCameraLookStep(_ step: ToolCall, sentence: String) async throws -> Feedback {
+            guard !shortcut else { throw Problem.message("请改用语音或手机遥控器查看摄像头。") }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            reportStep("我来看看摄像头画面…", activity: .looking)
+            let outcome = try await performCameraLook(
+                cameraQuery: step.scope ?? "",
+                question: step.text,
+                utterance: sentence,
+                source: auditSource
+            )
+            visionAuditRecordedThisTurn = true
+            lastTurnRoute = outcome.route
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            if !outcome.warning {
+                reportStep(outcome.actionLabel, true, activity: .looking)
+                remember(sentence + " → " + outcome.answer, channel: channel)
+            }
+            return reply(outcome.answer, warning: outcome.warning)
+        }
+        func executeConfirmedSpeakerAnnounce(_ approval: SpeakerAnnounceApproval) async throws -> Feedback {
+            guard ContinuousClock.now < approval.expires else {
+                throw Problem.message("确认已失效，请重新说一遍。")
+            }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            let result = try await executeApprovedSpeakerAnnouncement(approval.resolved, source: auditSource)
+            configAuditRecordedThisTurn = true
+            lastTurnUsedHomeAssistant = true
+            reportStep(result.detail, true)
+            remember(approval.sentence + " → " + result.spoken, channel: channel)
+            return reply(result.spoken)
+        }
+        func executeSpeakerAnnounceStep(_ step: ToolCall, sentence: String) async throws -> Feedback {
+            guard !shortcut else { throw Problem.message("请改用语音或手机遥控器进行音箱播报。") }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            let outcome = try await prepareOrPerformSpeakerAnnounce(
+                message: step.text,
+                targetQuery: step.scope ?? "",
+                utterance: sentence,
+                source: auditSource
+            )
+            switch outcome {
+            case .denied(let message):
+                configAuditRecordedThisTurn = true
+                return reply(message, warning: true)
+            case .needsConfirmation(let approval):
+                present(.speakerAnnounce(approval))
+                reportStep("待确认 · \(approval.summary)", true)
+                return reply(approval.prompt)
+            case .executed(let spoken, let detail):
+                configAuditRecordedThisTurn = true
+                lastTurnUsedHomeAssistant = true
+                reportStep(detail, true)
+                remember(sentence + " → " + spoken, channel: channel)
+                return reply(spoken)
+            }
+        }
         do {
             switch request {
             case .ping, .stop, .interrupt, .realtimeSession: return Feedback("已连接")
@@ -2068,6 +2256,10 @@ final class Controller {
                 if case .familyScene(let sceneApproval) = pending, sceneApproval.id == id {
                     pending = nil
                     return try await executeConfirmedFamilyScene(sceneApproval)
+                }
+                if case .speakerAnnounce(let announceApproval) = pending, announceApproval.id == id {
+                    pending = nil
+                    return try await executeConfirmedSpeakerAnnounce(announceApproval)
                 }
                 guard desktopEnabled, case .desktop(let action) = pending, id == action.id else { throw Problem.message("确认已失效") }
                 pending = nil
@@ -2183,6 +2375,8 @@ final class Controller {
                                 return try await executeConfirmedMacDangerous(dangerous)
                             case .familyScene(let sceneApproval):
                                 return try await executeConfirmedFamilyScene(sceneApproval)
+                            case .speakerAnnounce(let announceApproval):
+                                return try await executeConfirmedSpeakerAnnounce(announceApproval)
                             case .desktop(let action):
                                 guard desktopEnabled else { throw Problem.message("确认已失效") }
                                 try await Desktop.execute(action)
@@ -2538,6 +2732,14 @@ final class Controller {
                             sentence: sentence
                         )
                     }
+                    if validatedProposal.steps.allSatisfy({ $0.action.isCameraLook }), let only = validatedProposal.steps.first {
+                        _ = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        return try await executeCameraLookStep(only, sentence: sentence)
+                    }
+                    if validatedProposal.steps.allSatisfy({ $0.action.isSpeakerAnnounce }), let only = validatedProposal.steps.first {
+                        _ = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        return try await executeSpeakerAnnounceStep(only, sentence: sentence)
+                    }
                     if validatedProposal.steps.allSatisfy({ $0.action.household }) {
                         let resolvedPlan: Plan
                         // When a generic room phrase ("卧室灯"/"房间灯") maps to multiple fixtures in the room,
@@ -2679,6 +2881,12 @@ final class Controller {
                     if plan.steps.allSatisfy({ $0.action.isAssistantConfig }), !plan.steps.isEmpty {
                         return try await executeAssistantConfigSteps(plan.steps, entry: .standard, sentence: sentence)
                     }
+                    if plan.steps.allSatisfy({ $0.action.isCameraLook }), let only = plan.steps.first {
+                        return try await executeCameraLookStep(only, sentence: sentence)
+                    }
+                    if plan.steps.allSatisfy({ $0.action.isSpeakerAnnounce }), let only = plan.steps.first {
+                        return try await executeSpeakerAnnounceStep(only, sentence: sentence)
+                    }
                     // Resolve all named apps before starting a multi-step request.
                     if plan.steps.count > 1 {
                         for step in plan.steps where step.action == .openApp {
@@ -2816,6 +3024,35 @@ final class Controller {
         useStreaming: Bool = false,
         onContentDelta: (@Sendable (String) async -> Void)? = nil
     ) async throws -> Plan {
+        if let compatible = planner as? CompatibleBrain {
+            let camAliases = effectiveCameraAliases
+            let speakerAliases = effectiveAnnouncementSpeakerAliases
+            if useStreaming || onContentDelta != nil {
+                return try await compatible.planStreaming(
+                    text,
+                    context: context,
+                    state: state,
+                    mediaOnly: mediaOnly,
+                    fixtures: fixtures,
+                    persona: persona,
+                    memoryContext: memoryContext,
+                    cameraAliases: camAliases,
+                    speakerAliases: speakerAliases,
+                    onContentDelta: onContentDelta
+                )
+            }
+            return try await compatible.plan(
+                text,
+                context: context,
+                state: state,
+                mediaOnly: mediaOnly,
+                fixtures: fixtures,
+                persona: persona,
+                memoryContext: memoryContext,
+                cameraAliases: camAliases,
+                speakerAliases: speakerAliases
+            )
+        }
         if useStreaming || onContentDelta != nil {
             return try await planner.planStreaming(
                 text,
@@ -3034,6 +3271,10 @@ final class Controller {
         return approval
     }
 
+    func stageSpeakerAnnounceApproval(_ approval: SpeakerAnnounceApproval) {
+        present(.speakerAnnounce(approval))
+    }
+
     func cancelPendingFromRealtime() -> Bool {
         guard pending != nil else { return false }
         pending = nil
@@ -3042,6 +3283,14 @@ final class Controller {
     }
 
     func confirmPendingHomeFromRealtime() async throws -> (spoken: String, details: [String], warning: Bool)? {
+        if case .speakerAnnounce(let approval) = pending {
+            pending = nil
+            guard ContinuousClock.now < approval.expires else {
+                throw Problem.message("确认已失效，请重新说一遍。")
+            }
+            let result = try await executeApprovedSpeakerAnnouncement(approval.resolved, source: .iphone)
+            return (result.spoken, [result.detail], false)
+        }
         if case .familyScene(let approval) = pending {
             pending = nil
             guard ContinuousClock.now < approval.expires else {
@@ -3767,8 +4016,278 @@ final class Controller {
             wakeWords: wakeWordConfig.wakeWords,
             roomAliasCount: roomAliases.count,
             routineCount: scenes.count,
-            memberLabel: memberDesc
+            memberLabel: memberDesc,
+            cameraCount: cameraBindings.count,
+            defaultSpeakerName: resolvedDefaultAnnouncementSpeakerName
         )
+    }
+
+    // MARK: - Unified On-Demand Camera Look ("Eye") & HA Speaker Announcement ("Mouth")
+
+    enum SpeakerAnnounceOutcome {
+        case executed(spoken: String, detail: String)
+        case needsConfirmation(SpeakerAnnounceApproval)
+        case denied(String)
+    }
+
+    /// Unified single entry point for `camera_look` across Compatible, Standard, and Realtime paths.
+    func performCameraLook(
+        cameraQuery: String,
+        question: String,
+        utterance: String,
+        source: AuditSource
+    ) async throws -> (answer: String, warning: Bool, route: AuditRoute, actionLabel: String) {
+        let decision = ExecutionPolicy.evaluateCameraLook(
+            cameraQuery: cameraQuery,
+            question: question,
+            utterance: utterance,
+            bindings: cameraBindings,
+            memberRole: activeMemberRole
+        )
+        let actor = memberName.isEmpty ? "默认成员" : memberName
+        switch decision {
+        case .deny(let message):
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: .fastPath,
+                outbound: .none,
+                summary: "[摄像头识图] 拦截 · \(AuditRedactor.redact(utterance)) → \(message)",
+                actionsExecuted: [],
+                verified: false
+            ))
+            return (message, true, .fastPath, "摄像头识图已拦截")
+
+        case .allow(let approved):
+            let gatewayAddr = cameraGatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            let endpoint: CameraGatewayEndpoint?
+            let gatewayKey: String
+            if !gatewayAddr.isEmpty {
+                let ep = try CameraGatewayEndpoint(gatewayAddr)
+                endpoint = ep
+                gatewayKey = cameraCredentialLoader(ep)
+            } else {
+                endpoint = nil
+                gatewayKey = ""
+            }
+            let currentHub = hub
+            let client = cameraGatewayClient
+            let activePolicy = dataPolicy
+            let activeAllowLAN = allowLAN
+            let haProxyFetcher: (@Sendable (String) async throws -> Data)? = currentHub.map { activeHA in
+                { @Sendable (entityID: String) async throws -> Data in
+                    try await activeHA.fetchCameraProxyJPEG(entityID)
+                }
+            }
+
+            let result = try await visionRouter.inspectCamera(
+                approved,
+                memberName: actor,
+                policy: activePolicy,
+                allowLAN: activeAllowLAN,
+                localSettings: visionSettings,
+                cloudBrain: brain,
+                cloudVisionEnabled: cloudVision,
+                auditSource: source,
+                auditStore: auditLogStore,
+                privacyStateProvider: { binding in
+                    guard let switchID = binding.privacySwitchEntityID else { return .open }
+                    guard let currentHub else { return .unavailable }
+                    let rawState = try await currentHub.readEntityStateRaw(switchID)
+                    return binding.privacyState(forHAState: rawState)
+                },
+                snapshotCapture: { token in
+                    try await client.captureSnapshot(
+                        token,
+                        endpoint: endpoint,
+                        key: gatewayKey,
+                        policy: activePolicy,
+                        allowLAN: activeAllowLAN,
+                        haProxyFetcher: haProxyFetcher
+                    )
+                }
+            )
+            let label = "\(VisionScene.cameraSnapshot(approved.binding.alias).label)（\(result.provider)）"
+            return (result.answer, result.warning, result.route, label)
+        }
+    }
+
+    /// Unified single entry point for `speaker_announce` across Compatible, Standard, and Realtime paths.
+    func prepareOrPerformSpeakerAnnounce(
+        message: String,
+        targetQuery: String,
+        utterance: String,
+        source: AuditSource
+    ) async throws -> SpeakerAnnounceOutcome {
+        let decision = ExecutionPolicy.evaluateSpeakerAnnounce(
+            message: message,
+            targetQuery: targetQuery,
+            utterance: utterance,
+            bindings: bindings,
+            discoveredBindings: discoveredHomeBindings + (catalog?.devices.flatMap(\.controls) ?? []),
+            restrictToBoundTargets: restrictToBoundTargets,
+            defaultSpeakerEntityID: defaultAnnouncementSpeakerEntityID,
+            confirmationMode: confirmationMode,
+            quietHours: announcementQuietHours,
+            now: announcementClock(),
+            memberRole: activeMemberRole
+        )
+        let actor = memberName.isEmpty ? "默认成员" : memberName
+        switch decision {
+        case .deny(let reason):
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: lastTurnRoute,
+                outbound: .none,
+                summary: "[音箱播报] 拦截 · \(AuditRedactor.redact(utterance.isEmpty ? message : utterance)) → \(reason)",
+                actionsExecuted: [],
+                verified: false
+            ))
+            return .denied(reason)
+
+        case .requireConfirmation(_, let prompt, let resolved):
+            let approval = SpeakerAnnounceApproval(
+                resolved: resolved,
+                sentence: utterance.isEmpty ? message : utterance,
+                prompt: prompt
+            )
+            return .needsConfirmation(approval)
+
+        case .allow(_, let resolved):
+            let outcome = try await executeApprovedSpeakerAnnouncement(resolved, source: source)
+            return .executed(spoken: outcome.spoken, detail: outcome.detail)
+        }
+    }
+
+    /// Executes an already policy-approved `SpeakerResolvedAnnouncement`:
+    /// enforces per-speaker 5 s cooldown & mutex, synthesizes PCM via local TTS, prepends/appends 0.35 s silence
+    /// + 88% normalization -> in-memory WAV, hosts via ephemeral `LANAudioBroadcaster` (25 s TTL, max 6 requests,
+    /// RFC1918/loopback peers only), and dispatches `HomeHub.announce(_:mediaURL:)`.
+    func executeApprovedSpeakerAnnouncement(
+        _ approved: SpeakerResolvedAnnouncement,
+        source: AuditSource
+    ) async throws -> (spoken: String, detail: String) {
+        let actor = memberName.isEmpty ? "默认成员" : memberName
+        let started = ContinuousClock.now
+        guard let currentHub = hub else {
+            throw Problem.message("尚未连接 Home Assistant，无法向家庭音箱播报。")
+        }
+
+        let entityIDs = approved.targets.map(\.entity)
+        try await speakerAnnouncementLimiter.acquire(entityIDs: entityIDs, now: announcementClock())
+
+        var publishedClip: LANAudioBroadcaster.HostedClip?
+        do {
+            let pcm24k: Data
+            if let override = announcementTTSOverride {
+                pcm24k = try await override(approved.message)
+            } else {
+                pcm24k = try await realtimeHub.localVoicePipeline.synthesizeAnnouncementPCM24k(
+                    approved.message,
+                    controller: self
+                )
+            }
+            let wavData = try AnnouncementAudioProcessor.prepareAnnouncementWAV(pcm: pcm24k)
+
+            let targetPort = UInt16(clamping: currentHub.port)
+            guard let localIP = announcementRouteResolver(currentHub.host, targetPort), !localIP.isEmpty else {
+                throw Problem.message("无法解析本机访问 Home Assistant 的局域网地址，未发起播报。")
+            }
+
+            let clip = try await lanAudioBroadcaster.publish(
+                wavData: wavData,
+                allowedPeerIPs: nil,
+                advertisedHost: localIP,
+                ttlSeconds: LANAudioBroadcaster.defaultTTLSeconds,
+                maxRequests: LANAudioBroadcaster.defaultMaxRequests
+            )
+            publishedClip = clip
+
+            let result = try await currentHub.announce(approved, mediaURL: clip.url)
+            await speakerAnnouncementLimiter.release(entityIDs: entityIDs, recordCooldown: true, now: announcementClock())
+
+            let comps = started.duration(to: .now).components
+            let elapsedMs = Int(max(0, comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000))
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: lastTurnRoute,
+                outbound: .lanHomeAssistant,
+                summary: "[音箱播报 · \(approved.targetNamesSummary)] \(approved.message) → \(result.spokenReply)",
+                actionsExecuted: ["音箱播报 · \(approved.targetNamesSummary)"],
+                verified: result.verified,
+                latencyMs: elapsedMs
+            ))
+            return (result.spokenReply, result.detail)
+        } catch {
+            publishedClip?.invalidate()
+            await speakerAnnouncementLimiter.release(entityIDs: entityIDs, recordCooldown: false, now: announcementClock())
+            let comps = started.duration(to: .now).components
+            let elapsedMs = Int(max(0, comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000))
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: lastTurnRoute,
+                outbound: .lanHomeAssistant,
+                summary: "[音箱播报失败 · \(approved.targetNamesSummary)] \(error.localizedDescription)",
+                actionsExecuted: [],
+                verified: false,
+                latencyMs: elapsedMs
+            ))
+            throw error
+        }
+    }
+
+    /// Settings UI diagnostic: triggers a test snapshot capture (in-memory only, zero disk write).
+    func probeCameraSnapshot(binding: CameraBinding) async throws -> String {
+        let gatewayAddr = cameraGatewayAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint: CameraGatewayEndpoint?
+        let key: String
+        if !gatewayAddr.isEmpty {
+            let ep = try CameraGatewayEndpoint(gatewayAddr)
+            endpoint = ep
+            key = cameraCredentialLoader(ep)
+        } else {
+            endpoint = nil
+            key = ""
+        }
+        let currentHub = hub
+        let haProxyFetcher: (@Sendable (String) async throws -> Data)? = currentHub.map { activeHA in
+            { @Sendable (entityID: String) async throws -> Data in
+                try await activeHA.fetchCameraProxyJPEG(entityID)
+            }
+        }
+        let meta = try await cameraGatewayClient.probeCapture(
+            binding: binding,
+            endpoint: endpoint,
+            key: key,
+            policy: dataPolicy,
+            allowLAN: allowLAN,
+            haProxyFetcher: haProxyFetcher
+        )
+        let kb = String(format: "%.1f", Double(meta.bytes) / 1024.0)
+        return "抓拍成功 · \(meta.sourceLabel) · \(meta.width)×\(meta.height) · \(kb) KB · \(meta.latencyMs) ms（零落盘）"
+    }
+
+    /// Settings UI diagnostic: sends a short test announcement to the selected default speaker.
+    func testSpeakerAnnouncement() async throws -> String {
+        let outcome = try await prepareOrPerformSpeakerAnnounce(
+            message: "家庭助手播报测试已就绪。",
+            targetQuery: "",
+            utterance: "测试音箱播报",
+            source: .mac
+        )
+        switch outcome {
+        case .executed(let spoken, let detail):
+            return "\(spoken)（\(detail)）"
+        case .needsConfirmation(let approval):
+            // Explicit owner click on "测试播报" button executes immediately even in quiet hours.
+            let result = try await executeApprovedSpeakerAnnouncement(approval.resolved, source: .mac)
+            return "\(result.spoken)（\(result.detail)）"
+        case .denied(let reason):
+            throw Problem.message(reason)
+        }
     }
 
     func performAssistantConfig(
@@ -4106,6 +4625,39 @@ final class Controller {
                     configRevision &+= 1
                     let summary = "情景「\(saved.name)」(\(saved.actions.count)步)"
                     return ("好的，已经把「\(saved.name)」情景更新为 \(saved.actions.count) 个动作。", "save_routine: \(summary)")
+
+                case .manageCamera:
+                    guard let rawCam = payload.cameraName, !rawCam.isEmpty,
+                          let privacy = payload.privacyZone else {
+                        throw Problem.message("请告诉我要设置哪台摄像头的隐私区状态。")
+                    }
+                    guard let matched = CameraSettings.findBinding(rawCam, in: cameraBindings),
+                          let idx = cameraBindings.firstIndex(where: { $0.id == matched.id }) else {
+                        throw Problem.message("还没有配置「\(rawCam)」这台摄像头。")
+                    }
+                    var updated = cameraBindings
+                    updated[idx].privacyZone = privacy
+                    updateCameraBindings(updated, defaults: defaults)
+                    let stateText = privacy ? "设为隐私区" : "取消隐私区"
+                    return ("好的，已经把「\(matched.alias)」\(stateText)。", "manage_camera: \(matched.alias) privacyZone=\(privacy)")
+
+                case .setAnnouncementSpeaker:
+                    guard let rawSpeaker = payload.speakerName, !rawSpeaker.isEmpty else {
+                        throw Problem.message("请告诉我要把哪台音箱设为默认播报音箱。")
+                    }
+                    let resolution = ExecutionPolicy.resolveAnnouncementSpeakers(
+                        targetQuery: rawSpeaker,
+                        in: effectiveHomeBindings,
+                        defaultEntityID: defaultAnnouncementSpeakerEntityID
+                    )
+                    if let err = resolution.error {
+                        throw Problem.message(err)
+                    }
+                    guard resolution.targets.count == 1, let chosen = resolution.targets.first else {
+                        throw Problem.message("请指定一台具体的音箱作为默认播报音箱。")
+                    }
+                    updateDefaultAnnouncementSpeaker(chosen.entity, defaults: defaults)
+                    return ("好的，已将「\(chosen.name)」设为默认播报音箱。", "set_announcement_speaker: \(chosen.name)")
                 }
             }()
 

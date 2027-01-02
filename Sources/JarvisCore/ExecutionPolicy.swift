@@ -69,6 +69,19 @@ public struct HomeResolvedStep: Equatable, Sendable {
     }
 }
 
+/// Outcome of the unified pre-execution safety and permission check for on-demand camera snapshot inspection.
+public enum CameraLookDecision: Equatable, Sendable {
+    case allow(CameraResolvedLook)
+    case deny(message: String)
+}
+
+/// Outcome of the unified pre-execution safety and permission check for HA `media_player` TTS announcements.
+public enum SpeakerAnnounceDecision: Equatable, Sendable {
+    case allow(risk: ExecutionRiskLevel, resolved: SpeakerResolvedAnnouncement)
+    case requireConfirmation(risk: ExecutionRiskLevel, prompt: String, resolved: SpeakerResolvedAnnouncement)
+    case deny(message: String)
+}
+
 /// Outcome of the unified pre-execution safety and permission check.
 public enum ExecutionDecision: Equatable, Sendable {
     case allow(risk: ExecutionRiskLevel, resolvedHome: [HomeResolvedStep])
@@ -170,6 +183,10 @@ public enum ExecutionPolicy {
         "不必开", "不必关", "不想开", "不想关",
         "先别打开", "先别关闭", "先别关掉",
         "先别开", "先别关", "先别调", "先别动",
+        "先别在", "先别通过", "不要通过",
+        "别播报", "不要播报", "不用播报", "先别播报",
+        "别广播", "不要广播", "不用广播", "先别广播",
+        "别喊", "不要喊", "不用喊", "先别喊",
         "算了", "「", "」", "“", "”", "\""
     ]
 
@@ -748,6 +765,24 @@ public enum ExecutionPolicy {
             }
         }
 
+        // 5b. Camera look & speaker announce (generic evaluate guardrail; dedicated `evaluateCameraLook` /
+        //     `evaluateSpeakerAnnounce` issue the compile-time approval tokens).
+        if steps.allSatisfy({ $0.action.isCameraLook }) {
+            guard steps.count == 1 else {
+                return .deny(message: "查看摄像头画面请一次说一台。")
+            }
+            return .allow(risk: .readOnly, resolvedHome: [])
+        }
+        if steps.allSatisfy({ $0.action.isSpeakerAnnounce }) {
+            if memberRole.isRestricted {
+                return .deny(message: FamilyRole.restrictedActionPrompt)
+            }
+            guard steps.count == 1 else {
+                return .deny(message: "音箱播报请一次说一条。")
+            }
+            return .allow(risk: .standardWrite, resolvedHome: [])
+        }
+
         // 6. Low-risk local media playback and system-audio controls.
         if steps.allSatisfy({ $0.action == .systemStatus }) {
             return .allow(risk: .readOnly, resolvedHome: [])
@@ -763,6 +798,215 @@ public enum ExecutionPolicy {
     /// `child` and `guest` roles are strictly prohibited from triggering Mac screenshots.
     public static func canCaptureMacScreen(memberRole: FamilyRole) -> Bool {
         !memberRole.isRestricted
+    }
+
+    /// Permission gate for on-demand camera snapshot inspection (`camera_look`):
+    /// - `owner` / `member`: allowed whenever `binding.canLook == true`.
+    /// - `child` / `guest`: denied on privacy zones (`privacyZone == true`) and fail-closed unless
+    ///   the owner explicitly enabled `allowRestrictedLook == true` on a public camera.
+    public static func canInspectCamera(memberRole: FamilyRole, binding: CameraBinding) -> Bool {
+        guard binding.canLook else { return false }
+        if !memberRole.isRestricted { return true }
+        return !binding.privacyZone && binding.allowRestrictedLook
+    }
+
+    private static let cameraLookSuppressionMarkers = [
+        "别看", "不要看", "不用看", "先别看", "别拍", "不要拍", "不用拍",
+        "算了", "取消", "他说", "她说", "刚才说", "刚说", "转述", "引用",
+        "如果", "假如", "要是", "万一", "「", "」", "“", "”", "\""
+    ]
+
+    public static func isCameraLookSuppressedByUtterance(_ raw: String) -> Bool {
+        let compact = raw.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return false }
+        return cameraLookSuppressionMarkers.contains(where: compact.contains)
+    }
+
+    /// Evaluates an on-demand camera look request and issues an internal `CameraResolvedLook` approval token.
+    public static func evaluateCameraLook(
+        cameraQuery: String,
+        question: String,
+        utterance: String,
+        bindings: [CameraBinding],
+        memberRole: FamilyRole = .owner
+    ) -> CameraLookDecision {
+        if isCameraLookSuppressedByUtterance(utterance) {
+            return .deny(message: "好的，那我先不看摄像头画面。")
+        }
+        guard !bindings.isEmpty else {
+            return .deny(message: "还没有配置家用摄像头，可以在 Mac 高级设置里添加摄像头网关与别名。")
+        }
+        guard let matched = CameraSettings.findBinding(cameraQuery, in: bindings) else {
+            let names = bindings.map(\.alias).joined(separator: "、")
+            let raw = cameraQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if raw.isEmpty {
+                return .deny(message: "家里有多台摄像头（\(names)），请告诉我要看哪一台。")
+            }
+            return .deny(message: "家里没找到「\(raw)」这台摄像头，目前可用的有：\(names)。")
+        }
+        guard matched.canLook else {
+            return .deny(message: "「\(matched.alias)」当前未开启按需看图功能。")
+        }
+        guard canInspectCamera(memberRole: memberRole, binding: matched) else {
+            return .deny(message: FamilyRole.restrictedActionPrompt)
+        }
+        let cleanQ = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveQ = cleanQ.isEmpty ? "请帮我看看摄像头画面里现在是什么情况。" : String(cleanQ.prefix(200))
+        return .allow(CameraResolvedLook(
+            binding: matched,
+            question: effectiveQ,
+            rawUtterance: utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        ))
+    }
+
+    private static let broadcastSpeakerPhrases: Set<String> = [
+        "all", "全屋", "全屋音箱", "全屋喇叭", "所有音箱", "全部音箱", "家里所有音箱", "家里全部音箱", "全屋广播", "广播"
+    ]
+
+    /// Resolves one or more `media_player.*` announcement targets strictly against the active Home Assistant pool.
+    public static func resolveAnnouncementSpeakers(
+        targetQuery: String,
+        in bindings: [HomeBinding],
+        defaultEntityID: String = ""
+    ) -> (targets: [HomeBinding], isBroadcast: Bool, error: String?) {
+        let speakers = bindings.filter(\.isMediaPlayer)
+        guard !speakers.isEmpty else {
+            return ([], false, "家里还没有可用的播报音箱，请先连接 Home Assistant 并同步音箱设备。")
+        }
+
+        let cleaned = targetQuery
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "「", with: "")
+            .replacingOccurrences(of: "」", with: "")
+        let compact = cleaned.filter { !$0.isWhitespace }
+        let lower = compact.lowercased()
+
+        if compact.isEmpty || ["默认", "默认音箱", "音箱", "喇叭", "default"].contains(lower) {
+            let cleanDefault = defaultEntityID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanDefault.isEmpty, let def = speakers.first(where: { $0.entity == cleanDefault }) {
+                return ([def], false, nil)
+            }
+            if speakers.count == 1, let only = speakers.first {
+                return ([only], false, nil)
+            }
+            let names = speakers.map(\.name).joined(separator: "、")
+            return ([], false, "家里有多台音箱（\(names)），请告诉我要在哪台播报，或在设置中指定默认播报音箱。")
+        }
+
+        if broadcastSpeakerPhrases.contains(lower) {
+            return (speakers, speakers.count >= 2, nil)
+        }
+
+        if let exact = speakers.first(where: { $0.name == cleaned || $0.name.filter { !$0.isWhitespace } == compact }) {
+            return ([exact], false, nil)
+        }
+        let withoutDe = compact.replacingOccurrences(of: "的", with: "")
+        let withoutDeMatches = speakers.filter { $0.name.filter { !$0.isWhitespace } == withoutDe }
+        if withoutDeMatches.count == 1 {
+            return ([withoutDeMatches[0]], false, nil)
+        }
+
+        var stem = withoutDe
+        for suffix in ["音箱", "音响", "喇叭", "播放器", "homepod"] where stem.lowercased().hasSuffix(suffix) && stem.count > suffix.count {
+            stem.removeLast(suffix.count)
+            break
+        }
+        if !stem.isEmpty {
+            let prefixMatches = speakers.filter {
+                let n = $0.name.filter { !$0.isWhitespace }.lowercased()
+                return n == stem.lowercased() || n.hasPrefix(stem.lowercased()) || n.contains(stem.lowercased())
+            }
+            if prefixMatches.count == 1 {
+                return ([prefixMatches[0]], false, nil)
+            }
+        }
+
+        let names = speakers.map(\.name).joined(separator: "、")
+        return ([], false, "家里没找到「\(cleaned)」这台播报音箱，目前可用的有：\(names)。")
+    }
+
+    /// Evaluates an HA `media_player` TTS announcement request and issues an internal `SpeakerResolvedAnnouncement` token.
+    /// Enforces role guardrails (`child`/`guest` hard-denied), utterance negation suppression, 80-char hard cap,
+    /// strict `media_player.*` target whitelist, and confirmation escalation for quiet hours / multi-speaker broadcast.
+    public static func evaluateSpeakerAnnounce(
+        message rawMessage: String,
+        targetQuery: String = "",
+        utterance: String = "",
+        bindings: [HomeBinding],
+        discoveredBindings: [HomeBinding] = [],
+        restrictToBoundTargets: Bool = false,
+        defaultSpeakerEntityID: String = "",
+        confirmationMode: ExecutionConfirmationMode = .defaultMode,
+        quietHours: QuietHours = .default,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        memberRole: FamilyRole = .owner
+    ) -> SpeakerAnnounceDecision {
+        if memberRole.isRestricted {
+            return .deny(message: FamilyRole.restrictedActionPrompt)
+        }
+        if !utterance.isEmpty, isWriteSuppressedByUtterance(utterance) {
+            return .deny(message: "好的，这次先不通过音箱播报。")
+        }
+
+        let strippedScalars = rawMessage.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        let cleanMessage = String(String.UnicodeScalarView(strippedScalars))
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !cleanMessage.isEmpty else {
+            return .deny(message: "请告诉我要播报什么内容。")
+        }
+        guard cleanMessage.count <= SpeakerAnnouncementSettings.maxMessageLength else {
+            return .deny(message: "单次音箱播报最多支持 \(SpeakerAnnouncementSettings.maxMessageLength) 个字，麻烦精简一下再说。")
+        }
+
+        let allowedPool = effectiveBindings(
+            bound: bindings,
+            discovered: discoveredBindings,
+            restrictToBoundTargets: restrictToBoundTargets
+        )
+        let resolution = resolveAnnouncementSpeakers(
+            targetQuery: targetQuery,
+            in: allowedPool,
+            defaultEntityID: defaultSpeakerEntityID
+        )
+        if let error = resolution.error {
+            return .deny(message: error)
+        }
+
+        let isQuiet = quietHours.isQuiet(at: now, calendar: calendar)
+        let isBroadcast = resolution.isBroadcast
+        let resolved = SpeakerResolvedAnnouncement(
+            targets: resolution.targets,
+            message: cleanMessage,
+            isBroadcast: isBroadcast,
+            isQuietHours: isQuiet
+        )
+
+        let escalated = isQuiet || isBroadcast
+        let needsConfirmation = escalated || confirmationMode == .strict
+        if needsConfirmation {
+            let preview = cleanMessage.count > 24 ? String(cleanMessage.prefix(24)) + "…" : cleanMessage
+            let reasonPrefix: String
+            if isQuiet && isBroadcast {
+                reasonPrefix = "现在是夜间静默时段，且会向全屋 \(resolved.targets.count) 台音箱（\(resolved.targetNamesSummary)）广播"
+            } else if isQuiet {
+                reasonPrefix = "现在是夜间静默时段，这会在「\(resolved.targetNamesSummary)」播报"
+            } else if isBroadcast {
+                reasonPrefix = "这会同时向 \(resolved.targets.count) 台音箱（\(resolved.targetNamesSummary)）广播"
+            } else {
+                reasonPrefix = "这会在「\(resolved.targetNamesSummary)」播报"
+            }
+            let prompt = "\(reasonPrefix)「\(preview)」，确认播报吗？"
+            return .requireConfirmation(
+                risk: escalated ? .highRiskWrite : .standardWrite,
+                prompt: prompt,
+                resolved: resolved
+            )
+        }
+
+        return .allow(risk: .standardWrite, resolved: resolved)
     }
 
     /// Generates a concise, natural Mandarin confirmation prompt for pending home writes.

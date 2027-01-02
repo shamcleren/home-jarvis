@@ -118,6 +118,8 @@ public enum AssistantConfigAction: String, CaseIterable, Codable, Sendable {
     case setPolicy = "set_policy"
     case setVoice = "set_voice"
     case saveRoutine = "save_routine"
+    case manageCamera = "manage_camera"
+    case setAnnouncementSpeaker = "set_announcement_speaker"
 
     public var label: String {
         switch self {
@@ -128,6 +130,8 @@ public enum AssistantConfigAction: String, CaseIterable, Codable, Sendable {
         case .setPolicy: "修改运行与安全策略"
         case .setVoice: "调整语音与音色"
         case .saveRoutine: "保存复合情景"
+        case .manageCamera: "管理摄像头隐私区"
+        case .setAnnouncementSpeaker: "切换默认播报音箱"
         }
     }
 
@@ -138,7 +142,7 @@ public enum AssistantConfigAction: String, CaseIterable, Codable, Sendable {
 
     /// True when only the household owner (`FamilyRole.owner`) may perform this configuration action.
     public var requiresOwnerRole: Bool {
-        self == .setPolicy || self == .manageMember
+        self == .setPolicy || self == .manageMember || self == .manageCamera || self == .setAnnouncementSpeaker
     }
 }
 
@@ -192,6 +196,11 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
     public let routineActions: [AssistantConfigRoutineAction]?
     public let description: String?
 
+    // manage_camera / set_announcement_speaker
+    public let cameraName: String?
+    public let privacyZone: Bool?
+    public let speakerName: String?
+
     public init(
         action: AssistantConfigAction,
         userTitle: String? = nil,
@@ -216,7 +225,10 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         routineName: String? = nil,
         triggers: [String]? = nil,
         routineActions: [AssistantConfigRoutineAction]? = nil,
-        description: String? = nil
+        description: String? = nil,
+        cameraName: String? = nil,
+        privacyZone: Bool? = nil,
+        speakerName: String? = nil
     ) {
         self.action = action
         self.userTitle = userTitle
@@ -242,6 +254,9 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         self.triggers = triggers
         self.routineActions = routineActions
         self.description = description
+        self.cameraName = cameraName
+        self.privacyZone = privacyZone
+        self.speakerName = speakerName
     }
 
     public func encodedText() throws -> String {
@@ -442,6 +457,8 @@ public struct AssistantConfigSummary: Equatable, Sendable {
     public let roomAliasCount: Int
     public let routineCount: Int
     public let memberLabel: String
+    public let cameraCount: Int
+    public let defaultSpeakerName: String?
 
     public init(
         dataPolicy: DataPolicy,
@@ -456,7 +473,9 @@ public struct AssistantConfigSummary: Equatable, Sendable {
         wakeWords: [String],
         roomAliasCount: Int,
         routineCount: Int,
-        memberLabel: String
+        memberLabel: String,
+        cameraCount: Int = 0,
+        defaultSpeakerName: String? = nil
     ) {
         self.dataPolicy = dataPolicy
         self.allowLAN = allowLAN
@@ -471,6 +490,9 @@ public struct AssistantConfigSummary: Equatable, Sendable {
         self.roomAliasCount = roomAliasCount
         self.routineCount = routineCount
         self.memberLabel = memberLabel
+        self.cameraCount = max(0, cameraCount)
+        let cleanSpeaker = defaultSpeakerName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.defaultSpeakerName = (cleanSpeaker?.isEmpty == false) ? cleanSpeaker : nil
     }
 
     public func formattedSummary() -> String {
@@ -512,6 +534,12 @@ public struct AssistantConfigSummary: Equatable, Sendable {
             "房间归属 \(roomAliasCount) 组 · 情景 \(routineCount) 个",
             "当前身份：\(memberLabel)"
         ]
+        if cameraCount > 0 || defaultSpeakerName != nil {
+            var ext = [String]()
+            if cameraCount > 0 { ext.append("摄像头 \(cameraCount) 台") }
+            if let speaker = defaultSpeakerName { ext.append("默认播报音箱「\(speaker)」") }
+            parts.append(ext.joined(separator: "；"))
+        }
         parts = parts.map { Self.redactSensitive($0) }
         return parts.joined(separator: "；") + "。"
     }
@@ -522,7 +550,8 @@ public struct AssistantConfigSummary: Equatable, Sendable {
             #"sk-[A-Za-z0-9_\-]{8,}"#,
             #"AIza[0-9A-Za-z_\-]{12,}"#,
             #"(?i)bearer\s+[A-Za-z0-9._\-]{8,}"#,
-            #"(?i)(api[_-]?key|token|secret)\s*[:=]\s*\S+"#
+            #"(?i)(?:https?|rtsp|rtsps)://\S+"#,
+            #"(?i)(api[_-]?key|token|secret|password)\s*[:=]\s*\S+"#
         ]
         var output = text
         for pattern in patterns {
@@ -686,6 +715,51 @@ public enum ConversationalConfigParser {
                 assistantName: assistantName,
                 style: style?.rawValue
             )
+        }
+
+        // 6.5. Camera privacy-zone toggle ("把客厅摄像头设为隐私区" / "取消客厅摄像头隐私区")
+        if compact.contains("隐私区") && (compact.contains("摄像头") || compact.contains("摄像机")) {
+            let disablePrivacy = compact.contains("取消") || compact.contains("关闭") || compact.contains("移除") || compact.contains("不是")
+            var target = compact
+            for prefix in ["请把", "帮我把", "把", "取消", "关闭", "设置", "设为"] where target.hasPrefix(prefix) {
+                target = String(target.dropFirst(prefix.count))
+            }
+            for cut in ["设为隐私区", "设置为隐私区", "改成隐私区", "改为隐私区", "的隐私区", "隐私区"] {
+                if let range = target.range(of: cut) {
+                    target = String(target[..<range.lowerBound])
+                    break
+                }
+            }
+            let cleanCam = cleanQuotes(target)
+            if !cleanCam.isEmpty {
+                return AssistantConfigPayload(
+                    action: .manageCamera,
+                    cameraName: cleanCam,
+                    privacyZone: !disablePrivacy
+                )
+            }
+        }
+
+        // 6.6. Default announcement speaker ("默认播报音箱设为客厅音箱" / "把客厅音箱设为默认播报音箱")
+        if compact.contains("播报音箱") || compact.contains("默认音箱") || compact.contains("广播音箱") {
+            if let after = extractAfterMarkers(compact, markers: [
+                "默认播报音箱设为", "默认播报音箱改为", "默认播报音箱改成", "默认播报音箱换成",
+                "播报音箱设为", "播报音箱改为", "播报音箱改成", "播报音箱换成",
+                "默认音箱设为", "默认音箱改为", "默认音箱改成", "默认音箱换成"
+            ]) {
+                let cleanSpeaker = cleanQuotes(after)
+                if !cleanSpeaker.isEmpty && cleanSpeaker.count <= 32 {
+                    return AssistantConfigPayload(action: .setAnnouncementSpeaker, speakerName: cleanSpeaker)
+                }
+            }
+            if compact.hasPrefix("把"),
+               let range = compact.range(of: "设为默认") ?? compact.range(of: "改为默认") ?? compact.range(of: "设为播报") {
+                let rawSpeaker = String(compact[compact.index(after: compact.startIndex)..<range.lowerBound])
+                let cleanSpeaker = cleanQuotes(rawSpeaker)
+                if !cleanSpeaker.isEmpty && cleanSpeaker.count <= 32 {
+                    return AssistantConfigPayload(action: .setAnnouncementSpeaker, speakerName: cleanSpeaker)
+                }
+            }
         }
 
         // 7. Room alias binding ("把XX归到YY灯" / "把XX算作YY灯" / "把XX移出YY灯")

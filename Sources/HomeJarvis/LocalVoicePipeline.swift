@@ -1413,6 +1413,54 @@ final class LocalVoicePipeline {
         return (tts, cacheNamespace(for: tts))
     }
 
+    /// Synthesizes a complete 24 kHz mono Int16 PCM buffer for Home Assistant `media_player` announcements,
+    /// reusing Kokoro / configured local TTS (under live `DataPolicy`) with LRU cache reuse and automatic
+    /// offline fallback to Apple system TTS if the local TTS daemon is unreachable.
+    func synthesizeAnnouncementPCM24k(_ text: String, controller: Controller) async throws -> Data {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw Problem.message("播报内容不能为空")
+        }
+        let maxBytes = 4 * 1024 * 1024
+        let primary = try resolveAndValidateTTS(controller: controller)
+        let namespace = cacheNamespace(for: primary)
+        if let cached = ttsCache.get(namespace: namespace, text: trimmed) {
+            return cached
+        }
+
+        func collect(from provider: any LocalTTSProvider) async throws -> Data {
+            var pcm = Data()
+            for try await chunk in provider.synthesize(trimmed) {
+                try Task.checkCancellation()
+                guard !chunk.isEmpty else { continue }
+                guard pcm.count + chunk.count <= maxBytes else {
+                    throw Problem.message("播报音频过长，已中止合成")
+                }
+                pcm.append(chunk)
+            }
+            guard pcm.count >= 2 else {
+                throw Problem.message("未能合成有效的播报语音")
+            }
+            return pcm
+        }
+
+        do {
+            let pcm = try await collect(from: primary)
+            if ttsCache.canCache(text: trimmed) {
+                ttsCache.set(namespace: namespace, text: trimmed, pcm24k: pcm)
+            }
+            return pcm
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // If external local TTS daemon is down (after passing DataPolicy), gracefully fall back to offline Apple TTS.
+            if ttsMode == .externalOpenAICompatible {
+                return try await collect(from: appleTTS)
+            }
+            throw error
+        }
+    }
+
     private func resolveAndValidateTTS(controller: Controller) throws -> any LocalTTSProvider {
         switch ttsMode {
         case .externalOpenAICompatible:
