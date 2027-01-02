@@ -96,8 +96,9 @@ public struct VisionResult: Equatable, Sendable {
     public let snapshotJPEG: Data?
     public let snapshotWidth: Int?
     public let snapshotHeight: Int?
-    /// True when opted-in family member text traits were injected into a LOCAL vision model prompt.
-    /// Always `false` for cloud vision and for `child`/`guest` callers.
+    /// True when opted-in family member text traits were injected into the active vision model prompt
+    /// (local vision under any policy, or cloud vision strictly when `policy.allowsCloudModels && cloudVisionEnabled`).
+    /// Always `false` for `child`/`guest` callers, non-opted-in members, and cloud calls in `.local` policy.
     public let usedMemberVisualReference: Bool
 
     public init(
@@ -475,7 +476,9 @@ public struct VisionRouter: Sendable {
         captureLatencyMs: Int? = nil,
         maxImageBytes: Int = VisionRouter.maxImageBytes,
         localVisionSystemPrompt: String? = nil,
-        usedMemberVisualReferenceOnLocal: Bool = false
+        usedMemberVisualReferenceOnLocal: Bool = false,
+        cloudVisionQuestionOverride: String? = nil,
+        usedMemberVisualReferenceOnCloud: Bool = false
     ) async throws -> VisionResult {
         let started = ContinuousClock.now
         let cleanQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -583,14 +586,25 @@ public struct VisionRouter: Sendable {
             guard policy.allowsCloudModels else {
                 throw Problem.message("当前为本地数据策略（Local），严禁向公网视觉服务发送图片。")
             }
-            // Member visual traits are NEVER sent to cloud models; always pass clean `effectiveQuestion`.
+            // Strictly layer cloud member visual traits by DataPolicy + cloudVisionEnabled:
+            // never injected under `.local`, never for restricted roles or non-opted-in members.
+            let cloudPrompt: String
+            let actuallyUsedMemberRef: Bool
+            if policy.allowsCloudModels, cloudVisionEnabled,
+               let cloudVisionQuestionOverride, !cloudVisionQuestionOverride.isEmpty {
+                cloudPrompt = cloudVisionQuestionOverride
+                actuallyUsedMemberRef = usedMemberVisualReferenceOnCloud
+            } else {
+                cloudPrompt = effectiveQuestion
+                actuallyUsedMemberRef = false
+            }
             let answer: String
             let label: String
             if let override = cloudVisionOverride {
-                answer = try await override(effectiveQuestion, jpeg)
+                answer = try await override(cloudPrompt, jpeg)
                 label = cloudBrain.map { "云端视觉 · \($0.visualModel.label)" } ?? "云端视觉"
             } else if let cloudBrain {
-                answer = try await cloudBrain.inspect(effectiveQuestion, jpeg: jpeg)
+                answer = try await cloudBrain.inspect(cloudPrompt, jpeg: jpeg)
                 label = "云端视觉 · \(cloudBrain.visualModel.label)"
             } else {
                 throw Problem.message("尚未配置云端视觉模型。")
@@ -600,7 +614,7 @@ public struct VisionRouter: Sendable {
                 route: .cloud,
                 outbound: .cloud,
                 provider: label,
-                usedMemberVisualReference: false
+                usedMemberVisualReference: actuallyUsedMemberRef
             )
         }
 
@@ -925,10 +939,15 @@ public struct VisionRouter: Sendable {
         }
 
         // 4. Analyze via unified DataPolicy-gated VisionRouter (zero base64 in audit log).
-        // Member visual recognition traits are injected ONLY when:
-        //   (a) caller role is `.owner` or `.member` (`child`/`guest` NEVER inject),
-        //   (b) at least one member has `visualRecognitionOptIn == true` and non-empty `visualTraits`,
-        //   (c) the vision request executes on a truly local loopback/LAN endpoint (NEVER leaked to cloud!).
+        // Member visual recognition traits are strictly layered by role, explicit opt-in, and DataPolicy:
+        //   (a) caller role MUST be `.owner` or `.member` (`child`/`guest` NEVER inject on local OR cloud),
+        //   (b) only members with `visualRecognitionOptIn == true` and non-empty `visualTraits` are included
+        //       (minimal sanitized callout + pure text traits only, zero face photos/biometrics/account info),
+        //   (c) when `policy == .local` or local vision hits first, traits stay strictly on local loopback/LAN
+        //       vision (`qwen3-vl`) with 0 cloud calls;
+        //   (d) when `policy.allowsCloudModels` (`.hybrid` / `.realtime`) && `cloudVisionEnabled == true`
+        //       and cloud vision (`gpt-6.1-terra` etc.) handles the frame, the same minimal sanitized text table
+        //       + hard anti-misidentification guardrails are injected into the cloud vision prompt.
         let normalizedQuestion = SpokenChineseNormalizer.normalize(approved.question)
         let visionPrompt = Self.buildCameraVisionPrompt(
             question: normalizedQuestion,
@@ -940,6 +959,15 @@ public struct VisionRouter: Sendable {
         let localSystemPrompt: String? = memberVisualTable.map {
             Self.buildCameraMemberRecognitionSystemPrompt(memberVisualTable: $0)
         }
+        let cloudMemberPrompt: String? = (policy.allowsCloudModels && cloudVisionEnabled)
+            ? memberVisualTable.map {
+                Self.buildCameraVisionPrompt(
+                    question: normalizedQuestion,
+                    sendPhoto: approved.sendPhoto,
+                    memberVisualTable: $0
+                )
+            }
+            : nil
         let analyzed = try await analyze(
             question: visionPrompt,
             jpeg: snapshot.jpegData,
@@ -955,7 +983,9 @@ public struct VisionRouter: Sendable {
             auditStore: auditStore,
             captureLatencyMs: snapshot.latencyMs,
             localVisionSystemPrompt: localSystemPrompt,
-            usedMemberVisualReferenceOnLocal: localSystemPrompt != nil
+            usedMemberVisualReferenceOnLocal: localSystemPrompt != nil,
+            cloudVisionQuestionOverride: cloudMemberPrompt,
+            usedMemberVisualReferenceOnCloud: cloudMemberPrompt != nil
         )
         let sanitizedAnswer = Self.sanitizeCameraVisionAnswer(analyzed.answer, sendPhoto: approved.sendPhoto)
         return VisionResult(

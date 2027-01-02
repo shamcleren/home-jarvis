@@ -881,32 +881,137 @@ struct CameraPTZAndMemberVisionTests {
             #expect(!localSystemBox.get().contains("爸爸"))
         }
 
-        // 6c. Hybrid mode routing to CLOUD vision -> member visual traits MUST NEVER leak to cloud!
-        let cloudPromptBox = LockedBox<String>("")
-        let cloudRouter = VisionRouter(
-            cloudVisionOverride: { question, _ in
-                cloudPromptBox.set(question)
-                return "客厅里有一位穿着深色衣服的人。"
-            }
-        )
-        let cloudOnlySettings = LocalVisionSettings(enabled: false, address: "", model: "", preferLocal: false)
-        let cloudRes = try await cloudRouter.inspectCamera(
+        // 6c. Hybrid mode with preferLocal == true & local configured -> stays on local qwen3-vl, 0 cloud calls!
+        cloudCalledBox.set(false)
+        localSystemBox.set("")
+        let hybridLocalRes = try await router.inspectCamera(
             ownerToken,
             memberName: "张伟",
             memberRole: .owner,
             memberProfiles: profiles,
             policy: .hybrid,
+            localSettings: localSettings,
+            cloudVisionEnabled: true,
+            auditSource: .iphone,
+            auditStore: auditStore,
+            snapshotCapture: { _ in CameraSnapshotResult(jpegData: jpeg, width: 320, height: 180, sourceLabel: "go2rtc", latencyMs: 12) }
+        )
+        #expect(!cloudCalledBox.get())
+        #expect(hybridLocalRes.route == .localLLM)
+        #expect(hybridLocalRes.usedMemberVisualReference)
+        #expect(localSystemBox.get().contains("戴黑框眼镜"))
+
+        // 6d. Cloud-allowed policy (.hybrid / .realtime) + cloudVisionEnabled == true routing to cloud vision (e.g. gpt-6.1-terra):
+        //     - owner & member receive opted-in sanitized text traits + hard anti-misidentification guardrails;
+        //     - opted-out member traits remain strictly excluded;
+        //     - child & guest NEVER get member visual traits injected even on cloud vision!
+        let cloudPromptBox = LockedBox<String>("")
+        let cloudRouter = VisionRouter(
+            cloudVisionOverride: { question, _ in
+                cloudPromptBox.set(question)
+                return "客厅沙发旁有一人，看起来可能是爸爸。"
+            }
+        )
+        let cloudOnlySettings = LocalVisionSettings(enabled: false, address: "", model: "", preferLocal: false)
+        for policy in [DataPolicy.hybrid, .realtime] {
+            cloudPromptBox.set("")
+            let cloudRes = try await cloudRouter.inspectCamera(
+                ownerToken,
+                memberName: "张伟",
+                memberRole: .owner,
+                memberProfiles: profiles,
+                policy: policy,
+                localSettings: cloudOnlySettings,
+                cloudVisionEnabled: true,
+                auditSource: .iphone,
+                auditStore: auditStore,
+                snapshotCapture: { _ in CameraSnapshotResult(jpegData: jpeg, width: 320, height: 180, sourceLabel: "go2rtc", latencyMs: 15) }
+            )
+            #expect(cloudRes.route == .cloud)
+            #expect(cloudRes.usedMemberVisualReference)
+            let cloudPrompt = cloudPromptBox.get()
+            #expect(cloudPrompt.contains("戴黑框眼镜"))
+            #expect(cloudPrompt.contains("爸爸"))
+            #expect(!cloudPrompt.contains("白色毛衣")) // opted-out member MUST NOT be sent to cloud!
+            #expect(cloudPrompt.contains("看起来可能是"))
+            #expect(cloudPrompt.contains("背影"))
+            #expect(cloudPrompt.contains("严禁猜测"))
+            #expect(cloudPrompt.contains("严禁捏造"))
+
+            let latestCloudAudit = try #require(await auditStore.list(limit: 1).first)
+            #expect(latestCloudAudit.summary.contains("已启用成员视觉特征参考"))
+            #expect(!latestCloudAudit.summary.contains("戴黑框眼镜"))
+        }
+
+        // Adult `.member` also gets opted-in member traits on cloud vision
+        cloudPromptBox.set("")
+        let cloudMemberRes = try await cloudRouter.inspectCamera(
+            memberToken,
+            memberName: "李静",
+            memberRole: .member,
+            memberProfiles: profiles,
+            policy: .realtime,
             localSettings: cloudOnlySettings,
             cloudVisionEnabled: true,
             auditSource: .iphone,
             auditStore: auditStore,
-            snapshotCapture: { _ in CameraSnapshotResult(jpegData: jpeg, width: 320, height: 180, sourceLabel: "go2rtc", latencyMs: 15) }
+            snapshotCapture: { _ in CameraSnapshotResult(jpegData: jpeg, width: 320, height: 180, sourceLabel: "go2rtc", latencyMs: 14) }
         )
-        #expect(cloudRes.route == .cloud)
-        #expect(!cloudRes.usedMemberVisualReference)
-        #expect(!cloudPromptBox.get().contains("戴黑框眼镜"))
-        #expect(!cloudPromptBox.get().contains("爸爸"))
-        #expect(!cloudPromptBox.get().contains("张伟"))
+        #expect(cloudMemberRes.route == .cloud)
+        #expect(cloudMemberRes.usedMemberVisualReference)
+        #expect(cloudPromptBox.get().contains("戴黑框眼镜"))
+        #expect(!cloudPromptBox.get().contains("白色毛衣"))
+
+        // Restricted roles (`child` / `guest`) NEVER inject member visual traits on cloud vision either!
+        for role in [FamilyRole.child, .guest] {
+            cloudPromptBox.set("")
+            let restrictedLook = ExecutionPolicy.evaluateCameraLook(
+                cameraQuery: "客厅摄像头",
+                question: "看看客厅有什么",
+                utterance: "看看客厅有什么",
+                bindings: [binding],
+                memberRole: role
+            )
+            guard case .allow(let restrictedToken) = restrictedLook else {
+                Issue.record("Public camera with allowRestrictedLook allows child/guest look")
+                return
+            }
+            let res = try await cloudRouter.inspectCamera(
+                restrictedToken,
+                memberName: role.shortLabel,
+                memberRole: role,
+                memberProfiles: profiles,
+                policy: .realtime,
+                localSettings: cloudOnlySettings,
+                cloudVisionEnabled: true,
+                auditSource: .iphone,
+                auditStore: auditStore,
+                snapshotCapture: { _ in CameraSnapshotResult(jpegData: jpeg, width: 320, height: 180, sourceLabel: "go2rtc", latencyMs: 12) }
+            )
+            #expect(res.route == .cloud)
+            #expect(!res.usedMemberVisualReference)
+            #expect(!cloudPromptBox.get().contains("戴黑框眼镜"))
+            #expect(!cloudPromptBox.get().contains("爸爸"))
+            #expect(!cloudPromptBox.get().contains("白色毛衣"))
+        }
+
+        // Non-opted-in profile list on cloud vision -> 0 member traits injected even for owner
+        cloudPromptBox.set("")
+        let noOptInRes = try await cloudRouter.inspectCamera(
+            ownerToken,
+            memberName: "张伟",
+            memberRole: .owner,
+            memberProfiles: [optedOutMember],
+            policy: .realtime,
+            localSettings: cloudOnlySettings,
+            cloudVisionEnabled: true,
+            auditSource: .iphone,
+            auditStore: auditStore,
+            snapshotCapture: { _ in CameraSnapshotResult(jpegData: jpeg, width: 320, height: 180, sourceLabel: "go2rtc", latencyMs: 11) }
+        )
+        #expect(noOptInRes.route == .cloud)
+        #expect(!noOptInRes.usedMemberVisualReference)
+        #expect(!cloudPromptBox.get().contains("白色毛衣"))
     }
 
     // MARK: - 7. Three-Entry Parity (CompatibleBrain / Controller / RealtimeHub) + Audit Persistence
