@@ -257,7 +257,7 @@ struct HomePanel: View {
 
             DisclosureGroup("高级绑定与网络", isExpanded: $showAdvanced) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("别名=实体ID（每行一项，如 客厅灯=light.living）")
+                    Text("别名=实体ID（每行一项，支持 light/switch/climate/cover/fan/sensor/media_player/lock/alarm_control_panel/scene，如 客厅空调=climate.living）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     TextEditor(text: $lines)
@@ -357,7 +357,7 @@ struct CatalogPanel: View {
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
             HStack {
-                Text("米家设备").font(.title2.bold())
+                Text("家居设备清单").font(.title2.bold())
                 Spacer()
                 Button("立即同步") { Task { await controller.refreshCatalog() } }
                     .disabled(controller.catalogSyncing || controller.busy || controller.pending != nil)
@@ -398,7 +398,7 @@ struct CatalogPanel: View {
                     }
                 }.disabled(controller.busy || controller.pending != nil)
             }
-            Text("每 5 分钟同步一次。清单保留在 Mac，语音控制只使用照明、墙壁开关和手动绑定的别名。").font(.caption)
+            Text("每 5 分钟同步一次，自动覆盖米家、Aqara、HomeKit、Zigbee2MQTT、Matter、Hue 等平台（灯光、开关、空调、窗帘、风扇、只读传感器、媒体播放器；门锁与安防写操作始终强制二次确认）。").font(.caption)
             HStack { Spacer(); Button("完成") { dismiss() } }
         }.padding(20).frame(width:520,height:500)
     }

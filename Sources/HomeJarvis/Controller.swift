@@ -16,8 +16,13 @@ final class Controller {
     private var activeTurn:UUID?
 
     func toggleTalk() async {
-        if talk.enabled { talk.stop(); return }
+        if talk.enabled {
+            talk.stop()
+            wakeWordListener.resumeAfterExclusiveMic(reason: "免按键")
+            return
+        }
         guard !busy, pending == nil, !microphone.preparing else { return }
+        wakeWordListener.pauseForExclusiveMic(reason: "免按键")
         await talk.start { [weak self] event in
             guard let self else { return }
             switch event {
@@ -42,6 +47,9 @@ final class Controller {
             case .interrupt(let id): if activeTurn == id { interrupt(keepListening:true) }
             }
         }
+        if !talk.enabled {
+            wakeWordListener.resumeAfterExclusiveMic(reason: "免按键")
+        }
     }
     var welcomeVisible = false
     private(set) var history = Timeline()
@@ -51,6 +59,17 @@ final class Controller {
     @ObservationIgnored var onClick: ((CGPoint) -> Void)?
 
     @ObservationIgnored lazy var realtimeHub = RealtimeHub(controller: self)
+    @ObservationIgnored lazy var wakeWordListener = MacWakeWordListener(controller: self)
+    @ObservationIgnored lazy var macSpeech: MacSpeech = {
+        let speech = MacSpeech()
+        speech.localTTSResolver = { [weak self] in
+            guard let self else { return nil }
+            return self.realtimeHub.localVoicePipeline.validatedExternalTTSProvider(controller: self)
+        }
+        speech.ttsCache = self.realtimeHub.localVoicePipeline.ttsCache
+        speech.wakeWordEngine = self.wakeWordEngine
+        return speech
+    }()
     @ObservationIgnored let memoryStore: MemoryStore
     @ObservationIgnored let macControl: MacControlService
     @ObservationIgnored let librarySearchEngine: LibrarySearchEngine
@@ -113,7 +132,17 @@ final class Controller {
         wakeWordConfig = next
         next.save(to: defaults ?? userDefaults ?? .standard)
         wakeWordEngine.updateConfig(next)
+        wakeWordListener.syncWithConfig()
         configRevision &+= 1
+    }
+
+    /// Speaks a reply on the Mac using high-quality local TTS (when configured & allowed by `DataPolicy`)
+    /// with seamless fallback to Apple system speech, syncing `wakeWordEngine.setPlaybackActive`.
+    func speakMacReply(_ text: String, respectTTSToggle: Bool = true) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if respectTTSToggle && !defaultsStore.bool(forKey: "jarvis.tts") { return }
+        macSpeech.speak(trimmed)
     }
 
     func updateRoomAliases(_ next: [String: [String]], defaults: UserDefaults? = nil) {
@@ -2544,7 +2573,7 @@ final class Controller {
                                     }
                                 } else {
                                     for bound in expanded where seenTargets.insert(bound.name).inserted {
-                                        normalizedSteps.append(ToolCall(step.action, value: step.value, text: bound.name))
+                                        normalizedSteps.append(ToolCall(step.action, value: step.value, text: bound.name, scope: step.scope))
                                     }
                                 }
                             }
@@ -2614,6 +2643,24 @@ final class Controller {
                     let currentMember = activeMember?.memoryMemberKey ?? (memberName.isEmpty ? nil : memberName)
                     let memoryContext = shortcut ? "" : await memoryStore.promptContext(member: currentMember, maxItems: 10, maxChars: 600)
                     lastTurnRoute = .cloud
+                    // Hybrid SSE streaming fast path: for pure conversational Q&A when a voice pipeline
+                    // supplied `onAssistantDelta`, stream cloud text chunks directly into LocalTTS clause buffer;
+                    // any tool-capable utterance or streaming error seamlessly falls back to `planText(...)`.
+                    if let onAssistantDelta, !shortcut,
+                       CloudBrain.isLikelyPureConversational(sentence, bindings: activeBindings) {
+                        if let streamed = try? await brain.streamConversationalReply(
+                            sentence,
+                            context: previous,
+                            state: state,
+                            persona: persona,
+                            memoryContext: memoryContext,
+                            onDelta: onAssistantDelta
+                        ), !streamed.isEmpty {
+                            guard generation == session else { return Feedback("已停止", warning: true) }
+                            remember(sentence + " → " + streamed, channel: channel)
+                            return reply(streamed)
+                        }
+                    }
                     let proposal = try await planText(using: brain, text: targets?.current ?? sentence,
                                                       context: previous, state: state,
                                                       mediaOnly: shortcut, fixtures: targets?.allowedNames,

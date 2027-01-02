@@ -28,7 +28,7 @@ import JarvisLink
     #expect(try items[0].describe(.init(.homeBrightness,value:35,text:"客厅灯")).contains("35%"))
     #expect(throws:Problem.self) { try items[1].describe(.init(.homeOff,text:"观影模式")) }
     #expect(throws:Problem.self) { try items[0].describe(.init(.homeOff,text:"卧室灯")) }
-    for line in ["客厅灯=lock.front","客厅灯=light.a/../","灯=light.a\n灯=light.b","灯=light.","场景=iphone."] {
+    for line in ["客厅灯=script.front","客厅灯=light.a/../","灯=light.a\n灯=light.b","灯=light.","场景=iphone."] {
         #expect(throws:Problem.self) { try HomeBinding.parse(line) }
     }
     for address in ["http://example.org","https://owner@host","https://host/?token=demo","https://host/api"] {

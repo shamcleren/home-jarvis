@@ -29,13 +29,29 @@ public enum CloudModel: String, CaseIterable, Sendable {
             "https://generativelanguage.googleapis.com/v1beta/models/\(rawValue):generateContent" :
             "https://api.openai.com/v1/responses")!
     }
+    var streamEndpoint: URL {
+        URL(string: isGoogle ?
+            "https://generativelanguage.googleapis.com/v1beta/models/\(rawValue):streamGenerateContent?alt=sse" :
+            "https://api.openai.com/v1/responses")!
+    }
 }
 
 public enum Tool: String, Codable, CaseIterable, Sendable {
     case play, pause, seek, nextTrack, previousTrack
     case systemVolume, adjustSystemVolume, muteSystem, unmuteSystem, systemStatus
     case homeStatus, homeOn, homeOff, homeBrightness, homeScene
-    public var household:Bool { [.homeStatus,.homeOn,.homeOff,.homeBrightness,.homeScene].contains(self) }
+    case homeTemperature, homeClimateMode, homePosition, homeStop, homeFanSpeed
+    case homeMediaPlayPause, homeMediaVolume
+    public var household: Bool {
+        [
+            .homeStatus, .homeOn, .homeOff, .homeBrightness, .homeScene,
+            .homeTemperature, .homeClimateMode, .homePosition, .homeStop, .homeFanSpeed,
+            .homeMediaPlayPause, .homeMediaVolume
+        ].contains(self)
+    }
+    public var isHouseholdWrite: Bool {
+        household && self != .homeStatus
+    }
     case memoryRemember, memoryRecall, memoryForget
     public var isMemory: Bool { [.memoryRemember, .memoryRecall, .memoryForget].contains(self) }
     case macSystemStatus, macOpenApp, librarySearch, macDangerousAction
@@ -90,7 +106,14 @@ public struct ToolCall: Codable, Equatable, Sendable {
         if let scope, scope.count > 40 || scope.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) { return false }
         switch action {
         case .homeBrightness: return !text.isEmpty && (1...100).contains(value)
-        case .homeStatus,.homeOn,.homeOff,.homeScene: return !text.isEmpty && value == 0
+        case .homeStatus,.homeOn,.homeOff,.homeScene,.homeStop: return !text.isEmpty && value == 0
+        case .homeTemperature: return !text.isEmpty && (16...30).contains(value)
+        case .homeClimateMode:
+            return !text.isEmpty && value == 0 && HomeBinding.supportedClimateModes.contains(scope ?? "")
+        case .homePosition, .homeFanSpeed, .homeMediaVolume:
+            return !text.isEmpty && (0...100).contains(value)
+        case .homeMediaPlayPause:
+            return !text.isEmpty && value == 0 && ["play", "pause", "play_pause"].contains(scope ?? "play_pause")
         case .memoryRemember, .memoryForget: return value == 0 && !text.trimmingCharacters(in: .whitespaces).isEmpty
         case .memoryRecall: return value == 0
         case .macSystemStatus: return value == 0 && text.isEmpty
@@ -153,7 +176,7 @@ public struct Plan: Codable, Sendable {
         }
         if steps.contains(where: { $0.action.household }), steps.count > 1 {
             let queries = steps.allSatisfy { $0.action == .homeStatus }
-            let writes = steps.allSatisfy { [.homeOn,.homeOff,.homeBrightness].contains($0.action) }
+            let writes = steps.allSatisfy { $0.action.isHouseholdWrite && $0.action != .homeScene }
             guard (queries || writes), Set(steps.map(\.text)).count == steps.count else {
                 throw Problem.message("请把查询、设备控制、场景和桌面操作分开说，别重复同一台设备。")
             }
@@ -183,11 +206,13 @@ final class NoCloudRedirect: NSObject, URLSessionTaskDelegate {
 
 public struct CloudBrain: Sendable {
     public typealias Transport = @Sendable (URLRequest) async throws -> (Data, Int)
+    public typealias StreamTransport = @Sendable (URLRequest, @escaping @Sendable (String) async -> Void) async throws -> Int
     public let model: CloudModel
     public let visualModel: CloudModel
     private let key: String
     private let visualKey: String
     private let transport: Transport
+    private let streamTransport: StreamTransport
     private let metered: Bool
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -198,17 +223,34 @@ public struct CloudBrain: Sendable {
         return URLSession(configuration: config, delegate: NoCloudRedirect(), delegateQueue: nil)
     }()
 
-    public init(model: CloudModel, visualModel: CloudModel? = nil, key: String, visualKey: String? = nil, transport: Transport? = nil) {
+    public init(
+        model: CloudModel,
+        visualModel: CloudModel? = nil,
+        key: String,
+        visualKey: String? = nil,
+        transport: Transport? = nil,
+        streamTransport: StreamTransport? = nil
+    ) {
         self.model = model
         self.visualModel = visualModel ?? model.visualDefault
         self.key = key.trimmingCharacters(in:.whitespacesAndNewlines)
         // A different provider must have its own credential, including when the user changes the daily model.
         self.visualKey = self.visualModel.isGoogle == model.isGoogle ? self.key :
             (visualKey ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
-        self.metered = transport == nil
+        self.metered = transport == nil && streamTransport == nil
         self.transport = transport ?? { request in
             let (data, response) = try await Self.session.data(for: request)
             return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        self.streamTransport = streamTransport ?? { request, onLine in
+            let (bytes, response) = try await Self.session.bytes(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else { return code }
+            for try await line in bytes.lines {
+                try Task.checkCancellation()
+                await onLine(line)
+            }
+            return code
         }
     }
 
@@ -341,7 +383,8 @@ public struct CloudBrain: Sendable {
         let item: [String: Any] = [
             "type":"object", "additionalProperties":false, "required":["action","value","text"],
             "properties":["action":["type":"string","enum":actions] as [String:Any],
-                          "value":["type":"integer"], "text":textSchema]
+                          "value":["type":"integer"], "text":textSchema,
+                          "scope":["type":"string"]]
         ]
         let schema: [String: Any] = [
             "type":"object", "additionalProperties":false, "required":["reply","steps"],
@@ -357,7 +400,7 @@ public struct CloudBrain: Sendable {
         本机运维与文件检索：查 Mac mini 磁盘/内存/服务健康用 macSystemStatus（text=""，value=0）；打开常用观影或系统应用（如 Infuse、IINA、Safari、Chrome、音乐、电视、访达、系统设置）优先用 macOpenApp（text 填应用名，value=0）；搜索已添加的 NAS/影音/文档目录用 librarySearch（text 填关键词，value=0）；遇到关机、重启、睡眠、强制退出进程或删文件等高危要求时只能提案 macDangerousAction（text 填 shutdown/restart/sleep/force_quit/delete_file，value=0），严禁声称已执行。
         家庭日常与复合情景：设提醒/倒计时用 familyTimerAdd（value 填秒数，text 填提醒内容如关火/喝水），查提醒用 familyTimerList，取消提醒用 familyTimerCancel（text 填标签或空串取消全部）；采购清单/待办/备忘增删改查用 familyListAdd/familyListRead/familyListComplete/familyListRemove/familyListClearCompleted（text 填条目，scope 可选列表名）；家庭早安/家居简报用 familyBriefing；触发复合情景（如看电影、晚安）用 familySceneRun（text 填情景名）。
         助手配置管理：用户查询当前设置或修改人设、运行模式（local/hybrid/realtime）、确认严格度、语音音色、唤醒词、房间设备归属、家庭成员或情景配置时，单步调用 assistantConfig（value=0，text 填紧凑 JSON，如 {"action":"get_summary"}、{"action":"set_persona","style":"butler","user_title":"主人"}、{"action":"set_policy","dataPolicy":"local","confirmationMode":"strict","wakeWordEnabled":false}、{"action":"set_voice","voicePreset":"kokoro_zf_xiaoxiao"}）。切勿索要或输出任何 API Key。
-        家电只用家庭工具。每个设备单独一个 step，text 必须精确复制一个「」内的别名，去掉括号，禁止包括类别或合并多个名字。查询多个设备必须分别生成多个 homeStatus。控制用 homeOn、homeOff、homeBrightness（仅调光灯，1到100）。查询与控制分开。已有场景 homeScene 必须单独调用。组和组内左右键不要重复操作。问哪些灯亮着时查询已配置的灯和照明开关。只执行明确要求的范围，纠正口误后每个目标最多一次，否定的动作不要调用。缺少范围时先追问，未配置的设备提示到「米家」添加，禁止代换、桌面操作或声称已执行。
+        家电只用家庭工具。每个设备单独一个 step，text 必须精确复制一个「」内的别名，去掉括号，禁止包括类别或合并多个名字。查询多个设备必须分别生成多个 homeStatus。控制用 homeOn、homeOff、homeBrightness（仅调光灯，1到100）、homeTemperature（仅空调，value=16到30整数摄氏度）、homeClimateMode（仅空调，value=0，scope=cool/heat/dry/fan_only/auto）、homePosition（仅窗帘，value=0到100百分比）、homeStop（仅窗帘停止，value=0）、homeFanSpeed（仅风扇，value=0到100百分比）、homeMediaPlayPause（仅媒体播放器，value=0，scope=play/pause）、homeMediaVolume（仅媒体播放器，value=0到100）。传感器（温度/湿度/PM2.5等）仅支持 homeStatus 只读查询，严禁下发控制动作。查询与控制分开。已有场景 homeScene 必须单独调用。组和组内左右键不要重复操作。问哪些灯亮着时查询已配置的灯和照明开关。只执行明确要求的范围，纠正口误后每个目标最多一次，否定的动作不要调用。缺少范围时先追问，未配置的设备提示到「米家」添加，禁止代换、桌面操作或声称已执行。
         通用窗口和导航用 macAction，text 只填以下一个英文操作名：\(MacAction.names)。操作指定应用时先 openApp；还原最小化用 restore，最大化用 maximize。切回上一个应用只用 previousApp。用户纠正窗口位置时只用 leftHalf 或 rightHalf，不重复打开应用。切换标签是 nextTab 或 previousTab，翻页用 pageDown 或 pageUp。读前台应用用 frontApp。不要用键盘输入模拟快捷键。
         openApp 写应用名。窗口操作放最后，inspect 写问题，click 写控件，type 写原文，enter 必须最后。发送、提交、删除需用户确认。orcaMessage 仅填消息。腾讯视频搜片并播放时 steps 只有一项 tencentPlay；只搜索时只有一项 tencentSearch。它们已包含打开应用、搜索、点击，不另加 openApp、play、click 或其他步骤。text 仅为片名，value=0，默认原版正片，不付费。播放后全屏由本机处理，别追加步骤。单独要求全屏或退出全屏用 macAction 的 fullScreen 或 exitFullScreen。
         """
@@ -397,6 +440,201 @@ public struct CloudBrain: Sendable {
         let result = try await vision("只回答，不操作：" + question, jpeg:jpeg)
         guard !result.answer.isEmpty else { throw Problem.message("云端未能读出窗口内容") }
         return String(result.answer.prefix(350))
+    }
+
+    // MARK: - Hybrid Conversational SSE Streaming (for Local TTS Clause Pipelining)
+
+    public enum SSEDeltaEvent: Equatable, Sendable {
+        case text(String)
+        case toolCallDetected
+        case done
+        case ignore
+    }
+
+    /// Parses a single SSE `data:` payload line from OpenAI `/v1/responses` or OpenAI-compatible Chat Completions streams.
+    public static func parseOpenAISSEPayload(_ payload: String) -> SSEDeltaEvent {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .ignore }
+        if trimmed == "[DONE]" { return .done }
+        guard let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? Object else {
+            return .ignore
+        }
+        if let type = obj["type"] as? String {
+            if type == "response.output_text.delta", let delta = obj["delta"] as? String, !delta.isEmpty {
+                return .text(delta)
+            }
+            if type.contains("function_call") || type.contains("tool_call") {
+                return .toolCallDetected
+            }
+            if type == "response.completed" || type == "response.done" {
+                return .done
+            }
+        }
+        if let choices = obj["choices"] as? [Object], let first = choices.first,
+           let delta = first["delta"] as? Object {
+            if delta["tool_calls"] != nil || delta["function_call"] != nil {
+                return .toolCallDetected
+            }
+            if let content = delta["content"] as? String, !content.isEmpty {
+                return .text(content)
+            }
+        }
+        return .ignore
+    }
+
+    /// Parses a single SSE `data:` payload line from Gemini `streamGenerateContent?alt=sse`.
+    public static func parseGeminiSSEPayload(_ payload: String) -> SSEDeltaEvent {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .ignore }
+        if trimmed == "[DONE]" { return .done }
+        guard let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? Object,
+              let candidates = obj["candidates"] as? [Object],
+              let first = candidates.first,
+              let content = first["content"] as? Object,
+              let parts = content["parts"] as? [Object] else {
+            return .ignore
+        }
+        var combined = ""
+        for part in parts {
+            if part["functionCall"] != nil {
+                return .toolCallDetected
+            }
+            if let text = part["text"] as? String, !text.isEmpty {
+                combined += text
+            }
+        }
+        return combined.isEmpty ? .ignore : .text(combined)
+    }
+
+    /// Conservative classifier ensuring Hybrid SSE text streaming is ONLY used for pure conversational Q&A,
+    /// while any utterance that could invoke a home, media, desktop, memory, utility, or config tool stays on `plan(...)`.
+    public static func isLikelyPureConversational(_ text: String, bindings: [HomeBinding]) -> Bool {
+        let compact = text.filter { !$0.isWhitespace }
+        guard !compact.isEmpty, compact.count <= 240 else { return false }
+        if CompatibleResponseGuard.detectActionIntent(text, bindings: bindings) != nil {
+            return false
+        }
+        if ConversationalConfigParser.parse(text) != nil {
+            return false
+        }
+        if bindings.contains(where: { !$0.name.isEmpty && compact.contains($0.name) }) {
+            return false
+        }
+        let toolTriggerHints = [
+            "灯", "开关", "空调", "窗帘", "卷帘", "风扇", "净化器", "门锁", "安防", "温湿度", "温度", "湿度", "场景", "米家",
+            "暂停", "播放", "下一首", "上一首", "快进", "倒退", "音量", "静音",
+            "打开", "启动", "关闭", "关掉", "关上", "调到", "调亮", "调暗", "窗口", "全屏", "屏幕", "腾讯视频", "搜一下", "搜索",
+            "记住", "忘掉", "忘记", "记忆", "提醒", "倒计时", "闹钟", "清单", "待办", "备忘", "简报", "情景",
+            "设置", "模式", "人设", "音色", "唤醒词", "tailscale", "远程", "关机", "重启", "睡眠", "删除", "文件", "磁盘", "内存"
+        ]
+        let lower = compact.lowercased()
+        if toolTriggerHints.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        return true
+    }
+
+    /// Streams a pure conversational spoken reply via OpenAI `/v1/responses` (`stream: true`) or Gemini `streamGenerateContent?alt=sse`,
+    /// forwarding incremental text chunks directly into `onDelta` (feeding `LocalVoicePipeline`'s `StreamingClauseBuffer` -> local TTS).
+    /// Throws if a tool call is detected or transport fails so callers seamlessly fall back to non-streaming `plan(...)`.
+    public func streamConversationalReply(
+        _ text: String,
+        context: [String],
+        state: String = "",
+        persona: AssistantPersona = .default,
+        memoryContext: String = "",
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        guard !key.isEmpty, !key.contains(where: { $0.isWhitespace }) else {
+            throw Problem.message("请在 Mac 的大脑设置中填写有效的 API Key")
+        }
+        var request = URLRequest(url: model.streamEndpoint, timeoutInterval: 18)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+
+        var promptParts = [
+            persona.systemPrefix(),
+            "请用自然简洁的中文口语直接回答用户问题，适合语音朗读，不要使用 Markdown 标题、代码块或列表符号，控制在 1 到 3 句。"
+        ]
+        let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanMemory.isEmpty {
+            promptParts.append("本机长期记忆：\n\(cleanMemory)")
+        }
+        let instructions = promptParts.joined(separator: "\n")
+        var userInput = text
+        if !context.isEmpty {
+            userInput = "最近对话：\n" + context.joined(separator: "\n") + "\n当前问题：" + text
+        }
+        let body: Object
+        if model.isGoogle {
+            request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+            body = [
+                "systemInstruction": ["parts": [["text": instructions]]],
+                "contents": [["role": "user", "parts": [["text": userInput]]] as Object],
+                "generationConfig": [
+                    "thinkingConfig": ["thinkingLevel": model == .helium ? "MINIMAL" : "LOW"],
+                    "maxOutputTokens": 512
+                ] as Object
+            ]
+        } else {
+            request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+            body = [
+                "model": model.rawValue,
+                "instructions": instructions,
+                "input": [["role": "user", "content": [["type": "input_text", "text": userInput]]] as Object],
+                "stream": true,
+                "store": false,
+                "max_output_tokens": 512,
+                "reasoning": ["effort": model == .astra ? "low" : "none"]
+            ]
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        if metered { try await UsageMeter.shared.check(model) }
+        try Task.checkCancellation()
+
+        final class StreamCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var text = ""
+            private var sawToolCall = false
+            func append(_ chunk: String) { lock.withLock { text += chunk } }
+            func markToolCall() { lock.withLock { sawToolCall = true } }
+            func snapshot() -> (text: String, sawToolCall: Bool) { lock.withLock { (text, sawToolCall) } }
+        }
+        let collector = StreamCollector()
+        let isGoogle = model.isGoogle
+
+        let code = try await streamTransport(request) { line in
+            let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmedLine.hasPrefix("data:") else { return }
+            let payload = String(trimmedLine.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            let event = isGoogle
+                ? Self.parseGeminiSSEPayload(payload)
+                : Self.parseOpenAISSEPayload(payload)
+            switch event {
+            case .text(let delta):
+                collector.append(delta)
+                await onDelta(delta)
+            case .toolCallDetected:
+                collector.markToolCall()
+            case .done, .ignore:
+                break
+            }
+        }
+        guard code == 200 else {
+            throw Problem.message("\(model.label) 流式请求失败（HTTP \(code)）")
+        }
+        let result = collector.snapshot()
+        guard !result.sawToolCall else {
+            throw Problem.message("检测到工具调用，回退标准规划路径")
+        }
+        let finalReply = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !finalReply.isEmpty else {
+            throw Problem.message("流式回复为空")
+        }
+        return finalReply
     }
 }
 

@@ -14,12 +14,20 @@ import Observation
     private var output: Remote.Voice.Continuation?
     private var pump: Task<Void,Never>?
     private var generation = UUID()
+    private weak var activeController: Controller?
 
     func start(_ controller:Controller) async {
         guard !recording, !preparing, !controller.busy, controller.pending == nil else { return }
         hint = ""
         preparing = true
-        defer { preparing = false }
+        activeController = controller
+        controller.wakeWordListener.pauseForExclusiveMic(reason: "按住说话")
+        defer {
+            preparing = false
+            if !recording {
+                controller.wakeWordListener.resumeAfterExclusiveMic(reason: "按住说话")
+            }
+        }
         let id = UUID()
         generation = id
         guard AVCaptureDevice.default(for:.audio) != nil else {
@@ -96,5 +104,7 @@ import Observation
         output = nil
         clip = nil
         recording = false
+        activeController?.wakeWordListener.resumeAfterExclusiveMic(reason: "按住说话")
+        activeController = nil
     }
 }

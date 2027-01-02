@@ -714,9 +714,14 @@ private func mockCompatibleToolCalls(_ calls: [(name: String, arguments: String)
         #expect(!ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "门厅灯", entity: "light.hallway")))
         #expect(!ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "窗边灯", entity: "light.window")))
 
-        // Sensitive domains are sensitive regardless of the name (future-proof for lock/cover/climate support).
-        for entity in ["lock.front", "cover.living", "alarm_control_panel.home", "climate.bedroom", "valve.gas"] {
+        // Security red-line domains are ALWAYS sensitive regardless of the name (`lock`, `alarm_control_panel`, `valve`, `siren`).
+        for entity in ["lock.front", "alarm_control_panel.home", "valve.gas", "siren.indoor"] {
             #expect(ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "客厅灯", entity: entity)))
+        }
+        // Reversible everyday household appliances (climate, cover, fan, media_player) follow normal confirmationMode rules,
+        // while sensors are strictly read-only.
+        for entity in ["climate.bedroom", "cover.living", "fan.living", "media_player.tv", "sensor.temp"] {
+            #expect(!ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "客厅设备", entity: entity)))
         }
 
         // Scenes and iPhone shortcuts follow their own confirmation rule.
@@ -733,8 +738,8 @@ private func mockCompatibleToolCalls(_ calls: [(name: String, arguments: String)
             rooms: [.bedroom: "switch.bedroom"]
         ))
 
-        // Unknown domain fails closed.
-        #expect(ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "未知", entity: "fan.mystery")))
+        // Unknown / unsupported domain fails closed.
+        #expect(ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "未知", entity: "vacuum.mystery")))
     }
 
     @Test func autonomousModeNoLongerPromptsForLightsWithSensitiveSoundingNames() {

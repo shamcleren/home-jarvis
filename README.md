@@ -13,13 +13,13 @@
 | 能力域 | 核心特性 | 验证口径 |
 | :--- | :--- | :--- |
 | **本地优先语音闭环与数据边界** | `DataPolicy`（本地 Local / 混合 Hybrid / 原生实时 Realtime）硬拦截外连；OpenAI 兼容本地 LLM + whisper-server ASR + Kokoro-FastAPI TTS | **Mac mini + iPhone 已真机断网验证（v0.2 / v0.3）** |
-| **本地语音快路径与流式播报** | 确定性安全快路径、KV 缓存前缀稳定、LLM SSE 边吐字边送 TTS 分句播报、中文音色预设 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.3.1 / v0.4.6） |
-| **可配置管家权限与执行核验** | 统一 `ExecutionPolicy`、`HomeResolvedStep` 编译期写入口收敛、按 HA 实体域优先分级、默认自主执行（可切换每次确认）、执行后状态回读核验 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.0） |
+| **本地语音快路径与流式播报** | 确定性安全快路径（含空调/窗帘/风扇/温湿度）、KV 缓存前缀稳定、Local + Hybrid 云端 SSE 边吐字边送本地 TTS、iPhone 免按键统一 24kHz 语音链路、Mac 本机优先高质量本地 TTS 朗读 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.3.1 / v0.4.6 / v0.5.x） |
+| **可配置管家权限与 HA 全品类控制** | 统一 `ExecutionPolicy`、`HomeResolvedStep` 编译期写入口收敛；全平台 HA 自动发现（米家/Aqara/HomeKit/Zigbee2MQTT/Matter/Hue 等），支持灯光/开关/空调/窗帘/风扇/只读传感器/媒体播放器，门锁与安防强制二次确认 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.0 / v0.5.x） |
 | **拟人化人设与跨模型长期记忆** | 可配置中文管家称呼与风格、跨本地/云端共享长期记忆（共享/个人隔离）、控制台可视化增删改 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.2） |
 | **Mac mini 运维与 NAS 只读检索** | 安全受控的 Mac 媒体/系统运维与本机/NAS 只读影音文档检索（白名单根目录、零写风险） | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.3） |
 | **家庭日常工具与复合情景** | 家庭计时器、采购/待办清单、出门简报、自定义多步复合情景（如晚安/看电影） | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.4） |
-| **7×24 自启、多成员角色与脱敏审计** | `launchd` 服务托管脚本、家长/成员/儿童/访客角色护栏、脱敏本地动作与隐私审计台账 | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.4.5） |
-| **多模态视觉与离线唤醒词** | 本地/云端视觉路由（`VisionRouter` / `qwen3-vl`）+ iPhone 拍照提问 UI；`WakeWordEngine` 离线状态机与策略 | 多模态视觉已完成实现与自动化回归，待 Mac mini 真机验收；`WakeWordEngine` 仅完成状态机与单测，**尚未接入 Mac 真实麦克风输入**，暂不列入真机验收（v0.4.7） |
+| **7×24 自启、Tailscale 远程、多成员识别与审计** | `launchd` 服务托管、Local 模式独立放行 Tailscale 加密内网连回家（含 5G `.waiting` 300ms 快切，零云端出网）、按成员扫码配对与 `StreamControl.identify` 自动切角色与记忆、脱敏本地审计台账 | 已完成实现与 MBP 全量自动化回归，待 Mac mini + 多机真机验收（v0.4.5 / v0.5.x） |
+| **多模态视觉与离线唤醒词** | 本地/云端视觉路由（`VisionRouter` / `qwen3-vl`）+ iPhone 拍照提问 UI；`MacWakeWordListener` 接入原生 Mac 麦克风离线唤醒（默认关闭、播报防自唤醒、与按住说话互斥） | 已完成实现与自动化回归，待 Mac mini 真机验收（客厅 24 小时误唤醒率仍待实机连续验收）（v0.4.7 / v0.5.x） |
 | **首次上手向导、一键体检与开源打包** | 设置页 6 项只读就绪度向导、`Scripts/doctor.sh` 纯只读体检、`Scripts/acceptance.sh` 真机量化验收采集、`Scripts/package-dmg.sh` DMG 打包、GitHub Actions CI | 已完成实现与 MBP 全量自动化回归，待 Mac mini 统一真机验收（v0.5.0） |
 
 ---

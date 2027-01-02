@@ -52,6 +52,7 @@ import JarvisLink
         if let icon = Bundle.main.image(forResource:"AppIcon") { NSApp.applicationIconImage = icon }
         model.refreshPermissions()
         model.restoreBrain()
+        model.wakeWordListener.syncWithConfig()
         Task { await model.restoreFamilyTimersOnStartup() }
         model.enableListener()
         model.scheduleCatalog()
@@ -96,6 +97,8 @@ import JarvisLink
     func applicationWillTerminate(_ notification: Notification) {
         model.talk.stop()
         model.microphone.cancel()
+        model.wakeWordListener.stop()
+        model.macSpeech.stop()
         maintenance?.cancel()
         companion?.stop()
         model.stop()

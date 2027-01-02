@@ -264,7 +264,8 @@ private actor Signal {
             let homeControlProps = try #require(homeControlParams["properties"] as? JSONObject)
             let hcActionProp = try #require(homeControlProps["action"] as? JSONObject)
             #expect(hcActionProp["enum"] as? [String] == [
-                "turn_on", "turn_off", "set_brightness", "dim", "brighten", "activate_scene"
+                "turn_on", "turn_off", "set_brightness", "dim", "brighten", "activate_scene",
+                "set_temp", "set_mode", "set_pos", "stop", "set_speed", "media_play", "media_pause", "set_vol"
             ])
             let hcTargetProp = try #require(homeControlProps["target"] as? JSONObject)
             #expect(hcTargetProp["type"] as? String == "string")

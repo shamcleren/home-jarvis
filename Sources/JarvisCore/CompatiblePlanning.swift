@@ -81,7 +81,9 @@ extension CompatibleBrain: TextPlanner {
     /// Household tools permitted in compatible mode (still subject to unified `ExecutionPolicy`
     /// whitelist verification, risk tiering, and high-risk confirmation).
     public static let allowedHomeTools: Set<Tool> = [
-        .homeStatus, .homeOn, .homeOff, .homeBrightness, .homeScene
+        .homeStatus, .homeOn, .homeOff, .homeBrightness, .homeScene,
+        .homeTemperature, .homeClimateMode, .homePosition, .homeStop,
+        .homeFanSpeed, .homeMediaPlayPause, .homeMediaVolume
     ]
 
     /// Low-risk media playback and system-audio tools permitted in compatible mode.
@@ -118,7 +120,8 @@ extension CompatibleBrain: TextPlanner {
     ]
 
     private static let homeControlActionNames = [
-        "turn_on", "turn_off", "set_brightness", "dim", "brighten", "activate_scene"
+        "turn_on", "turn_off", "set_brightness", "dim", "brighten", "activate_scene",
+        "set_temp", "set_mode", "set_pos", "stop", "set_speed", "media_play", "media_pause", "set_vol"
     ]
 
     private static let mediaActionNames = [
@@ -594,11 +597,11 @@ extension CompatibleBrain: TextPlanner {
     """
 
     private static let toolSystemBasePrefix = """
-    动作必调tool_calls(媒体调\(mediaToolName))，严禁不调工具说"这就帮你关/看"或"已执行"；禁高危/桌面，否定/取消/转述禁写。
+    动作调tool_calls(媒体调\(mediaToolName))，禁空口声称已执行，否定/转述禁写。
     """
 
     private static let homeToolsSystemSuffix = """
-    查状态(开着吗、亮着吗、关着吗)必调\(statusToolName)，控灯必调\(homeControlToolName)(批量targets)，仅限已绑定设备。
+    查(开着吗、亮着吗、关着吗)调\(statusToolName)，控家电调\(homeControlToolName)(targets)，限已绑定。
     """
 
     /// Compactly groups bound fixtures by room prefix so the inventory appears ONCE in the system prompt
@@ -697,14 +700,15 @@ extension CompatibleBrain: TextPlanner {
                     "action": ["type": "string", "enum": Self.homeControlActionNames],
                     "target": ["type": "string"],
                     "targets": ["type": "array", "items": ["type": "string"]],
-                    "brightness": ["type": "integer"]
+                    "value": ["type": "integer"],
+                    "mode": ["type": "string"]
                 ]
             ]
             tools.append([
                 "type": "function",
                 "function": [
                     "name": Self.homeControlToolName,
-                    "description": "控灯/场景",
+                    "description": "控家电",
                     "parameters": homeControlParameters
                 ]
             ])
@@ -760,7 +764,7 @@ extension CompatibleBrain: TextPlanner {
             "type": "function",
             "function": [
                 "name": Self.macControlToolName,
-                "description": "Mac/应用",
+                "description": "Mac",
                 "parameters": macControlParameters
             ]
         ])
@@ -776,7 +780,7 @@ extension CompatibleBrain: TextPlanner {
             "type": "function",
             "function": [
                 "name": Self.librarySearchToolName,
-                "description": "搜影音文档",
+                "description": "搜资料",
                 "parameters": librarySearchParameters
             ]
         ])
@@ -794,7 +798,7 @@ extension CompatibleBrain: TextPlanner {
             "type": "function",
             "function": [
                 "name": Self.familyUtilityToolName,
-                "description": "定时/清单/情景",
+                "description": "定时/清单",
                 "parameters": familyUtilityParameters
             ]
         ])
@@ -814,7 +818,7 @@ extension CompatibleBrain: TextPlanner {
             "type": "function",
             "function": [
                 "name": Self.assistantConfigToolName,
-                "description": "查/改配置",
+                "description": "改配置",
                 "parameters": assistantConfigParameters
             ]
         ])
@@ -903,6 +907,12 @@ extension CompatibleBrain: TextPlanner {
         let target: String?
         let targets: [String]?
         let brightness: Int?
+        let value: Int?
+        let temperature: Int?
+        let position: Int?
+        let speed: Int?
+        let volume: Int?
+        let mode: String?
     }
 
     private struct MediaArguments: Decodable {
@@ -1176,9 +1186,13 @@ extension CompatibleBrain: TextPlanner {
 
     private static func parseHomeControlArguments(_ argumentsText: String, allowedFixtures: [String]) throws -> [ToolCall] {
         let argumentsData = Data(argumentsText.utf8)
+        let allowedKeys: Set<String> = [
+            "action", "target", "targets", "brightness", "value",
+            "temperature", "position", "speed", "volume", "mode"
+        ]
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
               rawObject["action"] is String,
-              Set(rawObject.keys).isSubset(of: ["action", "target", "targets", "brightness"]),
+              Set(rawObject.keys).isSubset(of: allowedKeys),
               let decoded = try? JSONDecoder().decode(HomeControlArguments.self, from: argumentsData) else {
             throw Problem.message("没太听明白要怎么控制这台设备，麻烦再说一遍。")
         }
@@ -1242,22 +1256,56 @@ extension CompatibleBrain: TextPlanner {
                 }
                 step = ToolCall(.homeOff, text: target)
             case "set_brightness":
-                guard let level = decoded.brightness, (0...100).contains(level) else {
+                guard let level = decoded.brightness ?? decoded.value, (0...100).contains(level) else {
                     throw Problem.message("亮度要在 0 到 100 之间。")
                 }
                 step = level == 0 ? ToolCall(.homeOff, text: target) : ToolCall(.homeBrightness, value: level, text: target)
             case "dim":
-                let level = decoded.brightness ?? 30
+                let level = decoded.brightness ?? decoded.value ?? 30
                 guard (1...100).contains(level) else {
                     throw Problem.message("亮度要在 1 到 100 之间。")
                 }
                 step = ToolCall(.homeBrightness, value: level, text: target)
             case "brighten":
-                let level = decoded.brightness ?? 80
+                let level = decoded.brightness ?? decoded.value ?? 80
                 guard (1...100).contains(level) else {
                     throw Problem.message("亮度要在 1 到 100 之间。")
                 }
                 step = ToolCall(.homeBrightness, value: level, text: target)
+            case "set_temp", "set_temperature":
+                guard let temp = decoded.temperature ?? decoded.value else {
+                    throw Problem.message("请说明要设定多少度（16 到 30°C）。")
+                }
+                guard (16...30).contains(temp) else {
+                    throw Problem.message("空调温度仅支持 16 到 30°C，\(temp)°C 超出安全范围，已拒绝执行。")
+                }
+                step = ToolCall(.homeTemperature, value: temp, text: target)
+            case "set_mode", "set_hvac_mode":
+                guard let rawMode = decoded.mode, let mode = HomeBinding.parseClimateMode(rawMode) else {
+                    throw Problem.message("空调模式支持制冷、制热、除湿、送风和自动。")
+                }
+                step = ToolCall(.homeClimateMode, text: target, scope: mode)
+            case "set_pos", "set_position":
+                guard let pos = decoded.position ?? decoded.value, (0...100).contains(pos) else {
+                    throw Problem.message("窗帘位置要在 0 到 100 之间。")
+                }
+                step = ToolCall(.homePosition, value: pos, text: target)
+            case "stop", "stop_cover":
+                step = ToolCall(.homeStop, text: target)
+            case "set_speed", "set_fan_speed":
+                guard let speed = decoded.speed ?? decoded.value, (0...100).contains(speed) else {
+                    throw Problem.message("风速要在 0 到 100 之间。")
+                }
+                step = ToolCall(.homeFanSpeed, value: speed, text: target)
+            case "media_play":
+                step = ToolCall(.homeMediaPlayPause, text: target, scope: "play")
+            case "media_pause":
+                step = ToolCall(.homeMediaPlayPause, text: target, scope: "pause")
+            case "set_vol", "set_volume":
+                guard let vol = decoded.volume ?? decoded.value, (0...100).contains(vol) else {
+                    throw Problem.message("音量要在 0 到 100 之间。")
+                }
+                step = ToolCall(.homeMediaVolume, value: vol, text: target)
             case "activate_scene":
                 guard (decoded.brightness ?? 0) == 0 else {
                     throw Problem.message("切换场景的指令没理顺，请再说一遍。")

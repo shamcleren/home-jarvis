@@ -179,6 +179,12 @@ struct PaletteNotice: Identifiable, Equatable {
 
     init(_ controller: Controller) {
         self.controller = controller
+        speech.localTTSResolver = { [weak controller] in
+            guard let controller else { return nil }
+            return controller.realtimeHub.localVoicePipeline.validatedExternalTTSProvider(controller: controller)
+        }
+        speech.ttsCache = controller.realtimeHub.localVoicePipeline.ttsCache
+        speech.wakeWordEngine = controller.wakeWordEngine
         speech.onSpeakingChanged = { [weak self] speaking in
             self?.isSpeaking = speaking
         }

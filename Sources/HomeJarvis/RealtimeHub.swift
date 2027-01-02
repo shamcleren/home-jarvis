@@ -252,17 +252,35 @@ final class RealtimeHub {
         }
         var lights = [String]()
         var switches = [String]()
+        var climates = [String]()
+        var covers = [String]()
+        var fans = [String]()
+        var sensors = [String]()
+        var mediaPlayers = [String]()
+        var securityDevices = [String]()
         var scenes = [String]()
         var shortcuts = [String]()
         for item in controller.effectiveHomeBindings {
             if item.phoneName != nil { shortcuts.append(item.name) }
             else if item.isScene { scenes.append(item.name) }
             else if item.isSwitch { switches.append(item.name) }
+            else if item.isClimate { climates.append(item.name) }
+            else if item.isCover { covers.append(item.name) }
+            else if item.isFan { fans.append(item.name) }
+            else if item.isSensor { sensors.append(item.name) }
+            else if item.isMediaPlayer { mediaPlayers.append(item.name) }
+            else if item.isLock || item.isAlarm { securityDevices.append(item.name) }
             else { lights.append(item.name) }
         }
         var deviceGroups = [String]()
         if !lights.isEmpty { deviceGroups.append("灯具(可查/开关/调光)：" + lights.joined(separator: "、")) }
         if !switches.isEmpty { deviceGroups.append("开关(可查/开关，不可调光)：" + switches.joined(separator: "、")) }
+        if !climates.isEmpty { deviceGroups.append("空调(可查/开关/设温度16-30℃/切模式)：" + climates.joined(separator: "、")) }
+        if !covers.isEmpty { deviceGroups.append("窗帘(可查/开/关/停/位置0-100%)：" + covers.joined(separator: "、")) }
+        if !fans.isEmpty { deviceGroups.append("风扇(可查/开关/风速0-100%)：" + fans.joined(separator: "、")) }
+        if !sensors.isEmpty { deviceGroups.append("传感器(仅只读查询，严禁控制)：" + sensors.joined(separator: "、")) }
+        if !mediaPlayers.isEmpty { deviceGroups.append("媒体播放器(可查/开关/播放暂停/音量)：" + mediaPlayers.joined(separator: "、")) }
+        if !securityDevices.isEmpty { deviceGroups.append("安防/门锁(写操作必二次确认)：" + securityDevices.joined(separator: "、")) }
         if !scenes.isEmpty { deviceGroups.append("场景：" + scenes.joined(separator: "、")) }
         if !shortcuts.isEmpty { deviceGroups.append("手机快捷指令：" + shortcuts.joined(separator: "、")) }
 
@@ -333,7 +351,7 @@ final class RealtimeHub {
 
         if let home = try? RealtimeTool(
             name: "control_home",
-            description: "查询或控制米家灯光、墙壁开关和场景。支持单次调用在 operations 数组中同时查询与控制多个设备。",
+            description: "查询或控制 Home Assistant 家居设备（灯光、开关、空调、窗帘、风扇、只读传感器、媒体播放器、场景等）。支持单次调用在 operations 数组中同时查询与控制多个设备。",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -345,8 +363,12 @@ final class RealtimeHub {
                             "properties": [
                                 "op": [
                                     "type": "string",
-                                    "enum": ["status", "on", "off", "brightness", "scene"],
-                                    "description": "status 查询状态，on 打开，off 关闭，brightness 调光，scene 运行场景"
+                                    "enum": [
+                                        "status", "on", "off", "brightness", "scene",
+                                        "temperature", "hvac_mode", "position", "stop",
+                                        "fan_speed", "media_play", "media_pause", "media_volume"
+                                    ],
+                                    "description": "status 查询状态，on/off 开关，brightness 调光，temperature 设空调温度(16-30)，hvac_mode 切空调模式，position 设窗帘位置(0-100)，stop 停窗帘，fan_speed 设风速(0-100)，media_play/media_pause/media_volume 控媒体播放器，scene 运行场景"
                                 ],
                                 "device": [
                                     "type": "string",
@@ -354,7 +376,28 @@ final class RealtimeHub {
                                 ],
                                 "brightness": [
                                     "type": "integer",
-                                    "description": "仅当 op=brightness 时必填，1 到 100 的亮度百分比"
+                                    "description": "op=brightness 时必填，1 到 100 的亮度百分比"
+                                ],
+                                "temperature": [
+                                    "type": "integer",
+                                    "description": "op=temperature 时必填，16 到 30 的摄氏度整数"
+                                ],
+                                "hvac_mode": [
+                                    "type": "string",
+                                    "enum": HomeBinding.supportedClimateModes,
+                                    "description": "op=hvac_mode 时必填：cool/heat/dry/fan_only/auto"
+                                ],
+                                "position": [
+                                    "type": "integer",
+                                    "description": "op=position 时必填，0 到 100 的窗帘位置百分比"
+                                ],
+                                "fan_speed": [
+                                    "type": "integer",
+                                    "description": "op=fan_speed 时必填，0 到 100 的风速百分比"
+                                ],
+                                "media_volume": [
+                                    "type": "integer",
+                                    "description": "op=media_volume 时必填，0 到 100 的音量百分比"
                                 ]
                             ] as [String: Any],
                             "required": ["op", "device"]
@@ -1768,6 +1811,42 @@ final class RealtimeHub {
                         return Self.json(["ok": false, "error": "调光亮度必须在 1 到 100 之间", "device": binding.name])
                     }
                     call = ToolCall(.homeBrightness, value: val, text: binding.name)
+                case "temperature":
+                    let val = item["temperature"] as? Int ?? 0
+                    guard (16...30).contains(val) else {
+                        return Self.json(["ok": false, "error": "空调温度仅支持 16 到 30°C，已拒绝执行", "device": binding.name])
+                    }
+                    call = ToolCall(.homeTemperature, value: val, text: binding.name)
+                case "hvac_mode":
+                    let rawMode = (item["hvac_mode"] as? String ?? item["mode"] as? String ?? "")
+                    guard let mode = HomeBinding.parseClimateMode(rawMode) else {
+                        return Self.json(["ok": false, "error": "不支持的空调模式，仅支持制冷、制热、除湿、送风和自动", "device": binding.name])
+                    }
+                    call = ToolCall(.homeClimateMode, text: binding.name, scope: mode)
+                case "position":
+                    let val = item["position"] as? Int ?? -1
+                    guard (0...100).contains(val) else {
+                        return Self.json(["ok": false, "error": "窗帘位置必须在 0 到 100 之间", "device": binding.name])
+                    }
+                    call = ToolCall(.homePosition, value: val, text: binding.name)
+                case "stop":
+                    call = ToolCall(.homeStop, text: binding.name)
+                case "fan_speed":
+                    let val = item["fan_speed"] as? Int ?? -1
+                    guard (0...100).contains(val) else {
+                        return Self.json(["ok": false, "error": "风速必须在 0 到 100 之间", "device": binding.name])
+                    }
+                    call = ToolCall(.homeFanSpeed, value: val, text: binding.name)
+                case "media_play":
+                    call = ToolCall(.homeMediaPlayPause, text: binding.name, scope: "play")
+                case "media_pause":
+                    call = ToolCall(.homeMediaPlayPause, text: binding.name, scope: "pause")
+                case "media_volume":
+                    let val = item["media_volume"] as? Int ?? -1
+                    guard (0...100).contains(val) else {
+                        return Self.json(["ok": false, "error": "音量必须在 0 到 100 之间", "device": binding.name])
+                    }
+                    call = ToolCall(.homeMediaVolume, value: val, text: binding.name)
                 case "scene":
                     call = ToolCall(.homeScene, text: binding.name)
                 default:

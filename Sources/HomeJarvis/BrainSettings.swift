@@ -915,9 +915,14 @@ struct BrainPanel: View {
                     .frame(width: 190)
                 }
 
-                Toggle("离线唤醒词", isOn: $wakeWordEnabled)
-                    .controlSize(.small)
-                    .onChange(of: wakeWordEnabled) { saveWakeWordSettingsOnly(silent: true) }
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle("离线唤醒词", isOn: $wakeWordEnabled)
+                        .controlSize(.small)
+                        .onChange(of: wakeWordEnabled) { saveWakeWordSettingsOnly(silent: true) }
+                    Text("监听状态：\(controller.wakeWordListener.statusText)")
+                        .font(.caption2)
+                        .foregroundStyle(controller.wakeWordListener.isListening ? Color.green : Color.secondary)
+                }
 
                 HStack {
                     Text("操作确认").font(.callout)

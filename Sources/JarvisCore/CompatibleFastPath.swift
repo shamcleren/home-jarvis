@@ -134,7 +134,8 @@ public enum CompatibleFastPath {
     ]
 
     private static let homeVocabulary = [
-        "灯", "开关", "房间", "卧室", "主卧", "客厅", "厨房", "过道", "衣帽间", "小房间", "家电", "米家"
+        "灯", "开关", "房间", "卧室", "主卧", "客厅", "厨房", "过道", "衣帽间", "小房间", "家电", "米家",
+        "空调", "暖气", "窗帘", "卷帘", "风扇", "净化器", "温度", "湿度", "门锁", "安防"
     ]
 
     private static let politePrefixes = ["请你", "请", "麻烦你", "麻烦", "帮我", "给我", "你帮我", "你给我", "你"]
@@ -148,6 +149,7 @@ public enum CompatibleFastPath {
         "开着没", "亮着没", "关着没",
         "开了吗", "关了吗", "亮了吗",
         "开没开", "关没关", "亮没亮",
+        "是多少度", "是多少", "多少度", "几度", "多少",
         "在线吗", "的状态", "状态"
     ]
 
@@ -634,8 +636,19 @@ public enum CompatibleFastPath {
         }
         guard !compact.isEmpty else { return nil }
 
-        // 0. Brightness controls: explicit percentage ("卧室灯调到50%", "把客厅灯亮度调到五十")
-        //    or relative dim/brighten ("把客厅灯调亮一点", "把客厅灯调暗一点").
+        // 0. Domain-specific fast paths: climate temperature / HVAC mode, cover position / stop,
+        //    fan speed, and light brightness.
+        if let domainSpecific = parseDomainSpecificControlClause(
+            compact,
+            targets: targets,
+            bindings: bindings,
+            rooms: rooms,
+            catalog: catalog,
+            roomAliases: roomAliases
+        ) {
+            return domainSpecific
+        }
+
         if let brightnessParsed = parseBrightnessClause(
             compact,
             targets: targets,
@@ -648,18 +661,18 @@ public enum CompatibleFastPath {
         }
 
         let onVerbs = [
-            "全部打开", "全部开启", "全部点亮", "全部开了", "全部开",
-            "全都打开", "全都开启", "全都点亮", "全都开了", "全都开",
-            "全打开", "全开启", "全点亮", "全开了", "全开",
-            "都打开", "都开启", "都点亮", "都开了", "都开",
-            "打开", "开启", "点亮", "开一下", "开了", "开"
+            "全部打开", "全部开启", "全部点亮", "全部拉开", "全部开了", "全部开",
+            "全都打开", "全都开启", "全都点亮", "全都拉开", "全都开了", "全都开",
+            "全打开", "全开启", "全点亮", "全拉开", "全开了", "全开",
+            "都打开", "都开启", "都点亮", "都拉开", "都开了", "都开",
+            "打开", "开启", "点亮", "拉开", "拉起", "开一下", "开了", "开"
         ]
         let offVerbs = [
-            "全部关闭", "全部关掉", "全部关上", "全部熄灭", "全部关了", "全部关",
-            "全都关闭", "全都关掉", "全都关上", "全都熄灭", "全都关了", "全都关",
-            "全关闭", "全关掉", "全关上", "全熄灭", "全关了", "全关",
-            "都关闭", "都关掉", "都关上", "都熄灭", "都关了", "都关",
-            "关闭", "关掉", "关上", "熄灭", "关一下", "关了", "关"
+            "全部关闭", "全部关掉", "全部关上", "全部熄灭", "全部拉上", "全部关了", "全部关",
+            "全都关闭", "全都关掉", "全都关上", "全都熄灭", "全都拉上", "全都关了", "全都关",
+            "全关闭", "全关掉", "全关上", "全熄灭", "全拉上", "全关了", "全关",
+            "都关闭", "都关掉", "都关上", "都熄灭", "都拉上", "都关了", "都关",
+            "关闭", "关掉", "关上", "熄灭", "拉上", "合上", "关一下", "关了", "关"
         ]
 
         var action: Tool?
@@ -726,6 +739,155 @@ public enum CompatibleFastPath {
             catalog: catalog,
             roomAliases: roomAliases
         )
+    }
+
+    private static func parseDomainSpecificControlClause(
+        _ compact: String,
+        targets: HomeTargets,
+        bindings: [HomeBinding],
+        rooms: [RoomLighting: String],
+        catalog: HomeCatalog?,
+        roomAliases: [String: [String]]
+    ) -> DeterministicHomeControl? {
+        var body = compact
+        if body.hasPrefix("把") || body.hasPrefix("将") {
+            body.removeFirst()
+        }
+        guard !body.isEmpty else { return nil }
+
+        // 1. Climate temperature: e.g. "客厅空调调到26度", "卧室空调温度设为24℃", "客厅空调调成50度" (out-of-range passes to ExecutionPolicy for deterministic rejection)
+        if body.hasSuffix("度") || body.hasSuffix("℃") || body.hasSuffix("°C") || body.hasSuffix("°c") {
+            let tempVerbs = ["温度调到", "温度调成", "温度调至", "温度设为", "温度设置为", "调到", "调成", "调至", "设为", "设置为", "开到", "定到"]
+            for verb in tempVerbs {
+                guard let range = body.range(of: verb) else { continue }
+                let targetPart = String(body[..<range.lowerBound])
+                let numPart = String(body[range.upperBound...])
+                    .replacingOccurrences(of: "°C", with: "")
+                    .replacingOccurrences(of: "°c", with: "")
+                    .replacingOccurrences(of: "℃", with: "")
+                    .replacingOccurrences(of: "度", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !targetPart.isEmpty, let temp = parseIntegerValue(numPart, range: -20...100) else { continue }
+                return resolveControlTargets(
+                    rawTarget: targetPart,
+                    action: .homeTemperature,
+                    brightness: temp,
+                    targets: targets,
+                    bindings: bindings,
+                    rooms: rooms,
+                    catalog: catalog,
+                    roomAliases: roomAliases
+                )
+            }
+        }
+
+        // 2. Climate HVAC mode: e.g. "卧室空调开制冷", "客厅空调切到制热", "卧室空调调成除湿模式", "客厅空调开送风", "卧室空调开自动"
+        let modeVerbs = ["切换到", "切到", "切换成", "切为", "调到", "调成", "设为", "打开", "开启", "开"]
+        for verb in modeVerbs {
+            guard let range = body.range(of: verb, options: .backwards) else { continue }
+            let targetPart = String(body[..<range.lowerBound])
+            let modePart = String(body[range.upperBound...])
+            guard !targetPart.isEmpty, let hvacMode = HomeBinding.parseClimateMode(modePart) else { continue }
+            return resolveControlTargets(
+                rawTarget: targetPart,
+                action: .homeClimateMode,
+                brightness: 0,
+                scope: hvacMode,
+                targets: targets,
+                bindings: bindings,
+                rooms: rooms,
+                catalog: catalog,
+                roomAliases: roomAliases
+            )
+        }
+
+        // 3. Cover stop: e.g. "停止客厅窗帘", "客厅窗帘停一下", "客厅窗帘停止"
+        if body.hasPrefix("停止") || body.hasPrefix("停下") {
+            let targetPart = String(body.dropFirst(2))
+            if targetPart.contains("窗帘") || targetPart.contains("卷帘") || bindings.contains(where: { $0.isCover && $0.name == targetPart }) {
+                return resolveControlTargets(
+                    rawTarget: targetPart,
+                    action: .homeStop,
+                    brightness: 0,
+                    targets: targets,
+                    bindings: bindings,
+                    rooms: rooms,
+                    catalog: catalog,
+                    roomAliases: roomAliases
+                )
+            }
+        }
+        for stopTail in ["停止", "停下", "停住", "停"] where body.hasSuffix(stopTail) && body.count > stopTail.count {
+            let targetPart = String(body.dropLast(stopTail.count))
+            if targetPart.contains("窗帘") || targetPart.contains("卷帘") || bindings.contains(where: { $0.isCover && $0.name == targetPart }) {
+                return resolveControlTargets(
+                    rawTarget: targetPart,
+                    action: .homeStop,
+                    brightness: 0,
+                    targets: targets,
+                    bindings: bindings,
+                    rooms: rooms,
+                    catalog: catalog,
+                    roomAliases: roomAliases
+                )
+            }
+        }
+
+        // 4. Cover position: e.g. "客厅窗帘开到一半", "客厅窗帘开到50%", "把卧室窗帘调到30%"
+        let coverPosVerbs = ["位置调到", "开到", "拉开到", "拉到", "关到", "调到", "调成", "设为"]
+        for verb in coverPosVerbs {
+            guard let range = body.range(of: verb) else { continue }
+            let targetPart = String(body[..<range.lowerBound])
+            let valPart = String(body[range.upperBound...])
+            guard !targetPart.isEmpty,
+                  (targetPart.contains("窗帘") || targetPart.contains("卷帘") || bindings.contains(where: { $0.isCover && $0.name == targetPart })),
+                  let pct = parseBrightnessPercent(valPart) else { continue }
+            return resolveControlTargets(
+                rawTarget: targetPart,
+                action: .homePosition,
+                brightness: pct,
+                targets: targets,
+                bindings: bindings,
+                rooms: rooms,
+                catalog: catalog,
+                roomAliases: roomAliases
+            )
+        }
+
+        // 5. Fan speed: e.g. "客厅风扇风速调到60%", "把客厅风扇调到80%"
+        let fanSpeedVerbs = ["风速调到", "风速调成", "风速设为", "风力调到", "调到", "调成", "设为", "开到"]
+        for verb in fanSpeedVerbs {
+            guard let range = body.range(of: verb) else { continue }
+            let targetPart = String(body[..<range.lowerBound])
+            let valPart = String(body[range.upperBound...])
+            guard !targetPart.isEmpty,
+                  (targetPart.contains("风扇") || targetPart.contains("净化器") || bindings.contains(where: { $0.isFan && $0.name == targetPart })),
+                  let pct = parseBrightnessPercent(valPart) else { continue }
+            return resolveControlTargets(
+                rawTarget: targetPart,
+                action: .homeFanSpeed,
+                brightness: pct,
+                targets: targets,
+                bindings: bindings,
+                rooms: rooms,
+                catalog: catalog,
+                roomAliases: roomAliases
+            )
+        }
+
+        return nil
+    }
+
+    private static func parseIntegerValue(_ raw: String, range: ClosedRange<Int>) -> Int? {
+        let s = raw.trimmingCharacters(in: CharacterSet(charactersIn: " 了呢吧啊"))
+        guard !s.isEmpty else { return nil }
+        if let direct = Int(s), range.contains(direct) {
+            return direct
+        }
+        if let cn = parseBrightnessPercent(s), range.contains(cn) {
+            return cn
+        }
+        return nil
     }
 
     private static func parseBrightnessClause(
@@ -856,6 +1018,7 @@ public enum CompatibleFastPath {
         rawTarget: String,
         action: Tool,
         brightness: Int,
+        scope: String? = nil,
         targets: HomeTargets,
         bindings: [HomeBinding],
         rooms: [RoomLighting: String],
@@ -893,7 +1056,7 @@ public enum CompatibleFastPath {
             ).filter { !$0.isScene }
             if !resolved.isEmpty {
                 guard resolved.count <= maxHomeTargets else { return nil }
-                return .control(resolved.map { ToolCall(action, value: brightness, text: $0.name) })
+                return .control(resolved.map { ToolCall(action, value: brightness, text: $0.name, scope: scope) })
             }
         }
 
@@ -933,27 +1096,28 @@ public enum CompatibleFastPath {
                 }
             }
             if allResolved && !collected.isEmpty && collected.count <= maxHomeTargets {
-                return .control(collected.map { ToolCall(action, value: brightness, text: $0.name) })
+                return .control(collected.map { ToolCall(action, value: brightness, text: $0.name, scope: scope) })
             }
         }
 
         // Also check displayName mapping from HomeTargets.
         for device in bindings where !device.isScene {
             if targets.displayName(device) == normalizedTarget || targets.displayName(device) == targetName {
-                return .control([ToolCall(action, value: brightness, text: device.name)])
+                return .control([ToolCall(action, value: brightness, text: device.name, scope: scope)])
             }
         }
 
         // Unbound household fixture (e.g. "阳台灯", "书房灯", "地下室灯"): only classify as unbound if it clearly names
         // a specific qualified fixture (not a bare generic pronoun or quantifier like "灯" / "那个灯" / "两盏灯" / "这几盏灯").
         let genericUnqualifiedFixtures: Set<String> = [
-            "灯", "电灯", "灯光", "开关", "那盏灯", "这盏灯", "那个灯", "这个灯", "那灯", "这灯"
+            "灯", "电灯", "灯光", "开关", "那盏灯", "这盏灯", "那个灯", "这个灯", "那灯", "这灯",
+            "空调", "窗帘", "风扇"
         ]
         guard !genericUnqualifiedFixtures.contains(normalizedTarget),
               !isGenericQuantifiedFixture(normalizedTarget) else {
             return nil
         }
-        let fixtureEndings = ["灯", "开关", "台灯", "吊灯", "筒灯", "射灯", "吸顶灯", "灯带", "夜灯"]
+        let fixtureEndings = ["灯", "开关", "台灯", "吊灯", "筒灯", "射灯", "吸顶灯", "灯带", "夜灯", "空调", "窗帘", "卷帘", "风扇", "净化器"]
         guard fixtureEndings.contains(where: { normalizedTarget.hasSuffix($0) }) else {
             return nil
         }
@@ -1286,13 +1450,15 @@ public enum CompatibleResponseGuard {
     ]
 
     private static let homeTargetKeywords = [
-        "灯", "开关", "房间", "客厅", "厨房", "卧室", "主卧", "过道", "衣帽间", "小房间", "阳台", "书房", "卫生间", "玄关", "全屋", "场景"
+        "灯", "开关", "房间", "客厅", "厨房", "卧室", "主卧", "过道", "衣帽间", "小房间", "阳台", "书房", "卫生间", "玄关", "全屋", "场景",
+        "空调", "暖气", "窗帘", "卷帘", "风扇", "净化器", "温度", "湿度", "门锁", "安防"
     ]
 
     private static let statusQueryKeywords = [
         "什么情况", "什么状态", "开着吗", "亮着吗", "关着吗", "开了吗", "关了吗", "亮了吗",
         "开没开", "关没关", "亮没亮", "哪些灯", "哪几盏灯", "有灯开着", "状态怎么样", "查一下",
-        "确定关了", "确定开了", "真的关了", "真的开了", "都关了吗", "全关了吗", "还有灯", "还有哪"
+        "确定关了", "确定开了", "真的关了", "真的开了", "都关了吗", "全关了吗", "还有灯", "还有哪",
+        "多少度", "是多少", "几度", "多少"
     ]
 
     private static let inspectRequestTriggers = [

@@ -1,16 +1,92 @@
 import Foundation
 import JarvisLink
 
+/// Supported Home Assistant entity domains for Home Jarvis.
+public enum HomeDeviceDomain: String, CaseIterable, Codable, Sendable {
+    case light
+    case `switch`
+    case scene
+    case iphone
+    case climate
+    case cover
+    case fan
+    case sensor
+    case mediaPlayer = "media_player"
+    case lock
+    case alarmControlPanel = "alarm_control_panel"
+
+    public var label: String {
+        switch self {
+        case .light: "灯"
+        case .switch: "开关"
+        case .scene, .iphone: "场景"
+        case .climate: "空调"
+        case .cover: "窗帘"
+        case .fan: "风扇"
+        case .sensor: "传感器"
+        case .mediaPlayer: "媒体播放器"
+        case .lock: "门锁"
+        case .alarmControlPanel: "安防"
+        }
+    }
+
+    public static func from(entity: String) -> Self? {
+        if entity.hasPrefix("iphone.") { return .iphone }
+        guard let prefix = entity.split(separator: ".", maxSplits: 1).first else { return nil }
+        return Self(rawValue: String(prefix))
+    }
+}
+
 /// Friendly names are the only targets visible to the planner. Service names,
 /// network endpoints and entity IDs always come from local configuration.
 public struct HomeBinding: Equatable, Sendable {
+    public static let supportedClimateModes: [String] = ["cool", "heat", "dry", "fan_only", "auto"]
+
+    public static func climateModeLabel(_ mode: String) -> String {
+        switch mode.lowercased() {
+        case "cool": "制冷"
+        case "heat": "制热"
+        case "dry": "除湿"
+        case "fan_only": "送风"
+        case "auto", "heat_cool": "自动"
+        case "off": "关闭"
+        default: mode
+        }
+    }
+
+    public static func parseClimateMode(_ raw: String) -> String? {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch clean {
+        case "cool", "制冷", "冷气", "冷风", "制冷模式": return "cool"
+        case "heat", "制热", "暖气", "暖风", "热风", "制热模式": return "heat"
+        case "dry", "除湿", "抽湿", "去湿", "除湿模式": return "dry"
+        case "fan_only", "fan", "送风", "通风", "吹风", "送风模式": return "fan_only"
+        case "auto", "自动", "自动模式": return "auto"
+        default: return nil
+        }
+    }
+
     public let name:String
     public let entity:String
     public var phoneName:String? { entity.hasPrefix("iphone.") ? String(entity.dropFirst(7)) : nil }
+    public var domain: HomeDeviceDomain? { HomeDeviceDomain.from(entity: entity) }
     public var isScene:Bool { entity.hasPrefix("scene.") || phoneName != nil }
     public var isSwitch:Bool { entity.hasPrefix("switch.") }
-    public var plannerLabel:String { (isScene ? "场景" : isSwitch ? "开关" : "灯") + "「" + name + "」" }
-    private static let supported = #"^(light|scene|switch)\.[a-z0-9_]{1,128}$"#
+    public var isLight:Bool { entity.hasPrefix("light.") }
+    public var isClimate:Bool { entity.hasPrefix("climate.") }
+    public var isCover:Bool { entity.hasPrefix("cover.") }
+    public var isFan:Bool { entity.hasPrefix("fan.") }
+    public var isSensor:Bool { entity.hasPrefix("sensor.") }
+    public var isMediaPlayer:Bool { entity.hasPrefix("media_player.") }
+    public var isLock:Bool { entity.hasPrefix("lock.") }
+    public var isAlarm:Bool { entity.hasPrefix("alarm_control_panel.") }
+    public var isReadOnlyDomain:Bool { isSensor }
+    public var isSecuritySensitiveDomain:Bool { isLock || isAlarm }
+    public var plannerLabel:String {
+        let kind = domain?.label ?? "设备"
+        return kind + "「" + name + "」"
+    }
+    private static let supported = #"^(light|scene|switch|climate|cover|fan|sensor|media_player|lock|alarm_control_panel)\.[a-z0-9_]{1,128}$"#
     static func validID(_ id:String) -> Bool {
         !id.contains(where:\.isNewline) && id.range(of:supported,options:.regularExpression) != nil
     }
@@ -18,29 +94,66 @@ public struct HomeBinding: Equatable, Sendable {
         var result = [Self]()
         for line in lines.split(whereSeparator:\.isNewline) {
             let pair = line.components(separatedBy:"=").map { $0.trimmingCharacters(in:.whitespaces) }
-            guard result.count < 32, pair.count == 2, (1...32).contains(pair[0].count),
-                  pair[0].allSatisfy({$0.isLetter || $0.isNumber || " -_".contains($0)}),
+            guard result.count < 64, pair.count == 2, (1...32).contains(pair[0].count),
+                  pair[0].allSatisfy({$0.isLetter || $0.isNumber || " -_.".contains($0)}),
                   !result.contains(where:{$0.name == pair[0]}),
                   validID(pair[1]) ||
                   (pair[1].hasPrefix("iphone.") && (8...70).contains(pair[1].count) &&
                     !pair[1].unicodeScalars.contains(where:CharacterSet.controlCharacters.contains)) else {
-                throw Problem.message("设备配置有误。每行使用唯一别名=light.xxx、switch.xxx、scene.xxx 或 iphone.快捷指令名")
+                throw Problem.message("设备配置有误。每行使用唯一别名=light/switch/scene/climate/cover/fan/sensor/media_player/lock/alarm_control_panel.xxx 或 iphone.快捷指令名")
             }
             result.append(.init(name:pair[0],entity:pair[1]))
         }
         return result
     }
     public func describe(_ step:ToolCall) throws -> String {
-        guard step.valid, step.text == name else { throw Problem.message("未知的米家设备或动作") }
+        guard step.text == name else { throw Problem.message("未知的家居设备或动作") }
+        // Hard read-only barrier for sensors before generic step validation.
+        if isSensor {
+            if step.action == .homeStatus && step.valid {
+                return "查询" + name
+            }
+            throw Problem.message("「\(name)」是只读传感器，仅支持查询，不能执行控制操作")
+        }
+        // Explicit out-of-range temperature message before generic step.valid check.
+        if step.action == .homeTemperature {
+            guard isClimate else { throw Problem.message("「\(name)」不是空调设备，不能设定温度") }
+            guard (16...30).contains(step.value) else {
+                throw Problem.message("空调温度仅支持 16 到 30°C，\(step.value)°C 超出安全范围，已拒绝执行")
+            }
+            return "\(name)温度调到 \(step.value)°C"
+        }
+        guard step.valid else { throw Problem.message("未知的家居设备或动作") }
         switch step.action {
         case .homeScene where isScene: return "运行场景「" + name + "」"
+        case .homeStatus where !isScene: return "查询" + name
+        case .homeOn where isLock: return "解锁" + name
+        case .homeOff where isLock: return "上锁" + name
+        case .homeOn where isAlarm: return "布防" + name
+        case .homeOff where isAlarm: return "撤防" + name
         case .homeOn where !isScene: return "打开" + name
         case .homeOff where !isScene: return "关闭" + name
+        case .homeBrightness where isLight: return name + "亮度调到 \(step.value)%"
         case .homeBrightness where isSwitch:
             throw Problem.message(name + "只能开关，不能直接调光")
-        case .homeBrightness where !isScene: return name + "亮度调到 \(step.value)%"
-        case .homeStatus where !isScene: return "查询" + name
-        default: throw Problem.message("此绑定不支持该动作，请检查灯光和场景类型")
+        case .homeClimateMode where isClimate:
+            let mode = step.scope ?? ""
+            guard Self.supportedClimateModes.contains(mode) else {
+                throw Problem.message("不支持的空调模式，请说制冷、制热、除湿、送风或自动")
+            }
+            return "\(name)切到\(Self.climateModeLabel(mode))模式"
+        case .homePosition where isCover:
+            return "\(name)位置调到 \(step.value)%"
+        case .homeStop where isCover:
+            return "停止" + name
+        case .homeFanSpeed where isFan:
+            return "\(name)风速调到 \(step.value)%"
+        case .homeMediaPlayPause where isMediaPlayer:
+            return (step.scope == "pause" ? "暂停" : "播放") + name
+        case .homeMediaVolume where isMediaPlayer:
+            return "\(name)音量调到 \(step.value)%"
+        default:
+            throw Problem.message("「\(name)」不支持该动作，请检查设备类型")
         }
     }
 }
@@ -140,10 +253,27 @@ public struct HomeHub: Sendable {
         let entity_id:String
         let state:String
         let attributes:Attributes?
-        struct Attributes:Decodable { let brightness:Int?; let entity_id:[String]? }
+        struct Attributes:Decodable {
+            let brightness:Int?
+            let entity_id:[String]?
+            let current_temperature:Double?
+            let temperature:Double?
+            let hvac_action:String?
+            let current_position:Int?
+            let percentage:Int?
+            let unit_of_measurement:String?
+            let device_class:String?
+            let volume_level:Double?
+            let is_volume_muted:Bool?
+            let media_title:String?
+        }
         var brightness:Int? {
             guard let raw = attributes?.brightness, (0...255).contains(raw) else { return nil }
             return Int((Double(raw)*100/255).rounded())
+        }
+        var volumePercent:Int? {
+            guard let raw = attributes?.volume_level, raw >= 0, raw <= 1.05 else { return nil }
+            return Int((raw * 100.0).rounded())
         }
     }
     private func state(_ device:HomeBinding) async throws -> State {
@@ -183,8 +313,11 @@ public struct HomeHub: Sendable {
         var seen = Set<String>()
         for device in devices {
             guard !device.isScene else { throw Problem.message("请单独运行场景") }
+            guard !device.isSensor else { throw Problem.message("「\(device.name)」是只读传感器，不能执行控制操作") }
             let current = try await state(device)
-            guard ["on","off"].contains(current.state) else { throw Problem.message(device.name + "状态未知") }
+            if device.isLight || device.isSwitch || device.isFan {
+                guard ["on","off"].contains(current.state) else { throw Problem.message(device.name + "状态未知") }
+            }
             if let members = current.attributes?.entity_id {
                 guard device.isSwitch else { throw Problem.message("请单独控制灯组") }
                 _ = try await groupCounts(device,current)
@@ -200,24 +333,37 @@ public struct HomeHub: Sendable {
     public func candidates() async throws -> [HomeBinding] {
         struct Entry:Decodable {
             let entity_id:String
-            struct Info:Decodable { let friendly_name:String? }
+            struct Info:Decodable { let friendly_name:String?; let device_class:String? }
             let attributes:Info?
         }
         let data = try await request("states")
         guard let states = try? JSONDecoder().decode([Entry].self,from:data) else {
             throw Problem.message("没能读到家里的设备列表，请稍后再试。")
         }
+        let usefulSensorClasses: Set<String> = [
+            "temperature", "humidity", "pm25", "carbon_dioxide", "aqi",
+            "volatile_organic_compounds", "illuminance", "battery", "power"
+        ]
         return states.compactMap { entry -> HomeBinding? in
             let id = entry.entity_id
             guard HomeBinding.validID(id) else { return nil }
+            // Security red-line domains (`lock.*`, `alarm_control_panel.*`) must be bound explicitly by the owner,
+            // never auto-suggested in quick-add candidate pickers.
+            if id.hasPrefix("lock.") || id.hasPrefix("alarm_control_panel.") { return nil }
             let label = entry.attributes?.friendly_name ?? ""
-            // Many unrelated features (camera settings, alarms, etc.) are
-            // HA switches too. Only suggest named lighting and wall controls.
             if id.hasPrefix("switch.") {
                 let device = label.components(separatedBy:"  ").first ?? ""
                 guard device.hasSuffix("灯") || device.range(of:#"开关[0-9]*$"#,options:.regularExpression) != nil else { return nil }
             }
-            let safe = label.filter { $0.isLetter || $0.isNumber || " -_".contains($0) }
+            if id.hasPrefix("sensor.") {
+                let dc = (entry.attributes?.device_class ?? "").lowercased()
+                let lowerID = id.lowercased()
+                let isEnv = usefulSensorClasses.contains(dc)
+                    || ["temperature", "humidity", "pm25", "pm2_5", "co2", "aqi", "battery"].contains(where: lowerID.contains)
+                    || ["温度", "湿度", "空气", "电量", "PM2.5", "CO2"].contains(where: label.contains)
+                guard isEnv else { return nil }
+            }
+            let safe = label.filter { $0.isLetter || $0.isNumber || " -_.".contains($0) }
                 .trimmingCharacters(in:.whitespaces)
             return HomeBinding(name:String((safe.isEmpty ? String(id.split(separator:".")[1]) : safe).prefix(32)),entity:id)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -225,12 +371,7 @@ public struct HomeHub: Sendable {
     public func check(_ device:HomeBinding) async throws -> String {
         guard device.phoneName == nil else { throw Problem.message("手机场景请在 iPhone 快捷指令中检查") }
         let current = try await state(device)
-        if device.isScene { return "已找到场景「" + device.name + "」" }
-        if let group = try await groupCounts(device,current) {
-            return "\(device.name)共 \(group.total) 路，\(group.on) 路开，\(group.total - group.on) 路关"
-        }
-        guard ["on","off"].contains(current.state) else { throw Problem.message("开关状态未知") }
-        return device.name + (current.state == "on" ? "已开" + (current.brightness.map { "，亮度 \($0)%" } ?? "") : "已关")
+        return try await formatState(device, status: current, stateByID: nil)
     }
     func executeConfirmed(_ step:ToolCall, device:HomeBinding) async throws -> String {
         let outcome = try await executeAndVerify(step, device: device)
@@ -250,14 +391,92 @@ public struct HomeHub: Sendable {
     /// Returns honest natural-language feedback reflecting the observed entity state (never falsely claims success).
     /// Internal on purpose: external modules must go through `executeAndVerify(_: HomeResolvedStep)`.
     func executeAndVerify(_ step:ToolCall, device:HomeBinding, displayName:String? = nil) async throws -> HomeVerificationResult {
+        guard !device.isSensor else {
+            throw Problem.message("「\(device.name)」是只读传感器，仅支持查询，不能执行控制操作")
+        }
         let description = try device.describe(step)
         guard device.phoneName == nil, step.action != .homeStatus else { throw Problem.message("操作未获支持") }
         let label = displayName ?? device.name
-        var body:[String:Any] = ["entity_id":device.entity]
-        if step.action == .homeBrightness { body["brightness_pct"] = step.value }
-        let domain = device.isScene ? "scene" : device.isSwitch ? "switch" : "light"
-        let service = step.action == .homeOff ? "turn_off" : "turn_on"
-        _ = try await request("services/" + domain + "/" + service, body:body)
+
+        var body: [String: Any] = ["entity_id": device.entity]
+        let domain: String
+        let service: String
+        switch device.domain {
+        case .scene:
+            domain = "scene"
+            service = "turn_on"
+        case .light:
+            domain = "light"
+            if step.action == .homeBrightness {
+                body["brightness_pct"] = step.value
+                service = "turn_on"
+            } else {
+                service = step.action == .homeOff ? "turn_off" : "turn_on"
+            }
+        case .switch:
+            domain = "switch"
+            service = step.action == .homeOff ? "turn_off" : "turn_on"
+        case .climate:
+            domain = "climate"
+            switch step.action {
+            case .homeOn: service = "turn_on"
+            case .homeOff: service = "turn_off"
+            case .homeTemperature:
+                service = "set_temperature"
+                body["temperature"] = step.value
+            case .homeClimateMode:
+                service = "set_hvac_mode"
+                body["hvac_mode"] = step.scope ?? "auto"
+            default: throw Problem.message("空调不支持该动作")
+            }
+        case .cover:
+            domain = "cover"
+            switch step.action {
+            case .homeOn: service = "open_cover"
+            case .homeOff: service = "close_cover"
+            case .homeStop: service = "stop_cover"
+            case .homePosition:
+                service = "set_cover_position"
+                body["position"] = step.value
+            default: throw Problem.message("窗帘不支持该动作")
+            }
+        case .fan:
+            domain = "fan"
+            switch step.action {
+            case .homeOn: service = "turn_on"
+            case .homeOff: service = "turn_off"
+            case .homeFanSpeed:
+                service = "set_percentage"
+                body["percentage"] = step.value
+            default: throw Problem.message("风扇不支持该动作")
+            }
+        case .mediaPlayer:
+            domain = "media_player"
+            switch step.action {
+            case .homeOn: service = "turn_on"
+            case .homeOff: service = "turn_off"
+            case .homeMediaPlayPause:
+                switch step.scope {
+                case "play": service = "media_play"
+                case "pause": service = "media_pause"
+                default: service = "media_play_pause"
+                }
+            case .homeMediaVolume:
+                service = "volume_set"
+                body["volume_level"] = Double(step.value) / 100.0
+            default: throw Problem.message("媒体播放器不支持该动作")
+            }
+        case .lock:
+            domain = "lock"
+            service = step.action == .homeOn ? "unlock" : "lock"
+        case .alarmControlPanel:
+            domain = "alarm_control_panel"
+            service = step.action == .homeOn ? "alarm_arm_away" : "alarm_disarm"
+        default:
+            throw Problem.message("操作未获支持")
+        }
+
+        _ = try await request("services/" + domain + "/" + service, body: body)
         if device.isScene {
             return HomeVerificationResult(
                 verified: true,
@@ -278,54 +497,17 @@ public struct HomeHub: Sendable {
                 lastGroup = group
                 if group.on != (step.action == .homeOff ? 0 : group.total) { continue }
             }
-            let expectedState = step.action == .homeOff ? "off" : "on"
-            if actual.state == expectedState,
-               step.action != .homeBrightness || abs((actual.brightness ?? -10) - step.value) <= 2 {
-                let spoken: String
-                switch step.action {
-                case .homeOn: spoken = "\(label)已经打开了。"
-                case .homeOff: spoken = "\(label)已经关上了。"
-                case .homeBrightness: spoken = "\(label)亮度已经调到 \(step.value)% 了。"
-                default: spoken = "\(label)已经调整好了。"
-                }
+            if Self.matchesExpectedState(device: device, step: step, actual: actual) {
                 return HomeVerificationResult(
                     verified: true,
                     actualState: actual.state,
                     actualBrightness: actual.brightness,
-                    spokenReply: spoken,
+                    spokenReply: Self.verifiedSpokenReply(device: device, step: step, label: label),
                     detail: "已核实 · " + description
                 )
             }
         }
-        let mismatchReply: String
-        if let group = lastGroup {
-            mismatchReply = "我发了指令，但\(label)目前只有 \(group.on)/\(group.total) 路开启，请检查一下开关。"
-        } else {
-            switch step.action {
-            case .homeOn:
-                if lastState?.state == "off" {
-                    mismatchReply = "我发了开灯指令，但\(label)现在还是关着的，可能开关断电了。"
-                } else {
-                    mismatchReply = "我发了开灯指令，但\(label)状态还没变化，请检查一下设备。"
-                }
-            case .homeOff:
-                if lastState?.state == "on" {
-                    mismatchReply = "我发了关灯指令，但\(label)现在还是开着的，请检查一下设备状态。"
-                } else {
-                    mismatchReply = "我发了关灯指令，但\(label)状态还没变化，请检查一下设备。"
-                }
-            case .homeBrightness:
-                if lastState?.state == "off" {
-                    mismatchReply = "我发了调光指令，但\(label)现在还是关着的，可能开关断电了。"
-                } else if let actualB = lastState?.brightness {
-                    mismatchReply = "我发了调光指令，但\(label)当前亮度是 \(actualB)%，还没调到 \(step.value)%。"
-                } else {
-                    mismatchReply = "我发了调光指令，但\(label)亮度还没变化，请检查一下设备。"
-                }
-            default:
-                mismatchReply = "我发了指令，但\(label)状态还没有变化，请检查一下设备。"
-            }
-        }
+        let mismatchReply = Self.mismatchSpokenReply(device: device, step: step, label: label, lastState: lastState, lastGroup: lastGroup)
         return HomeVerificationResult(
             verified: false,
             actualState: lastState?.state,
@@ -333,6 +515,156 @@ public struct HomeHub: Sendable {
             spokenReply: mismatchReply,
             detail: "已请求「" + description + "」，状态未达到目标，未重复发送"
         )
+    }
+
+    private static func matchesExpectedState(device: HomeBinding, step: ToolCall, actual: State) -> Bool {
+        switch device.domain {
+        case .light, .switch:
+            let expectedState = step.action == .homeOff ? "off" : "on"
+            return actual.state == expectedState
+                && (step.action != .homeBrightness || abs((actual.brightness ?? -10) - step.value) <= 2)
+        case .climate:
+            switch step.action {
+            case .homeOn: return actual.state != "off"
+            case .homeOff: return actual.state == "off"
+            case .homeTemperature:
+                guard let temp = actual.attributes?.temperature else { return false }
+                return abs(temp - Double(step.value)) <= 0.5
+            case .homeClimateMode:
+                return actual.state.lowercased() == (step.scope ?? "").lowercased()
+            default: return false
+            }
+        case .cover:
+            switch step.action {
+            case .homeOn:
+                return ["open", "opening"].contains(actual.state) || (actual.attributes?.current_position ?? 0) > 0
+            case .homeOff:
+                return ["closed", "closing"].contains(actual.state) || actual.attributes?.current_position == 0
+            case .homeStop:
+                return actual.state != "unavailable"
+            case .homePosition:
+                if let pos = actual.attributes?.current_position {
+                    return abs(pos - step.value) <= 3
+                }
+                return (step.value == 0 && actual.state == "closed") || (step.value == 100 && actual.state == "open")
+            default: return false
+            }
+        case .fan:
+            switch step.action {
+            case .homeOn: return actual.state == "on"
+            case .homeOff: return actual.state == "off"
+            case .homeFanSpeed:
+                if step.value == 0 {
+                    return actual.state == "off" || actual.attributes?.percentage == 0
+                }
+                return actual.state == "on" && abs((actual.attributes?.percentage ?? -100) - step.value) <= 5
+            default: return false
+            }
+        case .mediaPlayer:
+            switch step.action {
+            case .homeOn: return actual.state != "off"
+            case .homeOff: return actual.state == "off" || actual.state == "standby"
+            case .homeMediaPlayPause:
+                switch step.scope {
+                case "play": return actual.state == "playing"
+                case "pause": return ["paused", "idle"].contains(actual.state)
+                default: return actual.state != "unavailable"
+                }
+            case .homeMediaVolume:
+                guard let pct = actual.volumePercent else { return false }
+                return abs(pct - step.value) <= 3
+            default: return false
+            }
+        case .lock:
+            return step.action == .homeOn ? actual.state == "unlocked" : actual.state == "locked"
+        case .alarmControlPanel:
+            return step.action == .homeOn ? actual.state.hasPrefix("armed") : actual.state == "disarmed"
+        default:
+            return false
+        }
+    }
+
+    private static func verifiedSpokenReply(device: HomeBinding, step: ToolCall, label: String) -> String {
+        switch step.action {
+        case .homeOn:
+            if device.isLock { return "\(label)已经解锁了。" }
+            if device.isAlarm { return "\(label)已经布防了。" }
+            return "\(label)已经打开了。"
+        case .homeOff:
+            if device.isLock { return "\(label)已经上锁了。" }
+            if device.isAlarm { return "\(label)已经撤防了。" }
+            return "\(label)已经关上了。"
+        case .homeBrightness: return "\(label)亮度已经调到 \(step.value)% 了。"
+        case .homeTemperature: return "\(label)温度已经调到 \(step.value)°C 了。"
+        case .homeClimateMode: return "\(label)已经切到\(HomeBinding.climateModeLabel(step.scope ?? ""))模式了。"
+        case .homePosition: return "\(label)已经调到 \(step.value)% 了。"
+        case .homeStop: return "\(label)已经停下来了。"
+        case .homeFanSpeed: return "\(label)风速已经调到 \(step.value)% 了。"
+        case .homeMediaPlayPause: return step.scope == "pause" ? "\(label)已经暂停了。" : "\(label)已经开始播放了。"
+        case .homeMediaVolume: return "\(label)音量已经调到 \(step.value)% 了。"
+        default: return "\(label)已经调整好了。"
+        }
+    }
+
+    private static func mismatchSpokenReply(
+        device: HomeBinding,
+        step: ToolCall,
+        label: String,
+        lastState: State?,
+        lastGroup: (on: Int, total: Int)?
+    ) -> String {
+        if let group = lastGroup {
+            return "我发了指令，但\(label)目前只有 \(group.on)/\(group.total) 路开启，请检查一下开关。"
+        }
+        switch step.action {
+        case .homeOn:
+            if lastState?.state == "off" {
+                let noun = device.isLight || device.isSwitch ? "开灯" : "打开"
+                return "我发了\(noun)指令，但\(label)现在还是关着的，请检查一下设备供电或在线状态。"
+            }
+            return "我发了打开指令，但\(label)状态还没变化，请检查一下设备。"
+        case .homeOff:
+            if lastState?.state == "on" {
+                return "我发了关闭指令，但\(label)现在还是开着的，请检查一下设备状态。"
+            }
+            return "我发了关闭指令，但\(label)状态还没变化，请检查一下设备。"
+        case .homeBrightness:
+            if lastState?.state == "off" {
+                return "我发了调光指令，但\(label)现在还是关着的，可能开关断电了。"
+            } else if let actualB = lastState?.brightness {
+                return "我发了调光指令，但\(label)当前亮度是 \(actualB)%，还没调到 \(step.value)%。"
+            }
+            return "我发了调光指令，但\(label)亮度还没变化，请检查一下设备。"
+        case .homeTemperature:
+            if let t = lastState?.attributes?.temperature {
+                return "我发了调温指令，但\(label)当前设定温度还是 \(Self.formatNumeric(t))°C，还没到 \(step.value)°C。"
+            }
+            return "我发了调温指令，但\(label)设定温度还没变化，请检查一下空调状态。"
+        case .homeClimateMode:
+            return "我发了切换模式指令，但\(label)当前状态仍是「\(HomeBinding.climateModeLabel(lastState?.state ?? "未知"))」，请检查一下空调。"
+        case .homePosition:
+            if let pos = lastState?.attributes?.current_position {
+                return "我发了窗帘位置指令，但\(label)当前位置是 \(pos)%，还没到 \(step.value)%。"
+            }
+            return "我发了窗帘位置指令，但\(label)状态还没变化，请检查一下窗帘。"
+        case .homeFanSpeed:
+            if let pct = lastState?.attributes?.percentage {
+                return "我发了风速指令，但\(label)当前风速是 \(pct)%，还没到 \(step.value)%。"
+            }
+            return "我发了风速指令，但\(label)风速还没变化，请检查一下设备。"
+        case .homeMediaVolume:
+            if let pct = lastState?.volumePercent {
+                return "我发了调音量指令，但\(label)当前音量是 \(pct)%，还没到 \(step.value)%。"
+            }
+            return "我发了调音量指令，但\(label)音量还没变化，请检查一下设备。"
+        default:
+            return "我发了指令，但\(label)状态还没有变化，请检查一下设备。"
+        }
+    }
+
+    private static func formatNumeric(_ value: Double) -> String {
+        if value.rounded() == value { return String(Int(value)) }
+        return String(format: "%.1f", value)
     }
 }
 
@@ -410,6 +742,90 @@ extension HomeHub {
                 if item.state == "on" { on += 1 }
             }
             return "\(device.name)共 \(members.count) 路，\(on) 路开，\(members.count - on) 路关"
+        }
+        if device.isClimate {
+            if status.state == "off" {
+                let currentPart = status.attributes?.current_temperature.map { "，当前 \(Self.formatNumeric($0))°C" } ?? ""
+                return "\(device.name)已关\(currentPart)"
+            }
+            var parts = ["\(device.name)\(HomeBinding.climateModeLabel(status.state))中"]
+            if let cur = status.attributes?.current_temperature {
+                parts.append("当前 \(Self.formatNumeric(cur))°C")
+            }
+            if let target = status.attributes?.temperature {
+                parts.append("设定 \(Self.formatNumeric(target))°C")
+            }
+            return parts.joined(separator: "，")
+        }
+        if device.isCover {
+            let stateWord: String = switch status.state {
+            case "open": "已打开"
+            case "opening": "正在打开"
+            case "closed": "已关闭"
+            case "closing": "正在关闭"
+            default: status.state
+            }
+            if let pos = status.attributes?.current_position {
+                return "\(device.name)\(stateWord)，位置 \(pos)%"
+            }
+            return "\(device.name)\(stateWord)"
+        }
+        if device.isFan {
+            guard ["on", "off"].contains(status.state) else { throw Problem.message("风扇状态未知") }
+            if status.state == "off" { return "\(device.name)已关" }
+            if let pct = status.attributes?.percentage {
+                return "\(device.name)已开，风速 \(pct)%"
+            }
+            return "\(device.name)已开"
+        }
+        if device.isSensor {
+            let unit = (status.attributes?.unit_of_measurement ?? "").trimmingCharacters(in: .whitespaces)
+            let formattedValue: String
+            if let numeric = Double(status.state) {
+                formattedValue = Self.formatNumeric(numeric)
+            } else {
+                formattedValue = status.state
+            }
+            if unit.isEmpty {
+                return "\(device.name) \(formattedValue)"
+            }
+            if unit == "%" || unit == "°C" || unit == "℃" || unit == "°F" {
+                return "\(device.name) \(formattedValue)\(unit)"
+            }
+            return "\(device.name) \(formattedValue) \(unit)"
+        }
+        if device.isMediaPlayer {
+            let stateWord: String = switch status.state {
+            case "playing": "正在播放"
+            case "paused": "已暂停"
+            case "idle": "空闲"
+            case "standby": "待机"
+            case "off": "已关"
+            case "on": "已开"
+            default: status.state
+            }
+            var parts = ["\(device.name)\(stateWord)"]
+            if let title = status.attributes?.media_title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                parts.append("正在播「\(title)」")
+            }
+            if let vol = status.volumePercent, status.state != "off" {
+                parts.append("音量 \(vol)%")
+            }
+            return parts.joined(separator: "，")
+        }
+        if device.isLock {
+            switch status.state {
+            case "locked": return "\(device.name)已上锁"
+            case "unlocked": return "\(device.name)未上锁"
+            case "locking": return "\(device.name)正在上锁"
+            case "unlocking": return "\(device.name)正在解锁"
+            default: return "\(device.name)状态：\(status.state)"
+            }
+        }
+        if device.isAlarm {
+            if status.state == "disarmed" { return "\(device.name)已撤防" }
+            if status.state.hasPrefix("armed") { return "\(device.name)已布防" }
+            return "\(device.name)状态：\(status.state)"
         }
         guard ["on", "off"].contains(status.state) else { throw Problem.message("开关状态未知") }
         return device.name + (status.state == "on" ? "已开" + (status.brightness.map { "，亮度 \($0)%" } ?? "") : "已关")

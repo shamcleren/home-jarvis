@@ -25,11 +25,21 @@ public struct HomeCatalog: Sendable {
         let decoder = JSONDecoder()
         let rows = try decoder.decode(Result<DeviceRow>.self,from:devices).result
         let members = try decoder.decode(Result<EntityRow>.self,from:entities).result
-        let byID = Dictionary(grouping:members.filter { $0.platform == "xiaomi_home" },by:{$0.device_id})
+        // Support all real Home Assistant integration platforms (xiaomi_home, aqara, homekit_controller,
+        // mqtt/Zigbee2MQTT, matter, yeelight, hue, zha, tuya, esphome, sonos, etc.), skipping only synthetic demo entries.
+        let excludedPlatforms: Set<String> = ["demo"]
+        let byID = Dictionary(
+            grouping: members.filter { !excludedPlatforms.contains($0.platform.lowercased()) },
+            by: { $0.device_id }
+        )
         let rooms = try decoder.decode(Result<AreaRow>.self,from:areas).result
         self.devices = rows.compactMap { row -> Device? in
             let entries = byID[row.id] ?? []
-            guard !entries.isEmpty || row.identifiers?.contains(where:{$0.first == "xiaomi_home"}) == true else { return nil }
+            let hasNonDemoIdentifier = row.identifiers?.contains(where: { pair in
+                guard let first = pair.first?.lowercased() else { return false }
+                return !excludedPlatforms.contains(first)
+            }) == true
+            guard !entries.isEmpty || hasNonDemoIdentifier else { return nil }
             let name = (row.name_by_user ?? row.name ?? "未命名").trimmingCharacters(in:.whitespacesAndNewlines)
             let area = rooms.first(where:{$0.area_id == row.area_id})?.name ?? "未分区"
             let model = row.model ?? ""
@@ -43,22 +53,99 @@ public struct HomeCatalog: Sendable {
         }.sorted { ($0.area + $0.name).localizedStandardCompare($1.area + $1.name) == .orderedAscending }
     }
 
+    private static func sanitizeAlias(_ raw: String) -> String {
+        let filtered = raw.filter { $0.isLetter || $0.isNumber || " -_.".contains($0) }
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(filtered.prefix(32))
+    }
+
     private static func control(_ item:EntityRow,name:String,model:String) -> HomeBinding? {
         let id = item.entity_id
         guard item.disabled_by == nil, HomeBinding.validID(id), !name.isEmpty else { return nil }
-        let feature = (item.original_name ?? "").trimmingCharacters(in:.whitespaces)
-        let alias:String
-        if id.hasPrefix("light."), ["Light","灯","灯光","照明"].contains(feature),
-           model.contains(".light.") || model.contains(".ceiling.") || model.contains(".lamp.") {
-            alias = name.hasSuffix("灯") ? name : name + "智能灯"
-        } else if id.hasPrefix("switch."), model.contains(".switch.") || model.contains(".ctrl_") {
-            if feature == "开关 开关" { alias = name }
-            else if feature == "Left Switch Service 开关" || (feature.hasPrefix("左键-") && feature.hasSuffix(" 开关")) { alias = name + "左键" }
-            else if feature == "Right Switch Service 开关" || (feature.hasPrefix("右键-") && feature.hasSuffix(" 开关")) { alias = name + "右键" }
-            else { return nil }
-        } else { return nil }
-        guard !alias.contains("="), !alias.contains(where:\.isNewline) else { return nil }
-        return try? HomeBinding.parse(alias + "=" + id).first
+        let feature = (item.name ?? item.original_name ?? "").trimmingCharacters(in:.whitespaces)
+        let origFeature = (item.original_name ?? "").trimmingCharacters(in: .whitespaces)
+        let lowerModel = model.lowercased()
+        let lowerFeature = feature.lowercased()
+        let lowerID = id.lowercased()
+        let isXiaomi = item.platform.lowercased() == "xiaomi_home"
+
+        // Never expose camera status LEDs or camera internal switches as room controls.
+        let isCameraOrIndicator = lowerModel.contains("camera")
+            || lowerFeature.contains("指示灯")
+            || lowerFeature.contains("indicator")
+            || lowerFeature.contains("status led")
+
+        let alias: String
+        if id.hasPrefix("light.") {
+            guard !isCameraOrIndicator else { return nil }
+            if isXiaomi {
+                guard ["Light","灯","灯光","照明"].contains(origFeature),
+                      model.contains(".light.") || model.contains(".ceiling.") || model.contains(".lamp.") else { return nil }
+                alias = name.hasSuffix("灯") ? name : name + "智能灯"
+            } else {
+                alias = name.hasSuffix("灯") ? name : name + "灯"
+            }
+        } else if id.hasPrefix("switch.") {
+            guard !isCameraOrIndicator else { return nil }
+            if origFeature == "开关 开关" {
+                guard !isXiaomi || model.contains(".switch.") || model.contains(".ctrl_") else { return nil }
+                alias = name
+            } else if origFeature == "Left Switch Service 开关" || (origFeature.hasPrefix("左键-") && origFeature.hasSuffix(" 开关")) {
+                guard !isXiaomi || model.contains(".switch.") || model.contains(".ctrl_") else { return nil }
+                alias = name + "左键"
+            } else if origFeature == "Right Switch Service 开关" || (origFeature.hasPrefix("右键-") && origFeature.hasSuffix(" 开关")) {
+                guard !isXiaomi || model.contains(".switch.") || model.contains(".ctrl_") else { return nil }
+                alias = name + "右键"
+            } else if !isXiaomi {
+                let isWallOrPowerSwitch = lowerModel.contains("switch") || lowerModel.contains("ctrl_")
+                    || lowerModel.contains("relay") || lowerModel.contains("plug")
+                    || name.contains("灯") || name.contains("开关") || name.contains("插座")
+                guard isWallOrPowerSwitch else { return nil }
+                alias = name
+            } else {
+                return nil
+            }
+        } else if id.hasPrefix("climate.") {
+            let hasClimateWord = ["空调", "暖气", "地暖", "温控", "新风"].contains(where: name.contains)
+            alias = hasClimateWord ? name : name + "空调"
+        } else if id.hasPrefix("cover.") {
+            let hasCoverWord = ["窗帘", "卷帘", "百叶", "遮阳", "幕布", "车库门"].contains(where: name.contains)
+            alias = hasCoverWord ? name : name + "窗帘"
+        } else if id.hasPrefix("fan.") {
+            let hasFanWord = ["风扇", "电扇", "吊扇", "净化器", "新风"].contains(where: name.contains)
+            alias = hasFanWord ? name : name + "风扇"
+        } else if id.hasPrefix("sensor.") {
+            let suffix: String?
+            if lowerID.contains("temperature") || lowerFeature.contains("温度") || lowerFeature.contains("temperature") {
+                suffix = name.contains("温度") ? "" : "温度"
+            } else if lowerID.contains("humidity") || lowerFeature.contains("湿度") || lowerFeature.contains("humidity") {
+                suffix = name.contains("湿度") ? "" : "湿度"
+            } else if lowerID.contains("pm25") || lowerID.contains("pm2_5") || lowerFeature.contains("pm2.5") || lowerFeature.contains("pm25") {
+                suffix = name.uppercased().contains("PM2.5") ? "" : "PM2.5"
+            } else if lowerID.contains("co2") || lowerID.contains("carbon_dioxide") || lowerFeature.contains("co2") || lowerFeature.contains("二氧化碳") {
+                suffix = name.uppercased().contains("CO2") ? "" : "CO2"
+            } else if lowerID.contains("aqi") || lowerFeature.contains("空气质量") || lowerFeature.contains("aqi") {
+                suffix = name.contains("空气质量") ? "" : "空气质量"
+            } else if lowerID.contains("battery") || lowerFeature.contains("电量") || lowerFeature.contains("battery") {
+                suffix = name.contains("电量") ? "" : "电量"
+            } else {
+                suffix = nil
+            }
+            guard let resolvedSuffix = suffix else { return nil }
+            alias = name + resolvedSuffix
+        } else if id.hasPrefix("media_player.") {
+            alias = name
+        } else if id.hasPrefix("lock.") {
+            alias = name.contains("锁") ? name : name + "门锁"
+        } else if id.hasPrefix("alarm_control_panel.") {
+            alias = name.contains("安防") || name.contains("报警") ? name : name + "安防"
+        } else {
+            return nil
+        }
+
+        let cleanAlias = sanitizeAlias(alias)
+        guard !cleanAlias.isEmpty, !cleanAlias.contains("="), !cleanAlias.contains(where: \.isNewline) else { return nil }
+        return try? HomeBinding.parse(cleanAlias + "=" + id).first
     }
 
     /// Never replace a manually named circuit or guess between duplicate names.
@@ -200,7 +287,7 @@ public struct HomeTargets:Sendable {
             }
             if let device = devices.first(where: { (displayNames[$0.name] ?? $0.name) == step.text || $0.name == step.text }) {
                 if seen.insert(device.entity).inserted {
-                    steps.append(ToolCall(step.action, value: step.value, text: device.name))
+                    steps.append(ToolCall(step.action, value: step.value, text: device.name, scope: step.scope))
                 }
                 continue
             }
@@ -209,7 +296,7 @@ public struct HomeTargets:Sendable {
                 throw Problem.message("未能确认灯具，未执行。目标为" + devices.map(\.name).joined(separator:"、"))
             }
             for device in expanded where seen.insert(device.entity).inserted {
-                steps.append(ToolCall(step.action, value: step.value, text: device.name))
+                steps.append(ToolCall(step.action, value: step.value, text: device.name, scope: step.scope))
             }
         }
         return Plan(reply:plan.reply,steps:steps)

@@ -1387,6 +1387,32 @@ final class LocalVoicePipeline {
         }
     }
 
+    /// Returns the configured external local ASR provider if enabled and permitted by `DataPolicy`.
+    func validatedExternalASRProvider(controller: Controller) -> (any LocalASRProvider)? {
+        guard asrMode == .externalOpenAICompatible,
+              asrConfigError == nil,
+              let asr = externalASR else { return nil }
+        if let endpoint = asrEndpoint ?? (asr as? OpenAICompatibleASR)?.endpoint {
+            guard (try? controller.dataPolicy.validateSpeechEndpoint(endpoint, allowLAN: controller.allowLAN)) != nil else {
+                return nil
+            }
+        }
+        return asr
+    }
+
+    /// Returns the configured external local TTS provider & cache namespace if enabled and permitted by `DataPolicy`.
+    func validatedExternalTTSProvider(controller: Controller) -> (provider: any LocalTTSProvider, namespace: String)? {
+        guard ttsMode == .externalOpenAICompatible,
+              ttsConfigError == nil,
+              let tts = externalTTS else { return nil }
+        if let endpoint = ttsEndpoint ?? (tts as? OpenAICompatibleTTS)?.endpoint {
+            guard (try? controller.dataPolicy.validateSpeechEndpoint(endpoint, allowLAN: controller.allowLAN)) != nil else {
+                return nil
+            }
+        }
+        return (tts, cacheNamespace(for: tts))
+    }
+
     private func resolveAndValidateTTS(controller: Controller) throws -> any LocalTTSProvider {
         switch ttsMode {
         case .externalOpenAICompatible:

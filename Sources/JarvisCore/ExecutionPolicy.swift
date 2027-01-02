@@ -463,30 +463,37 @@ public enum ExecutionPolicy {
         return fixtures.filter { matchedEntities.contains($0.entity) }
     }
 
-    /// Home Assistant entity domains that are always treated as sensitive, independent of the user-facing name.
-    /// Most are not yet writable through `HomeHub` (its whitelist is `light`/`switch`/`scene`), but classifying them
-    /// here means future domain support inherits the strict default instead of relying on Chinese name keywords.
+    /// Home Assistant entity domains that are ALWAYS treated as security-critical / irreversible
+    /// (`irreversibleOrSensitive`), independent of the user-facing name or confirmation mode.
+    /// Even in `autonomous` mode, writes to these domains ALWAYS require explicit confirmation.
     public static let sensitiveEntityDomains: Set<String> = [
-        "lock", "cover", "alarm_control_panel", "climate", "valve",
+        "lock", "alarm_control_panel", "valve",
         "water_heater", "camera", "siren", "vacuum", "humidifier"
     ]
 
-    /// Returns true if the bound device is a sensitive non-lighting control (e.g., lock, breaker, alarm).
+    /// Domains whose writes are hard security red lines (`irreversibleOrSensitive`).
+    public static let securityRedLineDomains: Set<String> = [
+        "lock", "alarm_control_panel", "valve", "siren"
+    ]
+
+    /// Returns true if the bound device is a sensitive control (e.g., lock, alarm, breaker, unknown relay).
     ///
     /// Classification is driven by the Home Assistant entity domain first:
     /// - `scene.*` / `iphone.*`: never sensitive here (scenes follow their own confirmation rule).
-    /// - Sensitive domains (`lock.*`, `cover.*`, `climate.*`, ...): always sensitive.
-    /// - `light.*`: never sensitive — a light is a light, so names like 「门厅灯」「窗边灯」 no longer force confirmation.
+    /// - `sensor.*`: strictly read-only (writes are hard-denied before confirmation).
+    /// - Security/sensitive domains (`lock.*`, `alarm_control_panel.*`, `valve.*`, `siren.*`, ...): always sensitive.
+    /// - Everyday reversible home domains (`light.*`, `climate.*`, `cover.*`, `fan.*`, `media_player.*`): non-sensitive
+    ///   (follow `confirmationMode` for standard / batch / strict rules).
     /// - `switch.*`: HA switches are generic relays that may drive anything, so the name is the only signal left.
     ///   A sensitive keyword escalates; otherwise only switches bound as room lighting or clearly named as a
     ///   light/wall switch are treated as non-sensitive. Unknown switches default to sensitive.
     /// - Any other/unknown domain: sensitive (fail closed).
     public static func isSensitiveDevice(_ device: HomeBinding, rooms: [RoomLighting: String] = [:]) -> Bool {
-        if device.isScene { return false }
+        if device.isScene || device.isSensor { return false }
         let domain = device.entity.split(separator: ".", maxSplits: 1).first.map(String.init) ?? ""
         if sensitiveEntityDomains.contains(domain) { return true }
         switch domain {
-        case "light":
+        case "light", "climate", "cover", "fan", "media_player":
             return false
         case "switch":
             if sensitiveDeviceKeywords.contains(where: { device.name.contains($0) }) {
@@ -518,13 +525,12 @@ public enum ExecutionPolicy {
         guard !steps.isEmpty else {
             return .allow(risk: .readOnly, resolvedHome: [])
         }
-        guard steps.allSatisfy(\.valid) else {
-            return .deny(message: "刚才没太听明白具体怎么操作，麻烦再说一遍。")
-        }
-
         // 1. High-risk irreversible Mac operations (shutdown/restart/sleep/force-quit/delete-file/desktop-write):
         //    NEVER allowed for restricted roles or in compatible mode; ALWAYS require confirmation elsewhere.
         if steps.contains(where: { $0.action.isMacDangerous }) {
+            guard steps.allSatisfy(\.valid) else {
+                return .deny(message: "刚才没太听明白具体怎么操作，麻烦再说一遍。")
+            }
             if memberRole.isRestricted {
                 return .deny(message: FamilyRole.restrictedActionPrompt)
             }
@@ -544,6 +550,9 @@ public enum ExecutionPolicy {
 
         // 2. Desktop GUI actions: blocked for restricted roles and in compatible mode; gated by desktopEnabled elsewhere.
         if steps.contains(where: { $0.action.desktop }) {
+            guard steps.allSatisfy(\.valid) else {
+                return .deny(message: "刚才没太听明白具体怎么操作，麻烦再说一遍。")
+            }
             if memberRole.isRestricted {
                 return .deny(message: FamilyRole.restrictedActionPrompt)
             }
@@ -557,7 +566,9 @@ public enum ExecutionPolicy {
             return .allow(risk: hasGuiWrite ? .irreversibleOrSensitive : .highRiskWrite, resolvedHome: [])
         }
 
-        // 2. Household actions: code-level device scope verification + configurable confirmation policy.
+        // 2b. Household actions: code-level device scope verification + configurable confirmation policy.
+        //    Check household actions before generic `steps.allSatisfy(\.valid)` so sensor write refusals and
+        //    out-of-range climate temperature rejections produce domain-specific Chinese explanations.
         if steps.contains(where: { $0.action.household }) {
             let allowedPool = effectiveBindings(
                 bound: bindings,
@@ -593,7 +604,7 @@ public enum ExecutionPolicy {
                 var seenInStep = Set<String>()
                 for device in matchedDevices {
                     guard seenInStep.insert(device.entity).inserted else { continue }
-                    let normalizedCall = ToolCall(step.action, value: step.value, text: device.name)
+                    let normalizedCall = ToolCall(step.action, value: step.value, text: device.name, scope: step.scope)
                     let description: String
                     do {
                         description = try device.describe(normalizedCall)
@@ -626,13 +637,17 @@ public enum ExecutionPolicy {
 
             let isBatchWrite = writeSteps.count >= 2
             let hasScene = writeSteps.contains { $0.call.action == .homeScene || $0.device.isScene }
-            let hasSensitive = writeSteps.contains { isSensitiveDevice($0.device, rooms: rooms) }
+            let hasSecurityRedLine = writeSteps.contains { step in
+                let domain = step.device.entity.split(separator: ".", maxSplits: 1).first.map(String.init) ?? ""
+                return securityRedLineDomains.contains(domain)
+            }
+            let hasSensitive = hasSecurityRedLine || writeSteps.contains { isSensitiveDevice($0.device, rooms: rooms) }
 
             let needsConfirmation: Bool
             switch confirmationMode {
             case .autonomous:
-                // Default trusted mode: single-device, batch lighting, and regular scenes execute directly;
-                // only truly sensitive non-lighting devices (locks, breakers, alarms) still prompt.
+                // Default trusted mode: single-device, batch reversible home controls, and regular scenes execute directly;
+                // locks, alarms, valves, and sensitive switches ALWAYS require confirmation.
                 needsConfirmation = hasSensitive
             case .highRiskOnly:
                 needsConfirmation = isBatchWrite || hasScene || hasSensitive
@@ -642,11 +657,16 @@ public enum ExecutionPolicy {
 
             if needsConfirmation {
                 let prompt = confirmationPrompt(for: writeSteps)
-                return .requireConfirmation(risk: .highRiskWrite, prompt: prompt, resolvedHome: resolved)
+                let confirmRisk: ExecutionRiskLevel = hasSecurityRedLine ? .irreversibleOrSensitive : .highRiskWrite
+                return .requireConfirmation(risk: confirmRisk, prompt: prompt, resolvedHome: resolved)
             }
 
             let risk: ExecutionRiskLevel = (isBatchWrite || hasScene || hasSensitive) ? .highRiskWrite : .standardWrite
             return .allow(risk: risk, resolvedHome: resolved)
+        }
+
+        guard steps.allSatisfy(\.valid) else {
+            return .deny(message: "刚才没太听明白具体怎么操作，麻烦再说一遍。")
         }
 
         // 3. Low-risk local memory operations (no confirmation required; pure local personal memory).
