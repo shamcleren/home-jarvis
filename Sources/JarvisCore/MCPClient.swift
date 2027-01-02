@@ -483,6 +483,24 @@ public actor MCPRegistry {
         return (found, errors)
     }
 
+    /// Returns whether the named MCP tool is explicitly declared/inferred read-only.
+    /// Returns `nil` when the server or tool cannot be resolved (callers should fail closed for restricted roles).
+    public func isToolReadOnly(serverName: String, toolName: String) async -> Bool? {
+        guard let cfg = configs.first(where: { $0.enabled && ($0.name == serverName || $0.id == serverName) }) else {
+            return nil
+        }
+        if let existing = cachedTools.first(where: { $0.serverID == cfg.id && $0.name == toolName }) {
+            return existing.isReadOnly
+        }
+        guard let client = try? clientFor(cfg),
+              let discovered = try? await client.listTools() else {
+            return nil
+        }
+        cachedTools.removeAll { $0.serverID == cfg.id }
+        cachedTools.append(contentsOf: discovered)
+        return discovered.first(where: { $0.name == toolName })?.isReadOnly
+    }
+
     public func call(
         serverName: String,
         toolName: String,

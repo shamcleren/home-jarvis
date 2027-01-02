@@ -62,13 +62,16 @@ final class Controller {
     @ObservationIgnored let serviceSupervisor: ServiceSupervisor
     @ObservationIgnored let visionRouter: VisionRouter
     @ObservationIgnored let wakeWordEngine: WakeWordEngine
+    @ObservationIgnored var cloudKeyLoader: (CloudModel) -> String? = BrainSettings.load
+    @ObservationIgnored var compatibleCredentialStore: CompatibleSettings.CredentialStore = .keychain
+    @ObservationIgnored var speechCredentialStore: LocalSpeechSettings.CredentialStore = .keychain
     @ObservationIgnored private(set) var visionAuditRecordedThisTurn = false
     @ObservationIgnored private var configAuditRecordedThisTurn = false
     @ObservationIgnored private let familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider?
     @ObservationIgnored var onTimerAlert: ((FamilyTimerItem, String, Bool) -> Void)?
     @ObservationIgnored private let dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)?
-    @ObservationIgnored let knowledgeVault = LocalKnowledgeVault(config: KnowledgeVaultConfig.load())
-    @ObservationIgnored let mcpRegistry = MCPRegistry(configs: MCPServerConfig.loadAll())
+    @ObservationIgnored var knowledgeVault = LocalKnowledgeVault(config: KnowledgeVaultConfig.load())
+    @ObservationIgnored var mcpRegistry = MCPRegistry(configs: MCPServerConfig.loadAll())
     var librarySearchRoots: [String] = LibrarySearchSettings.loadRoots()
     var persona: AssistantPersona = AssistantPersona.load()
     var visionSettings: LocalVisionSettings = LocalVisionSettings.load()
@@ -489,6 +492,201 @@ final class Controller {
         realtimeHub.notifyModelChanged()
     }
 
+    /// Unified bidirectional mode-switch entry shared by conversational `assistant_config`,
+    /// the floating Mini Dock context menu (`QuickPalette`), and Settings (`BrainSettings`).
+    /// Rejects `.realtime` without a valid OpenAI key without mutating existing state,
+    /// and persists every setting so `restoreBrain()` reproduces the exact same state after restart.
+    func switchDataPolicy(
+        _ policy: DataPolicy,
+        allowLAN: Bool? = nil,
+        defaults: UserDefaults? = nil,
+        compatibleStore: CompatibleSettings.CredentialStore? = nil,
+        speechStore: LocalSpeechSettings.CredentialStore? = nil,
+        cloudKeyLoader: ((CloudModel) -> String?)? = nil
+    ) throws {
+        let targetDefaults = defaults ?? userDefaults ?? .standard
+        let nextAllowLAN = allowLAN ?? self.allowLAN
+        let targetCompatStore = compatibleStore ?? self.compatibleCredentialStore
+        let targetSpeechStore = speechStore ?? self.speechCredentialStore
+        let keyLoader = cloudKeyLoader ?? self.cloudKeyLoader
+
+        switch policy {
+        case .realtime:
+            let openAIKey = (keyLoader(.luna) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !openAIKey.isEmpty else {
+                throw Problem.message("还没有保存 OpenAI 密钥，请先在 Mac 大脑设置中填入 OpenAI 密钥后再切到实时语音模式。")
+            }
+
+            CompatibleSettings.disable(in: targetDefaults)
+            compatibleBrain = nil
+            BrainSettings.saveDataPolicy(.realtime, allowLAN: nextAllowLAN, to: targetDefaults)
+            self.dataPolicy = .realtime
+            self.allowLAN = nextAllowLAN
+
+            let cloudBrain = resolveCloudBrainForSwitch(
+                defaults: targetDefaults,
+                openAIKey: openAIKey,
+                keyLoader: keyLoader,
+                persistSelection: true
+            )
+            let visionEnabled = targetDefaults.object(forKey: "jarvis.cloudVision") as? Bool ?? true
+            configure(cloudBrain, vision: visionEnabled)
+
+            let rtModel = targetDefaults.string(forKey: BrainSettings.realtimeModelPreference)
+                .flatMap(RealtimeModel.init(rawValue:)) ?? realtimeModel
+            let rtVoice = targetDefaults.string(forKey: BrainSettings.realtimeVoicePreference)
+                .flatMap(RealtimeVoice.init(rawValue:)) ?? realtimeVoice
+            targetDefaults.set(true, forKey: BrainSettings.realtimeEnabledPreference)
+            targetDefaults.set(rtModel.rawValue, forKey: BrainSettings.realtimeModelPreference)
+            targetDefaults.set(rtVoice.rawValue, forKey: BrainSettings.realtimeVoicePreference)
+            configureRealtime(enabled: true, model: rtModel, voice: rtVoice, apiKey: openAIKey)
+
+        case .local:
+            BrainSettings.saveDataPolicy(.local, allowLAN: nextAllowLAN, to: targetDefaults)
+            targetDefaults.set(false, forKey: BrainSettings.realtimeEnabledPreference)
+            self.dataPolicy = .local
+            self.allowLAN = nextAllowLAN
+
+            configureRealtime(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
+            configure(nil, vision: false)
+
+            if let restored = tryRestoreSavedCompatible(
+                from: targetDefaults,
+                store: targetCompatStore,
+                policy: .local,
+                allowLAN: nextAllowLAN
+            ) {
+                configureCompatible(restored)
+            } else {
+                CompatibleSettings.disable(in: targetDefaults)
+            }
+            restoreLocalSpeech(
+                defaults: targetDefaults,
+                speechStore: targetSpeechStore,
+                policy: .local,
+                allowLAN: nextAllowLAN
+            )
+
+        case .hybrid:
+            BrainSettings.saveDataPolicy(.hybrid, allowLAN: nextAllowLAN, to: targetDefaults)
+            targetDefaults.set(false, forKey: BrainSettings.realtimeEnabledPreference)
+            self.dataPolicy = .hybrid
+            self.allowLAN = nextAllowLAN
+
+            configureRealtime(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
+
+            if let existing = compatibleBrain {
+                if !existing.endpoint.isAllowed(by: .hybrid, allowLAN: nextAllowLAN) {
+                    clearBrainSessionState()
+                    compatibleBrain = nil
+                    CompatibleSettings.disable(in: targetDefaults)
+                }
+            }
+            if compatibleBrain == nil && brain == nil {
+                if let (savedModel, savedVisual) = BrainSettings.selection(targetDefaults),
+                   let savedKey = keyLoader(savedModel)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !savedKey.isEmpty {
+                    let effectiveVisual = (savedVisual.isGoogle == savedModel.isGoogle || !(keyLoader(savedVisual) ?? "").isEmpty)
+                        ? savedVisual : savedModel.visualDefault
+                    let cloudBrain = BrainSettings.brain(
+                        model: savedModel,
+                        visual: effectiveVisual,
+                        key: savedKey,
+                        loadKey: keyLoader
+                    )
+                    configure(cloudBrain, vision: targetDefaults.object(forKey: "jarvis.cloudVision") as? Bool ?? true)
+                } else if let restored = tryRestoreSavedCompatible(
+                    from: targetDefaults,
+                    store: targetCompatStore,
+                    policy: .hybrid,
+                    allowLAN: nextAllowLAN
+                ) {
+                    configureCompatible(restored)
+                }
+            }
+            restoreLocalSpeech(
+                defaults: targetDefaults,
+                speechStore: targetSpeechStore,
+                policy: .hybrid,
+                allowLAN: nextAllowLAN
+            )
+        }
+
+        Task { @MainActor in
+            await mcpRegistry.updatePolicy(policy, allowLAN: nextAllowLAN)
+        }
+        if let pair = pairing, pair.host != "127.0.0.1", pair.remoteHost != nil, !policy.allowsRemoteFallback {
+            start(pair.host, show: false)
+        }
+        configRevision &+= 1
+        realtimeHub.notifyModelChanged()
+    }
+
+    private func resolveCloudBrainForSwitch(
+        defaults: UserDefaults,
+        openAIKey: String,
+        keyLoader: (CloudModel) -> String?,
+        persistSelection: Bool
+    ) -> CloudBrain {
+        let chosenModel: CloudModel
+        let chosenVisual: CloudModel
+        let chosenKey: String
+        if let (savedModel, savedVisual) = BrainSettings.selection(defaults),
+           let savedKey = keyLoader(savedModel)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !savedKey.isEmpty {
+            chosenModel = savedModel
+            let hasVisualKey = savedVisual.isGoogle == savedModel.isGoogle
+                || !(keyLoader(savedVisual)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            chosenVisual = hasVisualKey ? savedVisual : savedModel.visualDefault
+            chosenKey = savedKey
+        } else if let existing = brain,
+                  let existingKey = keyLoader(existing.model)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !existingKey.isEmpty {
+            chosenModel = existing.model
+            chosenVisual = existing.visualModel
+            chosenKey = existingKey
+        } else {
+            chosenModel = .luna
+            chosenVisual = CloudModel.luna.visualDefault
+            chosenKey = openAIKey
+        }
+        if persistSelection {
+            defaults.set(chosenModel.rawValue, forKey: BrainSettings.preference)
+            defaults.set(chosenVisual.rawValue, forKey: BrainSettings.visualPreference)
+        }
+        return BrainSettings.brain(model: chosenModel, visual: chosenVisual, key: chosenKey, loadKey: keyLoader)
+    }
+
+    private func tryRestoreSavedCompatible(
+        from defaults: UserDefaults,
+        store: CompatibleSettings.CredentialStore,
+        policy: DataPolicy,
+        allowLAN: Bool
+    ) -> CompatibleBrain? {
+        guard let rawAddress = defaults.string(forKey: CompatibleSettings.addressPreference)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawAddress.isEmpty,
+              let rawModel = defaults.string(forKey: CompatibleSettings.modelPreference)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawModel.isEmpty,
+              let endpoint = try? CompatibleEndpoint(rawAddress),
+              endpoint.isAllowed(by: policy, allowLAN: allowLAN) else {
+            return nil
+        }
+        defaults.set(true, forKey: CompatibleSettings.enabledPreference)
+        do {
+            return try CompatibleSettings.restore(
+                from: defaults,
+                store: store,
+                policy: policy,
+                allowLAN: allowLAN
+            )
+        } catch {
+            CompatibleSettings.disable(in: defaults)
+            return nil
+        }
+    }
+
     func configureLocalSpeech(
         asrMode: LocalSpeechSettings.ASRMode,
         externalASR: (any LocalASRProvider)?,
@@ -569,11 +767,14 @@ final class Controller {
         defaults: UserDefaults = .standard,
         compatibleStore: CompatibleSettings.CredentialStore = .keychain,
         speechStore: LocalSpeechSettings.CredentialStore = .keychain,
-        cloudKeyLoader: (CloudModel) -> String? = BrainSettings.load
+        cloudKeyLoader: @escaping (CloudModel) -> String? = BrainSettings.load
     ) {
         guard !restored else { return }
         restored = true
         userDefaults = defaults
+        self.compatibleCredentialStore = compatibleStore
+        self.speechCredentialStore = speechStore
+        self.cloudKeyLoader = cloudKeyLoader
         movieFullScreen = defaults.object(forKey:"jarvis.movieFullScreen") as? Bool ?? true
         automatic = defaults.object(forKey:"jarvis.autoDesktop") as? Bool ?? true
         confirmationMode = ExecutionPolicy.loadConfirmationMode(in: defaults)
@@ -584,9 +785,7 @@ final class Controller {
         roomAliases = RoomAliasStore.load(from: defaults)
         librarySearchRoots = LibrarySearchSettings.loadRoots(from: defaults)
 
-        let resolvedPolicy = withoutActuallyEscaping(cloudKeyLoader) { escapingLoader in
-            BrainSettings.dataPolicy(defaults, loadKey: escapingLoader)
-        }
+        let resolvedPolicy = BrainSettings.dataPolicy(defaults, loadKey: cloudKeyLoader)
         let resolvedAllowLAN = BrainSettings.allowLAN(defaults)
         dataPolicy = resolvedPolicy
         allowLAN = resolvedAllowLAN
@@ -600,6 +799,32 @@ final class Controller {
             policy: resolvedPolicy,
             allowLAN: resolvedAllowLAN
         )
+
+        // When the user explicitly switched to `.realtime`, never let a stale `CompatibleSettings.enabled`
+        // flag trap startup back in local compatible mode if an OpenAI key is available.
+        // Strictly avoid touching `cloudKeyLoader` outside `.realtime` (or when realtime is explicitly disabled).
+        let realtimeExplicitlyDisabled = (defaults.object(forKey: BrainSettings.realtimeEnabledPreference) as? Bool) == false
+        var cachedOpenAIKey: String?
+        func loadOpenAIKeyOnce() -> String {
+            if let cached = cachedOpenAIKey { return cached }
+            let loaded = (cloudKeyLoader(.luna) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            cachedOpenAIKey = loaded
+            return loaded
+        }
+
+        let explicitRealtimePolicy = BrainSettings.savedDataPolicy(defaults) == .realtime
+        let preferRealtimeOverStaleCompatible: Bool
+        if explicitRealtimePolicy && !realtimeExplicitlyDisabled && CompatibleSettings.enabled(in: defaults) {
+            let key = loadOpenAIKeyOnce()
+            if !key.isEmpty {
+                CompatibleSettings.disable(in: defaults)
+                preferRealtimeOverStaleCompatible = true
+            } else {
+                preferRealtimeOverStaleCompatible = false
+            }
+        } else {
+            preferRealtimeOverStaleCompatible = false
+        }
 
         if CompatibleSettings.enabled(in: defaults) {
             desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? false
@@ -634,7 +859,9 @@ final class Controller {
         }
 
         let selection = BrainSettings.selection(defaults)
-        desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool ?? (selection != nil)
+        let shouldAutoPopulateRealtimeCloud = explicitRealtimePolicy && !realtimeExplicitlyDisabled && selection == nil
+        desktopEnabled = defaults.object(forKey:"jarvis.desktop") as? Bool
+            ?? (selection != nil || preferRealtimeOverStaleCompatible || shouldAutoPopulateRealtimeCloud)
         if let (model,visual) = selection {
             configure(
                 BrainSettings.brain(
@@ -645,12 +872,27 @@ final class Controller {
                 ),
                 vision: defaults.object(forKey:"jarvis.cloudVision") as? Bool ?? true
             )
+        } else if shouldAutoPopulateRealtimeCloud || preferRealtimeOverStaleCompatible {
+            let key = loadOpenAIKeyOnce()
+            if !key.isEmpty {
+                let cloudBrain = resolveCloudBrainForSwitch(
+                    defaults: defaults,
+                    openAIKey: key,
+                    keyLoader: cloudKeyLoader,
+                    persistSelection: false
+                )
+                configure(cloudBrain, vision: defaults.object(forKey:"jarvis.cloudVision") as? Bool ?? true)
+            }
         }
         if resolvedPolicy.allowsRealtimeCloud,
-           defaults === UserDefaults.standard || defaults.object(forKey: BrainSettings.realtimeEnabledPreference) != nil {
-            let rt = BrainSettings.realtimeSelection(defaults, loadKey: cloudKeyLoader)
+           defaults === UserDefaults.standard
+            || defaults.object(forKey: BrainSettings.realtimeEnabledPreference) != nil
+            || explicitRealtimePolicy {
+            let rt = BrainSettings.realtimeSelection(defaults, loadKey: { model in
+                model == .luna ? loadOpenAIKeyOnce() : cloudKeyLoader(model)
+            })
             configureRealtime(enabled: rt.enabled, model: rt.model, voice: rt.voice,
-                              apiKey: rt.enabled ? (cloudKeyLoader(.luna) ?? "") : "")
+                              apiKey: rt.enabled ? loadOpenAIKeyOnce() : "")
         } else {
             configureRealtime(enabled: false, model: realtimeModel, voice: realtimeVoice, apiKey: "")
         }
@@ -3112,6 +3354,9 @@ final class Controller {
     }
 
     func performMacTool(action: String, app: String?) async throws -> String {
+        if activeMemberRole.isRestricted {
+            throw Problem.message(FamilyRole.restrictedActionPrompt)
+        }
         if action == "system_status" {
             let decision = ExecutionPolicy.evaluate(
                 [ToolCall(.macSystemStatus)],
@@ -3187,6 +3432,36 @@ final class Controller {
         argument: String,
         progress: @escaping @MainActor (String, JarvisActivity, Bool, String?) -> Void
     ) async throws -> String {
+        guard !activeMemberRole.isRestricted else {
+            throw Problem.message(FamilyRole.restrictedActionPrompt)
+        }
+        if task == "inspect_screen" {
+            guard ExecutionPolicy.canCaptureMacScreen(memberRole: activeMemberRole) else {
+                throw Problem.message(FamilyRole.restrictedActionPrompt)
+            }
+            guard !busy else { throw Problem.message("Mac 正在执行另一项桌面任务，请稍候") }
+            busy = true
+            defer { busy = false }
+            progress("我看看电脑屏幕…", .looking, false, nil)
+            let result = try await visionRouter.inspectMacScreen(
+                question: argument,
+                memberRole: activeMemberRole,
+                memberName: memberName,
+                policy: dataPolicy,
+                allowLAN: allowLAN,
+                localSettings: visionSettings,
+                cloudBrain: brain,
+                cloudVisionEnabled: cloudVision,
+                auditSource: .iphone,
+                auditStore: auditLogStore
+            )
+            if result.warning {
+                throw Problem.message(result.answer)
+            }
+            progress("\(VisionScene.macScreen.label)（\(result.provider)）", .looking, true, nil)
+            return result.answer
+        }
+
         guard desktopEnabled else { throw Problem.message("请先在 Mac 控制台开启「桌面控制」") }
         guard cloudVision else { throw Problem.message("请先在 Mac 大脑设置中开启云端视觉") }
         guard !busy else { throw Problem.message("Mac 正在执行另一项桌面任务，请稍候") }
@@ -3223,23 +3498,6 @@ final class Controller {
         case "click_element":
             try await run(.click(argument))
             return pending.map { "待确认：\($0.summary)" } ?? (lastOutcome.isEmpty ? "已点击「\(argument)」" : lastOutcome)
-        case "inspect_screen":
-            guard let visionBrain = brain ?? BrainSettings.loadOpenAIKey().map({ CloudBrain(model: .terra, key: $0) }) else {
-                throw Problem.message("未配置视觉模型密钥")
-            }
-            let foreground = NSWorkspace.shared.frontmostApplication
-            let inspectTarget: NSRunningApplication?
-            if let fg = foreground, fg.processIdentifier != getpid(), WindowWatch.allowed(fg) {
-                inspectTarget = fg
-                target = fg
-            } else {
-                inspectTarget = target
-            }
-            guard let inspectTarget else { throw Problem.message("请先打开需要查看的应用窗口") }
-            guard WindowWatch.allowed(inspectTarget) else { throw Problem.message("此应用受保护，无法上传窗口") }
-            progress("我看看\(inspectTarget.localizedName ?? "屏幕")上有什么…", .looking, false, inspectTarget.localizedName)
-            let frame = try await Desktop.capture(inspectTarget, front: true)
-            return try await visionBrain.inspect(argument, jpeg: frame.jpeg)
         default:
             throw Problem.message("未知的桌面视觉任务：\(task)")
         }
@@ -3483,8 +3741,12 @@ final class Controller {
                     if requestedPolicy != nil || payload.allowLAN != nil {
                         let nextPolicy = requestedPolicy ?? dataPolicy
                         let nextAllowLAN = payload.allowLAN ?? allowLAN
-                        BrainSettings.saveDataPolicy(nextPolicy, allowLAN: nextAllowLAN, to: defaults)
-                        applyDataPolicy(nextPolicy, allowLAN: nextAllowLAN)
+                        try switchDataPolicy(
+                            nextPolicy,
+                            allowLAN: nextAllowLAN,
+                            defaults: defaults,
+                            speechStore: speechStore
+                        )
                         if let requestedPolicy {
                             let label: String = switch requestedPolicy {
                             case .local: "仅本地模式"

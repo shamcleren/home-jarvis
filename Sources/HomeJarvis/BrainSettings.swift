@@ -126,6 +126,32 @@ enum BrainSettings {
         load(.luna)
     }
 
+    static func syncDraftForPolicyChange(
+        _ policy: DataPolicy,
+        mode: inout BrainPanel.Mode,
+        realtimeEnabled: inout Bool
+    ) {
+        switch policy {
+        case .local:
+            mode = .compatible
+            realtimeEnabled = false
+        case .hybrid:
+            realtimeEnabled = false
+        case .realtime:
+            mode = .cloud
+            realtimeEnabled = true
+        }
+    }
+
+    static func validateRealtimeOpenAIKey(
+        effectiveRealtime: Bool,
+        openAIKey: String
+    ) throws {
+        guard !effectiveRealtime || !openAIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw Problem.message("还没有保存 OpenAI 密钥，无法开启实时语音对话。请先选择 OpenAI 模型并保存密钥，或先取消勾选「启用实时语音对话」。")
+        }
+    }
+
     static func brain(
         model: CloudModel,
         visual: CloudModel,
@@ -451,6 +477,7 @@ struct BrainPanel: View {
             mode = .cloud
         }
         realtimeEnabled = controller.realtimeEnabled
+        realtimeModel = controller.realtimeModel
         realtimeVoice = controller.realtimeVoice
         personaStyle = controller.persona.style
         personaAssistantName = controller.persona.assistantName
@@ -689,8 +716,11 @@ struct BrainPanel: View {
                     .labelsHidden()
                     .frame(width: 240)
                     .onChange(of: dataPolicy) {
-                        if !dataPolicy.allowsRealtimeCloud { realtimeEnabled = false }
-                        if !dataPolicy.allowsCloudModels { mode = .compatible }
+                        BrainSettings.syncDraftForPolicyChange(
+                            dataPolicy,
+                            mode: &mode,
+                            realtimeEnabled: &realtimeEnabled
+                        )
                         summary = ""
                     }
                 }
@@ -769,6 +799,15 @@ struct BrainPanel: View {
                         Toggle("启用实时语音对话", isOn: $realtimeEnabled)
                             .controlSize(.small)
                         if realtimeEnabled {
+                            HStack {
+                                Text("实时模型").font(.callout)
+                                Spacer()
+                                Picker("", selection: $realtimeModel) {
+                                    ForEach(RealtimeModel.allCases, id: \.self) { Text($0.label).tag($0) }
+                                }
+                                .labelsHidden()
+                                .frame(width: 190)
+                            }
                             HStack {
                                 Text("实时音色").font(.callout)
                                 Spacer()
@@ -1667,7 +1706,7 @@ struct BrainPanel: View {
     private func resolvedOpenAIKey() -> String {
         let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
         if !model.isGoogle, !entered.isEmpty { return entered }
-        return BrainSettings.loadOpenAIKey() ?? ""
+        return (controller.cloudKeyLoader(.luna) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func load() throws -> CloudBrain {
@@ -1831,12 +1870,14 @@ struct BrainPanel: View {
                 throw Problem.message("仅实时语音模式允许开启云端实时语音")
             }
             let brain = try load()
+            let effectiveRealtime = realtimeEnabled && dataPolicy.allowsRealtimeCloud
+            let openAIKey = effectiveRealtime ? resolvedOpenAIKey() : ""
+            try BrainSettings.validateRealtimeOpenAIKey(effectiveRealtime: effectiveRealtime, openAIKey: openAIKey)
             try saveLocalSpeech(policy: dataPolicy, allowLAN: allowLAN)
             let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
             if !entered.isEmpty { try BrainSettings.save(entered, for: model) }
             CompatibleSettings.disable(in: defaults)
             BrainSettings.saveDataPolicy(dataPolicy, allowLAN: allowLAN, to: defaults)
-            let effectiveRealtime = realtimeEnabled && dataPolicy.allowsRealtimeCloud
             defaults.set(model.rawValue, forKey: BrainSettings.preference)
             defaults.set(brain.visualModel.rawValue, forKey: BrainSettings.visualPreference)
             defaults.set(effectiveRealtime, forKey: BrainSettings.realtimeEnabledPreference)
@@ -1845,7 +1886,7 @@ struct BrainPanel: View {
             controller.applyDataPolicy(dataPolicy, allowLAN: allowLAN)
             controller.configure(brain, vision: vision)
             controller.configureRealtime(enabled: effectiveRealtime, model: realtimeModel, voice: realtimeVoice,
-                                         apiKey: effectiveRealtime ? resolvedOpenAIKey() : "")
+                                         apiKey: openAIKey)
             saveExtensions()
             key = ""
             dismiss()
@@ -1867,6 +1908,7 @@ struct BrainPanel: View {
                 allowLAN: allowLAN
             )
             BrainSettings.saveDataPolicy(dataPolicy, allowLAN: allowLAN, to: defaults)
+            defaults.set(false, forKey: BrainSettings.realtimeEnabledPreference)
             controller.applyDataPolicy(dataPolicy, allowLAN: allowLAN)
             controller.configureCompatible(brain)
             saveExtensions()

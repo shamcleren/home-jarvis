@@ -412,10 +412,73 @@ final class LocalVoicePipeline {
         self.appleTTS = provider
     }
 
+    private var announcementGeneration: UInt64 = 0
+
+    func cancelAnnouncement() {
+        announcementGeneration &+= 1
+        controller?.wakeWordEngine.setPlaybackActive(false)
+    }
+
+    /// Synthesizes a spoken announcement (e.g., iPhone photo-ask answer or timer alert)
+    /// into 24kHz PCM frames and streams them to target links, strictly enforcing `DataPolicy`
+    /// and supporting clean barge-in cancellation. Returns true if at least one audio frame streamed.
+    @discardableResult
+    func speakAnnouncement(
+        turnID: UUID,
+        text: String,
+        links: [RealtimeLink]
+    ) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !links.isEmpty, let controller else { return false }
+        let ttsProvider: any LocalTTSProvider
+        do {
+            ttsProvider = try resolveAndValidateTTS(controller: controller)
+        } catch {
+            return false
+        }
+
+        announcementGeneration &+= 1
+        let token = announcementGeneration
+        var streamedAny = false
+        defer {
+            if streamedAny {
+                controller.wakeWordEngine.setPlaybackActive(false)
+            }
+        }
+
+        do {
+            for segment in Self.splitTTSSentences(trimmed) {
+                try Task.checkCancellation()
+                guard announcementGeneration == token else { return streamedAny }
+                for try await chunk in ttsProvider.synthesize(segment) {
+                    try Task.checkCancellation()
+                    guard announcementGeneration == token else { return streamedAny }
+                    guard !chunk.isEmpty else { continue }
+                    if !streamedAny {
+                        streamedAny = true
+                        controller.wakeWordEngine.setPlaybackActive(true)
+                    }
+                    for link in links {
+                        link.sendAudioDown(chunk)
+                    }
+                }
+            }
+            if streamedAny, announcementGeneration == token, !Task.isCancelled {
+                for link in links {
+                    link.send(.assistantAudioDone(turnID: turnID))
+                }
+            }
+            return streamedAny
+        } catch {
+            return streamedAny
+        }
+    }
+
     // MARK: - Persistent Link Lifecycle
 
     func startTalk(turnID: UUID, link: RealtimeLink, broadcast: (StreamEvent) -> Void) {
         // Strict barge-in: advance turn token and cancel any in-flight ASR/LLM/TTS turn before starting the new turn.
+        announcementGeneration &+= 1
         turnGeneration &+= 1
         if isActive {
             let interruptedID = activeTurnID
@@ -1112,6 +1175,7 @@ final class LocalVoicePipeline {
     }
 
     private func cancelActiveWork(notifyController: Bool, finishActiveTurnAsInterrupted: Bool) {
+        announcementGeneration &+= 1
         activeAckTask?.cancel()
         activeAckTask = nil
         activeClauseContinuation?.finish()

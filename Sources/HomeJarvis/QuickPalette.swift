@@ -219,6 +219,33 @@ struct PaletteNotice: Identifiable, Equatable {
         onNoticeChanged?(nil)
     }
 
+    /// Switches `DataPolicy` via the unified conversational config path and surfaces success/failure
+    /// through a non-blocking Toast notice (so missing OpenAI keys never fail silently).
+    @discardableResult
+    func switchDataPolicy(_ policy: DataPolicy) async -> (ok: Bool, reply: String) {
+        let phrase: String = switch policy {
+        case .local: "切到仅本地模式"
+        case .hybrid: "切到混合模式"
+        case .realtime: "切到实时语音模式"
+        }
+        let result = await controller.applyConversationalConfig(
+            phrase,
+            source: .mac,
+            speechStore: controller.speechCredentialStore
+        )
+        let prefix = result.ok ? "Jarvis  " : "切换未完成 · "
+        presentNotice(
+            PaletteNotice(
+                text: prefix + result.reply,
+                isTranscript: false,
+                isFinal: true,
+                usesScreenCaption: false
+            ),
+            autoDismissAfter: result.ok ? 5 : 8
+        )
+        return result
+    }
+
     private func receive(_ event: Feedback) {
         let inFlight = event.inProgress == true
         if inFlight && speech.isSpeaking { speech.stop() }
@@ -465,14 +492,9 @@ final class PalettePanel: NSPanel {
     }
 
     private func switchDataPolicyFromDock(_ policy: DataPolicy) {
-        let phrase: String = switch policy {
-        case .local: "切到仅本地模式"
-        case .hybrid: "切到混合模式"
-        case .realtime: "切到实时语音模式"
-        }
         Task { [weak self] in
             guard let self else { return }
-            _ = await self.vm.controller.applyConversationalConfig(phrase, source: .mac)
+            _ = await self.vm.switchDataPolicy(policy)
         }
     }
 
