@@ -318,12 +318,10 @@ final class RealtimeHub {
             && !controller.visionSettings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if controller.desktopEnabled {
             parts.append("打开应用和窗口操作调用 mac_control。")
-            if controller.cloudVision {
-                parts.append("腾讯视频搜播、解读屏幕、界面点击、Orca 发消息调用异步慢工具 desktop_task。")
-            } else if hasLocalVision {
-                parts.append("按需解读电脑屏幕可调用异步慢工具 desktop_task（inspect_screen）；腾讯视频搜播与界面点击需开启云端视觉。")
+            if controller.hasDesktopAgentVisionReady {
+                parts.append("多步操作 Mac 桌面应用（如打开优酷查看播放历史、在当前前台应用或指定 App 中搜索影片/重播、点击二级菜单、翻页滚动与结果核验）调用异步工具 desktop_task（task 填 autonomous，argument 填清晰目标，app 填目标应用名如「优酷」「Safari」「哔哩哔哩」或留空表示当前前台应用；严禁擅自切换到腾讯视频；输入只填干净关键词，禁填整句指令）。先简短自然告知「好，我帮你打开/处理一下」，完成后会自动播报真实结果。")
             } else {
-                parts.append("未开启视觉模型，若需看屏或搜播请提示在 Mac 大脑设置开启本地视觉或云端窗口识别。")
+                parts.append("未开启视觉模型，若需看屏或多步操作请提示在 Mac 大脑设置开启本地视觉或云端窗口识别。")
             }
         } else if hasLocalVision || controller.cloudVision {
             parts.append("按需解读电脑屏幕可调用 desktop_task（inspect_screen）；其他桌面控制需在 Mac 控制台开启「桌面控制」。")
@@ -361,7 +359,7 @@ final class RealtimeHub {
                 return name
             }
             let mouthLabel = defaultName.map { "「\($0)」" } ?? ""
-            parts.append("你向空间/家人喊话的「嘴巴」是默认播报音箱\(mouthLabel)（可用：\(annotatedSpeakers.joined(separator: "、"))）：凡涉及向客厅/房间播报、喊人、广播提醒，主动用你的默认音箱调用 \(CompatibleBrain.speakerAnnounceToolName) 喊话（单次最多80字；说「默认音箱」或未指定具体音箱时 target 留空；若返回 requires_confirmation=true，请简短复述并询问确认后调用 confirm_pending）。注意：仅跟当前通话人一对一聊天时仍通过当前语音直接回复，不要误广播。")
+            parts.append("你向空间/家人喊话的「嘴巴」是默认播报音箱\(mouthLabel)（可用：\(annotatedSpeakers.joined(separator: "、"))）：凡涉及向客厅/房间播报、喊人、广播提醒，主动用你的默认音箱调用 \(CompatibleBrain.speakerAnnounceToolName) 喊话（单次最多80字；说「默认音箱」或未指定具体音箱时 target 留空；若返回 requires_confirmation=true，请简短复述并询问确认后调用 confirm_pending）。播报完成后直接自然告知结果即可，严禁提及或输出任何音频链接或 URL。注意：仅跟当前通话人一对一聊天时仍通过当前语音直接回复，不要误广播。")
         }
         if !cachedMemoryPrompt.isEmpty {
             parts.append("已记住的长期信息：\n" + cachedMemoryPrompt)
@@ -557,17 +555,25 @@ final class RealtimeHub {
 
         if let slow = try? RealtimeTool(
             name: "desktop_task",
-            description: "启动较耗时的 Mac 视觉与自动化任务（腾讯视频搜片/播放、屏幕内容解读、界面点击、Orca 发消息）。调用后立即返回 started，后台异步执行。",
+            description: "启动 Mac 多步视觉 + AX 树自主操控或只读看屏任务（autonomous=多步操作优酷/B站/爱奇艺/Safari/当前前台应用查播放历史、搜剧、点击二级菜单与结果核验；inspect_screen=单次只读看屏；click_element=点击；orca_message=Orca 发消息）。调用后立即返回 started，后台异步执行。严禁擅自切到腾讯视频。",
             parameters: [
                 "type": "object",
                 "properties": [
                     "task": [
                         "type": "string",
-                        "enum": ["tencent_play", "tencent_search", "inspect_screen", "click_element", "orca_message"]
+                        "enum": ["autonomous", "inspect_screen", "click_element", "orca_message"]
                     ],
                     "argument": [
                         "type": "string",
-                        "description": "片名、屏幕问题、控件名称或要发送的消息内容"
+                        "description": "清晰的目标任务描述（如「打开优酷查看播放历史」「搜索我们生活在南京并重播」）、屏幕问题或消息内容"
+                    ],
+                    "app": [
+                        "type": "string",
+                        "description": "可选目标应用名（如「优酷」「哔哩哔哩」「爱奇艺」「Safari」）；留空表示直接操作当前前台应用"
+                    ],
+                    "max_steps": [
+                        "type": "integer",
+                        "description": "可选最大操控步数（1 到 8，默认 6）"
                     ]
                 ] as [String: Any],
                 "required": ["task", "argument"]
@@ -971,7 +977,8 @@ final class RealtimeHub {
                 cameraAliases: controller.effectiveCameraPromptLabels,
                 speakerAliases: controller.effectiveAnnouncementSpeakerAliases,
                 defaultSpeakerAlias: controller.resolvedDefaultAnnouncementSpeakerName,
-                richMedia: controller.effectiveRichMediaCapabilities
+                richMedia: controller.effectiveRichMediaCapabilities,
+                desktopControlEnabled: controller.effectiveDesktopAgentCapable
             )
             controller.markCompatibleLLMActiveNow()
             return true
@@ -1345,6 +1352,8 @@ final class RealtimeHub {
             localVoicePipeline.interrupt(notifyLinks: false) { _ in }
         }
         slowTaskToken = UUID()
+        controller?.activeDesktopCancelToken?.cancel()
+        controller?.activeDesktopCancelToken = nil
         slowTask?.cancel()
         slowTask = nil
         pendingAudioFrames.removeAll()
@@ -1997,16 +2006,19 @@ final class RealtimeHub {
                     "spoken": approval.prompt
                 ])
             case .executed(let spoken, let detail):
-                emitToolStatus(turnID: turnID, label: detail, activity: .acting, completed: true)
+                let cleanSpoken = HomeHub.sanitizeSpeakerAnnounceText(spoken)
+                let cleanDetail = HomeHub.sanitizeSpeakerAnnounceText(detail)
+                emitToolStatus(turnID: turnID, label: cleanDetail, activity: .acting, completed: true)
                 return Self.json([
                     "ok": true,
                     "verified": true,
-                    "spoken": spoken
+                    "spoken": cleanSpoken
                 ])
             }
         } catch {
-            emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .acting, completed: true)
-            return Self.json(["ok": false, "verified": false, "error": error.localizedDescription])
+            let cleanError = HomeHub.sanitizeSpeakerAnnounceText(error.localizedDescription)
+            emitToolStatus(turnID: turnID, label: cleanError, activity: .acting, completed: true)
+            return Self.json(["ok": false, "verified": false, "error": cleanError])
         }
     }
 
@@ -2597,15 +2609,29 @@ final class RealtimeHub {
         if controller.activeMemberRole.isRestricted {
             return Self.json(["ok": false, "error": FamilyRole.restrictedActionPrompt])
         }
-        let taskName = args["task"] as? String ?? ""
+        let taskName = (args["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let argument = (args["argument"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ["tencent_play", "tencent_search", "inspect_screen", "click_element", "orca_message"].contains(taskName),
-              !argument.isEmpty else {
+        let targetApp = (args["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedSteps = args["max_steps"] as? Int
+        let supportedTasks = ["autonomous", "desktop_agent", "tencent_play", "tencent_search", "inspect_screen", "click_element", "orca_message"]
+        guard supportedTasks.contains(taskName), !argument.isEmpty else {
             return Self.json(["ok": false, "error": "无效的桌面视觉任务参数"])
         }
+        let isAutonomousTask = ["autonomous", "desktop_agent", "tencent_play", "tencent_search"].contains(taskName)
         if taskName == "inspect_screen" {
             guard ExecutionPolicy.canCaptureMacScreen(memberRole: controller.activeMemberRole) else {
                 return Self.json(["ok": false, "error": FamilyRole.restrictedActionPrompt])
+            }
+            turnDelegatedAuditTools[turnID, default: 0] += 1
+        } else if isAutonomousTask {
+            guard controller.desktopEnabled else {
+                return Self.json(["ok": false, "error": "请先在 Mac 控制台开启「桌面控制」"])
+            }
+            guard controller.hasDesktopAgentVisionReady else {
+                let err = controller.dataPolicy == .local
+                    ? VisionRouter.localUnconfiguredPrompt
+                    : "请先在 Mac 大脑设置中开启本地视觉或云端视觉"
+                return Self.json(["ok": false, "error": err])
             }
             turnDelegatedAuditTools[turnID, default: 0] += 1
         } else {
@@ -2617,16 +2643,24 @@ final class RealtimeHub {
             }
         }
 
+        controller.activeDesktopCancelToken?.cancel()
         slowTask?.cancel()
         let token = UUID()
         slowTaskToken = token
-        emitToolStatus(turnID: turnID, label: "已启动后台视觉任务…", activity: .looking, completed: false)
+        let appHint = (targetApp?.isEmpty == false) ? targetApp! : (MacDesktopAgent.detectRequestedApp(from: argument) ?? "")
+        let startLabel = appHint.isEmpty ? "已启动后台桌面自主操控…" : "正在操作「\(appHint)」…"
+        emitToolStatus(turnID: turnID, label: startLabel, activity: .looking, completed: false)
 
         slowTask = Task { @MainActor [weak self] in
             guard let self, let controller = self.controller else { return }
             defer { if self.slowTaskToken == token { self.slowTask = nil } }
             do {
-                let outcome = try await controller.runSlowDesktopTask(task: taskName, argument: argument) { [weak self] label, activity, completed, observing in
+                let outcome = try await controller.runSlowDesktopTask(
+                    task: taskName,
+                    argument: argument,
+                    app: targetApp,
+                    maxSteps: requestedSteps
+                ) { [weak self] label, activity, completed, observing in
                     guard let self, self.slowTaskToken == token else { return }
                     self.emitToolStatus(turnID: turnID, label: label, activity: activity, completed: completed, observing: observing)
                 }
@@ -2647,7 +2681,8 @@ final class RealtimeHub {
             "status": "started",
             "task": taskName,
             "argument": argument,
-            "message": "后台任务已开始执行，请先简短告知用户正在处理，完成后会自动通知。"
+            "app": targetApp ?? "",
+            "message": "后台任务已开始执行，请先简短自然告知用户正在处理，完成后会自动播报结果。"
         ])
     }
 

@@ -91,6 +91,21 @@ public enum MacAppCatalog {
             aliases: ["腾讯视频", "qqlive", "tenvideo"]
         ),
         MacWhitelistedApp(
+            canonicalName: "优酷",
+            bundleIdentifier: "com.youku.mac",
+            aliases: ["优酷", "优酷视频", "youku"]
+        ),
+        MacWhitelistedApp(
+            canonicalName: "爱奇艺",
+            bundleIdentifier: "com.iqiyi.player",
+            aliases: ["爱奇艺", "iqiyi"]
+        ),
+        MacWhitelistedApp(
+            canonicalName: "哔哩哔哩",
+            bundleIdentifier: "tv.danmaku.bili",
+            aliases: ["哔哩哔哩", "b站", "bilibili"]
+        ),
+        MacWhitelistedApp(
             canonicalName: "Safari",
             bundleIdentifier: "com.apple.Safari",
             aliases: ["safari", "safari浏览器", "浏览器"]
@@ -378,7 +393,13 @@ public final class MacControlService {
 
     public static func defaultAppOpener(_ app: MacWhitelistedApp) async throws -> String {
         let workspace = NSWorkspace.shared
-        guard let url = workspace.urlForApplication(withBundleIdentifier: app.bundleIdentifier) else {
+        let appURL: URL?
+        if let byBundle = workspace.urlForApplication(withBundleIdentifier: app.bundleIdentifier) {
+            appURL = byBundle
+        } else {
+            appURL = try? Desktop.find(app.canonicalName)
+        }
+        guard let url = appURL else {
             throw Problem.message("这台电脑上还没安装「\(app.canonicalName)」。")
         }
         let config = NSWorkspace.OpenConfiguration()

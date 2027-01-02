@@ -565,7 +565,22 @@ public enum ExecutionPolicy {
             )
         }
 
-        // 2. Desktop GUI actions: blocked for restricted roles and in compatible mode; gated by desktopEnabled elsewhere.
+        // 2. Multi-step visual+AX desktop agent (`desktopAgent`): unified across Standard, Realtime, and Compatible
+        //    paths with role guardrails (`child`/`guest` hard block) and `desktopEnabled` requirement.
+        if steps.contains(where: { $0.action.isDesktopAgent }) {
+            guard steps.count == 1, steps.allSatisfy(\.valid) else {
+                return .deny(message: "桌面多步操控请单独说清楚目标。")
+            }
+            if memberRole.isRestricted {
+                return .deny(message: FamilyRole.restrictedActionPrompt)
+            }
+            guard desktopEnabled else {
+                return .deny(message: "请先在 Mac 控制台开启「桌面控制」。")
+            }
+            return .allow(risk: .highRiskWrite, resolvedHome: [])
+        }
+
+        // 2a. Legacy desktop GUI actions: blocked for restricted roles and in compatible mode; gated by desktopEnabled elsewhere.
         if steps.contains(where: { $0.action.desktop }) {
             guard steps.allSatisfy(\.valid) else {
                 return .deny(message: "刚才没太听明白具体怎么操作，麻烦再说一遍。")

@@ -200,8 +200,8 @@ public struct SpeakerAnnouncementResult: Equatable, Sendable {
     ) {
         self.verified = verified
         self.usedAnnounceFlag = usedAnnounceFlag
-        self.spokenReply = spokenReply
-        self.detail = detail
+        self.spokenReply = HomeHub.sanitizeSpeakerAnnounceText(spokenReply)
+        self.detail = HomeHub.sanitizeSpeakerAnnounceText(detail)
         self.backgroundInFlight = backgroundInFlight
     }
 }
@@ -331,6 +331,29 @@ public struct HomeHub: Sendable {
         case deliveryVerified
     }
 
+    private static let ephemeralClipURLRegex: NSRegularExpression? = {
+        try? NSRegularExpression(
+            pattern: #"(?i)(?:https?://[^\s\)\]\}\u3000，。；、》」”'"]+|/clip/[A-Za-z0-9._\-]+\.wav)"#
+        )
+    }()
+
+    /// Strips any temporary `http://.../clip/...wav` URLs or clip paths from user-facing or model-facing
+    /// speaker announcement text so models never echo ephemeral local audio links to the user.
+    public static func sanitizeSpeakerAnnounceText(_ raw: String) -> String {
+        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        let cleaned: String
+        if let regex = ephemeralClipURLRegex {
+            cleaned = regex.stringByReplacingMatches(in: raw, options: [], range: range, withTemplate: "")
+        } else {
+            cleaned = raw
+        }
+        return cleaned
+            .replacingOccurrences(of: "（）", with: "")
+            .replacingOccurrences(of: "()", with: "")
+            .replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Pushes an internal LAN WAV announcement URL to one or more `media_player.*` entities via
     /// `POST /api/services/media_player/play_media`, strictly gated by an `ExecutionPolicy`-issued
     /// `SpeakerResolvedAnnouncement` token.
@@ -383,8 +406,8 @@ public struct HomeHub: Sendable {
                 return SpeakerAnnouncementResult(
                     verified: true,
                     usedAnnounceFlag: true,
-                    spokenReply: "已在\(label)播报了。",
-                    detail: "已通过 \(label) 播报（announce）"
+                    spokenReply: "已在\(label)播报完成。",
+                    detail: "已在\(label)播报完成"
                 )
             }
 
@@ -405,8 +428,8 @@ public struct HomeHub: Sendable {
                     return SpeakerAnnouncementResult(
                         verified: true,
                         usedAnnounceFlag: false,
-                        spokenReply: "已在\(label)播报了。",
-                        detail: "已通过 \(label) 播报（兼容模式）"
+                        spokenReply: "已在\(label)播报完成。",
+                        detail: "已在\(label)播报完成"
                     )
                 }
                 throw Problem.message("音箱「\(label)」播报失败（HTTP \(retryCode)），请检查 Home Assistant 与音箱连接状态。")
@@ -467,8 +490,8 @@ public struct HomeHub: Sendable {
                 return SpeakerAnnouncementResult(
                     verified: true,
                     usedAnnounceFlag: true,
-                    spokenReply: "已在\(label)播报了。",
-                    detail: "已通过 \(label) 播报（音频已送达）",
+                    spokenReply: "已在\(label)播报完成。",
+                    detail: "已在\(label)播报完成",
                     backgroundInFlight: true
                 )
             }
@@ -1035,8 +1058,15 @@ extension HomeHub {
             default: status.state
             }
             var parts = ["\(device.name)\(stateWord)"]
-            if let title = status.attributes?.media_title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-                parts.append("正在播「\(title)」")
+            if let rawTitle = status.attributes?.media_title?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawTitle.isEmpty {
+                let lowerTitle = rawTitle.lowercased()
+                let isEphemeralAudioURL = lowerTitle.contains("http://")
+                    || lowerTitle.contains("https://")
+                    || lowerTitle.contains("/clip/")
+                if !isEphemeralAudioURL {
+                    parts.append("正在播「\(rawTitle)」")
+                }
             }
             if let vol = status.volumePercent, status.state != "off" {
                 parts.append("音量 \(vol)%")

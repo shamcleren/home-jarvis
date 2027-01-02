@@ -80,6 +80,8 @@ final class Controller {
     @ObservationIgnored let auditLogStore: AuditLogStore
     @ObservationIgnored let serviceSupervisor: ServiceSupervisor
     @ObservationIgnored let visionRouter: VisionRouter
+    @ObservationIgnored let macDesktopAgent: MacDesktopAgent
+    @ObservationIgnored var activeDesktopCancelToken: DesktopAgentCancellationToken?
     @ObservationIgnored let wakeWordEngine: WakeWordEngine
     @ObservationIgnored let cameraGatewayClient: CameraGatewayClient
     @ObservationIgnored let lanAudioBroadcaster: LANAudioBroadcaster
@@ -173,6 +175,24 @@ final class Controller {
             canGenerateImage: canGenImage,
             canUseMacCanvas: canCanvas
         )
+    }
+
+    var hasDesktopAgentVisionReady: Bool {
+        if macDesktopAgent.hasCustomPlanner { return true }
+        let hasLocal = visionSettings.enabled
+            && !visionSettings.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !visionSettings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasCloud = dataPolicy.allowsCloudModels && cloudVision && brain != nil
+        return switch dataPolicy {
+        case .local: hasLocal
+        case .hybrid, .realtime: hasLocal || hasCloud
+        }
+    }
+
+    /// True only when desktop control is explicitly enabled, the active member is allowed,
+    /// AND a multimodal vision backend is available. Preserves 100% byte-identical KV prefix when off.
+    var effectiveDesktopAgentCapable: Bool {
+        desktopEnabled && !activeMemberRole.isRestricted && hasDesktopAgentVisionReady
     }
 
     func updateWakeWordConfig(_ next: WakeWordConfig, defaults: UserDefaults? = nil) {
@@ -491,6 +511,7 @@ final class Controller {
         auditLogStore: AuditLogStore = AuditLogStore(),
         serviceSupervisor: ServiceSupervisor = ServiceSupervisor(),
         visionRouter: VisionRouter = VisionRouter(),
+        macDesktopAgent: MacDesktopAgent = MacDesktopAgent(),
         visionSettings: LocalVisionSettings? = nil,
         wakeWordEngine: WakeWordEngine? = nil,
         wakeWordConfig: WakeWordConfig? = nil,
@@ -516,6 +537,7 @@ final class Controller {
         self.auditLogStore = auditLogStore
         self.serviceSupervisor = serviceSupervisor
         self.visionRouter = visionRouter
+        self.macDesktopAgent = macDesktopAgent
         self.cameraGatewayClient = cameraGatewayClient
         self.lanAudioBroadcaster = lanAudioBroadcaster
         self.speakerAnnouncementLimiter = speakerAnnouncementLimiter
@@ -1459,6 +1481,8 @@ final class Controller {
     }
 
     func stop() {
+        activeDesktopCancelToken?.cancel()
+        activeDesktopCancelToken = nil
         listeningEnabled = false
         retireListener()
         connectionStatus = "已停止"
@@ -1495,6 +1519,8 @@ final class Controller {
     private var activeChannel: Channel?
 
     func interrupt(keepListening:Bool = false) {
+        activeDesktopCancelToken?.cancel()
+        activeDesktopCancelToken = nil
         microphone.cancel()
         if !keepListening { talk.stop() }
         guard job != nil || pending != nil else { return }
@@ -1529,6 +1555,19 @@ final class Controller {
         if case .stop = request {
             interrupt()
             return Feedback("已停止后续操作",warning:true)
+        }
+        if let activeToken = activeDesktopCancelToken {
+            let candidateStop: String
+            if case .text(let raw) = request {
+                candidateStop = raw
+            } else {
+                candidateStop = text
+            }
+            if DesktopAgentCancellationToken.isUserStopPhrase(candidateStop) {
+                activeToken.cancel()
+                interrupt()
+                return Feedback("好的，已停止后续桌面操作。", warning: true)
+            }
         }
         guard job == nil else { return Feedback("正在处理上一条指令",warning:true) }
         if case .dictation(let id) = request {
@@ -2374,6 +2413,60 @@ final class Controller {
                 return reply(spoken)
             }
         }
+        func executeDesktopAgentStep(_ step: ToolCall, sentence: String) async throws -> Feedback {
+            guard !shortcut else { throw Problem.message("请改用语音或文字直接进行多步桌面操作。") }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            let cancelToken = DesktopAgentCancellationToken()
+            activeDesktopCancelToken = cancelToken
+            defer {
+                if activeDesktopCancelToken === cancelToken {
+                    activeDesktopCancelToken = nil
+                }
+            }
+            let requestedApp = step.scope?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let appHint = (requestedApp?.isEmpty == false) ? requestedApp! : (MacDesktopAgent.detectRequestedApp(from: sentence) ?? "")
+            let lead = appHint.isEmpty ? "好，我来帮你操作一下电脑…" : "好，我帮你打开\(appHint)处理一下…"
+            reportStep(lead, activity: .looking)
+            let config = DesktopAgentRunConfig(
+                goal: step.text,
+                requestedApp: (requestedApp?.isEmpty == false) ? requestedApp : nil,
+                maxSteps: step.value > 0 ? step.value : DesktopAgentRunConfig.defaultMaxSteps,
+                desktopEnabled: desktopEnabled,
+                memberRole: activeMemberRole,
+                memberName: memberName,
+                policy: dataPolicy,
+                allowLAN: allowLAN,
+                localVisionSettings: visionSettings,
+                cloudBrain: brain,
+                cloudVisionEnabled: cloudVision,
+                auditSource: auditSource,
+                auditStore: auditLogStore,
+                cancellationToken: cancelToken
+            )
+            let outcome = await macDesktopAgent.run(config: config) { label, completed in
+                self.reportStep(label, completed, activity: completed ? .acting : .looking)
+            }
+            visionAuditRecordedThisTurn = true
+            lastTurnRoute = outcome.route
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            let finalAnswer: String
+            switch outcome.status {
+            case .completed:
+                finalAnswer = outcome.summary
+                remember(sentence + " → " + finalAnswer, channel: channel)
+                return reply(finalAnswer, warning: false)
+            case .needsConfirmation(let reason):
+                finalAnswer = "我先停下来了：\(reason)"
+                return reply(finalAnswer, warning: true)
+            case .denied(let reason), .failed(let reason):
+                return reply(reason, warning: true)
+            case .cancelled:
+                return reply(outcome.summary, warning: true)
+            case .maxStepsReached:
+                return reply(outcome.summary, warning: true)
+            }
+        }
         do {
             switch request {
             case .ping, .stop, .interrupt, .realtimeSession: return Feedback("已连接")
@@ -2838,7 +2931,10 @@ final class Controller {
                     }
                     try Task.checkCancellation()
                     guard generation == session else { return Feedback("已停止", warning: true) }
-                    let validatedProposal = try CompatibleBrain.validateCompatiblePlan(proposal)
+                    let validatedProposal = try CompatibleBrain.validateCompatiblePlan(
+                        proposal,
+                        allowDesktopAgent: effectiveDesktopAgentCapable
+                    )
                     if validatedProposal.steps.isEmpty {
                         let plain = try validatedProposal.checked(mediaOnly: false, desktop: false)
                         let isHonestRefusal = CompatibleResponseGuard.isExplicitHonestRefusal(plain.reply)
@@ -2988,6 +3084,10 @@ final class Controller {
                     if validatedProposal.steps.allSatisfy({ $0.action.isRichMediaDelivery }), let only = validatedProposal.steps.first {
                         _ = try validatedProposal.checked(mediaOnly: false, desktop: false)
                         return try await executeRichMediaStep(only, sentence: sentence)
+                    }
+                    if validatedProposal.steps.allSatisfy({ $0.action.isDesktopAgent }), let only = validatedProposal.steps.first {
+                        _ = try validatedProposal.checked(mediaOnly: false, desktop: desktopEnabled)
+                        return try await executeDesktopAgentStep(only, sentence: sentence)
                     }
                     // Anti-misroute guardrail: when the user asks a natural visual scene/object question (e.g. "茶几上有什么")
                     // without asking about lights/appliances, intercept a mistaken `home_status` light query and route to `camera_look`.
@@ -3154,6 +3254,27 @@ final class Controller {
                     if plan.steps.allSatisfy({ $0.action.isRichMediaDelivery }), let only = plan.steps.first {
                         return try await executeRichMediaStep(only, sentence: sentence)
                     }
+                    if plan.steps.allSatisfy({ $0.action.isDesktopAgent }), let only = plan.steps.first {
+                        return try await executeDesktopAgentStep(only, sentence: sentence)
+                    }
+                    // Anti-hijack guard: NEVER let legacy tencentSearch/tencentPlay force-switch away from
+                    // another explicitly named app (e.g. 优酷/爱奇艺/哔哩哔哩/Safari) or current foreground app!
+                    if plan.steps.count == 1, let only = plan.steps.first,
+                       only.action == .tencentSearch || only.action == .tencentPlay {
+                        let cleanKeyword = MacDesktopAgent.extractCleanSearchKeyword(from: only.text)
+                        let mentionedApp = MacDesktopAgent.detectRequestedApp(from: sentence)
+                        if MacDesktopAgent.isUnsolicitedTencentHijack(
+                            targetAppName: "腾讯视频",
+                            goal: sentence,
+                            requestedApp: mentionedApp
+                        ) {
+                            let goalText = only.action == .tencentPlay
+                                ? "搜索并播放「\(cleanKeyword)」"
+                                : "搜索「\(cleanKeyword)」"
+                            let rerouted = ToolCall(.desktopAgent, value: 0, text: goalText, scope: mentionedApp)
+                            return try await executeDesktopAgentStep(rerouted, sentence: sentence)
+                        }
+                    }
                     if let camIntent = naturalCameraIntent {
                         if plan.steps.isEmpty && !CompatibleResponseGuard.isExplicitHonestRefusal(plan.reply) {
                             let step = ToolCall(.cameraLook, value: camIntent.sendPhoto ? 1 : 0, text: camIntent.question, scope: camIntent.cameraAlias)
@@ -3308,6 +3429,7 @@ final class Controller {
             let speakerAliases = effectiveAnnouncementSpeakerAliases
             let defaultSpeaker = resolvedDefaultAnnouncementSpeakerName
             let richMedia = effectiveRichMediaCapabilities
+            let desktopAgentReady = effectiveDesktopAgentCapable
             if useStreaming || onContentDelta != nil {
                 return try await compatible.planStreaming(
                     text,
@@ -3321,6 +3443,7 @@ final class Controller {
                     speakerAliases: speakerAliases,
                     defaultSpeakerAlias: defaultSpeaker,
                     richMedia: richMedia,
+                    desktopControlEnabled: desktopAgentReady,
                     onContentDelta: onContentDelta
                 )
             }
@@ -3335,7 +3458,8 @@ final class Controller {
                 cameraAliases: camAliases,
                 speakerAliases: speakerAliases,
                 defaultSpeakerAlias: defaultSpeaker,
-                richMedia: richMedia
+                richMedia: richMedia,
+                desktopControlEnabled: desktopAgentReady
             )
         }
         if useStreaming || onContentDelta != nil {
@@ -3716,7 +3840,8 @@ final class Controller {
         switch step.action {
         case .openApp: try await run(.open(step.text))
         case .tencentSearch, .tencentPlay:
-            try await run(.search(step.text, play: step.action == .tencentPlay))
+            let cleanTitle = MacDesktopAgent.extractCleanSearchKeyword(from: step.text)
+            try await run(.search(cleanTitle, play: step.action == .tencentPlay))
             if pending == nil { return "" }
         case .orcaMessage: try await run(.orca(step.text))
         case .inspect:
@@ -4179,6 +4304,8 @@ final class Controller {
     func runSlowDesktopTask(
         task: String,
         argument: String,
+        app: String? = nil,
+        maxSteps: Int? = nil,
         progress: @escaping @MainActor (String, JarvisActivity, Bool, String?) -> Void
     ) async throws -> String {
         guard !activeMemberRole.isRestricted else {
@@ -4211,6 +4338,77 @@ final class Controller {
             return result.answer
         }
 
+        if task == "autonomous" || task == "desktop_agent" || task == "tencent_play" || task == "tencent_search" {
+            guard desktopEnabled else { throw Problem.message("请先在 Mac 控制台开启「桌面控制」") }
+            guard hasDesktopAgentVisionReady else {
+                let msg = dataPolicy == .local
+                    ? VisionRouter.localUnconfiguredPrompt
+                    : "请先在 Mac 大脑设置中开启本地视觉或云端视觉"
+                throw Problem.message(msg)
+            }
+            guard !busy else { throw Problem.message("Mac 正在执行另一项桌面任务，请稍候") }
+            busy = true
+            let cancelToken = DesktopAgentCancellationToken()
+            activeDesktopCancelToken = cancelToken
+            defer {
+                if activeDesktopCancelToken === cancelToken {
+                    activeDesktopCancelToken = nil
+                }
+                busy = false
+            }
+
+            let explicitApp = app?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var resolvedApp: String? = (explicitApp?.isEmpty == false) ? explicitApp : MacDesktopAgent.detectRequestedApp(from: argument)
+            var resolvedGoal = argument
+            if task == "tencent_play" || task == "tencent_search" {
+                let cleanTitle = MacDesktopAgent.extractCleanSearchKeyword(from: argument)
+                // Respect any explicitly mentioned app (e.g. 优酷/B站/爱奇艺) or current foreground app;
+                // ONLY default to 腾讯视频 when no other app or current-app reference is present!
+                if resolvedApp == nil && !MacDesktopAgent.isUnsolicitedTencentHijack(
+                    targetAppName: "腾讯视频",
+                    goal: argument,
+                    requestedApp: nil
+                ) {
+                    resolvedApp = "腾讯视频"
+                }
+                resolvedGoal = task == "tencent_play"
+                    ? "搜索并播放「\(cleanTitle)」"
+                    : "搜索「\(cleanTitle)」"
+            }
+
+            let config = DesktopAgentRunConfig(
+                goal: resolvedGoal,
+                requestedApp: resolvedApp,
+                maxSteps: maxSteps ?? DesktopAgentRunConfig.defaultMaxSteps,
+                desktopEnabled: desktopEnabled,
+                memberRole: activeMemberRole,
+                memberName: memberName,
+                policy: dataPolicy,
+                allowLAN: allowLAN,
+                localVisionSettings: visionSettings,
+                cloudBrain: brain,
+                cloudVisionEnabled: cloudVision,
+                auditSource: .iphone,
+                auditStore: auditLogStore,
+                cancellationToken: cancelToken
+            )
+            let outcome = await macDesktopAgent.run(config: config) { label, completed in
+                progress(label, completed ? .acting : .looking, completed, resolvedApp)
+            }
+            switch outcome.status {
+            case .completed:
+                return outcome.summary
+            case .needsConfirmation(let reason):
+                return "已停手等待主人确认：\(reason)"
+            case .cancelled:
+                return outcome.summary
+            case .maxStepsReached:
+                return outcome.summary
+            case .denied(let reason), .failed(let reason):
+                throw Problem.message(reason)
+            }
+        }
+
         guard desktopEnabled else { throw Problem.message("请先在 Mac 控制台开启「桌面控制」") }
         guard cloudVision else { throw Problem.message("请先在 Mac 大脑设置中开启云端视觉") }
         guard !busy else { throw Problem.message("Mac 正在执行另一项桌面任务，请稍候") }
@@ -4235,12 +4433,6 @@ final class Controller {
         }
 
         switch task {
-        case "tencent_play":
-            try await run(.search(argument, play: true))
-            return lastOutcome.isEmpty ? "已在腾讯视频开始播放《\(argument)》" : lastOutcome
-        case "tencent_search":
-            try await run(.search(argument, play: false))
-            return lastOutcome.isEmpty ? "已在腾讯视频搜索《\(argument)》" : lastOutcome
         case "orca_message":
             try await run(.orca(argument))
             return pending.map { "待确认：\($0.summary)" } ?? (lastOutcome.isEmpty ? "已准备好 Orca 消息" : lastOutcome)
@@ -4901,33 +5093,36 @@ final class Controller {
 
             let comps = started.duration(to: .now).components
             let elapsedMs = Int(max(0, comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000))
+            let safeSpoken = HomeHub.sanitizeSpeakerAnnounceText(result.spokenReply)
+            let safeDetail = HomeHub.sanitizeSpeakerAnnounceText(result.detail)
             await auditLogStore.record(AuditLogEntry(
                 memberName: actor,
                 source: source,
                 route: lastTurnRoute,
                 outbound: .lanHomeAssistant,
-                summary: "[音箱播报 · \(approved.targetNamesSummary)] \(approved.message) → \(result.spokenReply)",
+                summary: "[音箱播报 · \(approved.targetNamesSummary)] \(approved.message) → \(safeSpoken)",
                 actionsExecuted: ["音箱播报 · \(approved.targetNamesSummary)"],
                 verified: result.verified,
                 latencyMs: elapsedMs
             ))
-            return (result.spokenReply, result.detail)
+            return (safeSpoken, safeDetail)
         } catch {
             publishedClip?.invalidate()
             await speakerAnnouncementLimiter.release(entityIDs: entityIDs, recordCooldown: false, now: announcementClock())
             let comps = started.duration(to: .now).components
             let elapsedMs = Int(max(0, comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000))
+            let safeError = HomeHub.sanitizeSpeakerAnnounceText(error.localizedDescription)
             await auditLogStore.record(AuditLogEntry(
                 memberName: actor,
                 source: source,
                 route: lastTurnRoute,
                 outbound: .lanHomeAssistant,
-                summary: "[音箱播报失败 · \(approved.targetNamesSummary)] \(error.localizedDescription)",
+                summary: "[音箱播报失败 · \(approved.targetNamesSummary)] \(safeError)",
                 actionsExecuted: [],
                 verified: false,
                 latencyMs: elapsedMs
             ))
-            throw error
+            throw Problem.message(safeError.isEmpty ? "音箱播报失败，请检查 Home Assistant 与音箱连接状态。" : safeError)
         }
     }
 

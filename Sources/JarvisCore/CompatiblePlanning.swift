@@ -89,6 +89,8 @@ extension CompatibleBrain: TextPlanner {
     public static let generateImageToolName = "generate_image"
     /// Native Mac floating canvas tool (`draw` / `show_last` / `close`, offline CoreGraphics zero-cost).
     public static let macCanvasToolName = "mac_canvas"
+    /// Multi-step visual + AX autonomous desktop control tool (ONLY registered when desktop control is enabled).
+    public static let desktopAgentToolName = "desktop_agent"
 
     /// Optional rich-media downlink capability flags controlling conditional tool exposure
     /// so unconfigured setups preserve a 100% byte-identical KV cache prefix.
@@ -167,6 +169,11 @@ extension CompatibleBrain: TextPlanner {
     /// Rich-media downlink delivery & native Mac canvas tools.
     public static let allowedRichMediaTools: Set<Tool> = [
         .sendMacScreen, .sendLibraryFile, .generateImage, .macCanvas
+    ]
+
+    /// Policy-gated multi-step autonomous desktop tool (only allowed when desktop control is explicitly enabled).
+    public static let allowedDesktopAgentTools: Set<Tool> = [
+        .desktopAgent
     ]
 
     private static let homeControlActionNames = [
@@ -251,7 +258,8 @@ extension CompatibleBrain: TextPlanner {
         cameraAliases: [String],
         speakerAliases: [String],
         defaultSpeakerAlias: String? = nil,
-        richMedia: RichMediaCapabilities = .none
+        richMedia: RichMediaCapabilities = .none,
+        desktopControlEnabled: Bool = false
     ) async throws -> Plan {
         try await planInternal(
             text,
@@ -265,6 +273,7 @@ extension CompatibleBrain: TextPlanner {
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
+            desktopControlEnabled: desktopControlEnabled,
             allowTools: true
         )
     }
@@ -306,6 +315,7 @@ extension CompatibleBrain: TextPlanner {
         speakerAliases: [String],
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
+        desktopControlEnabled: Bool = false,
         onContentDelta: (@Sendable (String) async -> Void)?
     ) async throws -> Plan {
         try await planStreamingInternal(
@@ -320,6 +330,7 @@ extension CompatibleBrain: TextPlanner {
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
+            desktopControlEnabled: desktopControlEnabled,
             allowTools: true,
             onContentDelta: onContentDelta
         )
@@ -336,7 +347,8 @@ extension CompatibleBrain: TextPlanner {
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
-        richMedia: RichMediaCapabilities = .none
+        richMedia: RichMediaCapabilities = .none,
+        desktopControlEnabled: Bool = false
     ) async throws {
         try Task.checkCancellation()
         let allowedFixtures = try Self.normalizedFixtures(fixtures)
@@ -347,7 +359,8 @@ extension CompatibleBrain: TextPlanner {
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
-            richMedia: richMedia
+            richMedia: richMedia,
+            desktopControlEnabled: desktopControlEnabled
         )
         _ = try await postChat(body)
     }
@@ -361,7 +374,8 @@ extension CompatibleBrain: TextPlanner {
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
-        richMedia: RichMediaCapabilities = .none
+        richMedia: RichMediaCapabilities = .none,
+        desktopControlEnabled: Bool = false
     ) throws -> Data {
         let allowedFixtures = try Self.normalizedFixtures(fixtures)
         let (systemPrompt, tools) = Self.buildStableSystemAndTools(
@@ -372,6 +386,7 @@ extension CompatibleBrain: TextPlanner {
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
+            desktopControlEnabled: desktopControlEnabled,
             allowTools: true
         )
         var payload: [String: Any] = [
@@ -441,7 +456,7 @@ extension CompatibleBrain: TextPlanner {
     /// empty, all `.homeStatus` (unique, <= 32), all home writes (unique, <= 32, scenes standalone),
     /// all low-risk media/volume actions, or a single local memory / safe Mac / library search / family utility / assistant config action —
     /// never desktop GUI actions, never dangerous system ops, and never mixing categories.
-    public static func validateCompatiblePlan(_ plan: Plan) throws -> Plan {
+    public static func validateCompatiblePlan(_ plan: Plan, allowDesktopAgent: Bool = false) throws -> Plan {
         guard !plan.steps.isEmpty else { return plan }
         guard plan.steps.count <= maxQueryTargets else {
             throw Problem.message("一次最多处理 \(maxQueryTargets) 项操作，请分次说。")
@@ -449,6 +464,12 @@ extension CompatibleBrain: TextPlanner {
         for step in plan.steps {
             guard step.valid else {
                 throw Problem.message("刚才没太听明白具体怎么操作，麻烦再说一遍。")
+            }
+            if step.action.isDesktopAgent {
+                guard allowDesktopAgent else {
+                    throw Problem.message("请先在 Mac 控制台开启「桌面控制」。")
+                }
+                continue
             }
             if step.action.desktop {
                 throw Problem.message("这边暂时还帮不了你直接操作电脑桌面。")
@@ -478,11 +499,12 @@ extension CompatibleBrain: TextPlanner {
         let hasConfig = plan.steps.contains { allowedAssistantConfigTools.contains($0.action) }
         let hasCameraOrAnnounce = plan.steps.contains { allowedCameraAndAnnounceTools.contains($0.action) }
         let hasRichMedia = plan.steps.contains { allowedRichMediaTools.contains($0.action) }
-        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory, hasMac, hasLibrary, hasFamily, hasConfig, hasCameraOrAnnounce, hasRichMedia].filter { $0 }.count
+        let hasDesktopAgent = plan.steps.contains { $0.action.isDesktopAgent }
+        let categoryCount = [hasHomeStatus, hasHomeWrite, hasMedia, hasMemory, hasMac, hasLibrary, hasFamily, hasConfig, hasCameraOrAnnounce, hasRichMedia, hasDesktopAgent].filter { $0 }.count
         guard categoryCount <= 1 else {
-            throw Problem.message("请把查询、控制设备、媒体、本机操作、搜文件、家庭工具、摄像头播报、富媒体发送和配置分开说。")
+            throw Problem.message("请把查询、控制设备、媒体、本机操作、搜文件、家庭工具、摄像头播报、富媒体发送、桌面操控和配置分开说。")
         }
-        if (hasMemory || hasMac || hasLibrary || hasFamily || hasConfig || hasCameraOrAnnounce || hasRichMedia) && plan.steps.count > 1 {
+        if (hasMemory || hasMac || hasLibrary || hasFamily || hasConfig || hasCameraOrAnnounce || hasRichMedia || hasDesktopAgent) && plan.steps.count > 1 {
             throw Problem.message("这项操作请一次说一条。")
         }
         if hasHomeStatus || hasHomeWrite {
@@ -527,6 +549,7 @@ extension CompatibleBrain: TextPlanner {
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
+        desktopControlEnabled: Bool = false,
         allowTools: Bool
     ) async throws -> Plan {
         try Task.checkCancellation()
@@ -549,6 +572,7 @@ extension CompatibleBrain: TextPlanner {
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
+            desktopControlEnabled: desktopControlEnabled,
             allowTools: allowTools
         )
 
@@ -570,8 +594,8 @@ extension CompatibleBrain: TextPlanner {
 
         try Task.checkCancellation()
         let plan = try Self.parseResponse(data, fixtures: allowedFixtures, allowTools: allowTools)
-        let validated = try Self.validateCompatiblePlan(plan)
-        return try validated.checked(mediaOnly: mediaOnly, desktop: false)
+        let validated = try Self.validateCompatiblePlan(plan, allowDesktopAgent: desktopControlEnabled)
+        return try validated.checked(mediaOnly: mediaOnly, desktop: desktopControlEnabled)
     }
 
     private func planStreamingInternal(
@@ -586,6 +610,7 @@ extension CompatibleBrain: TextPlanner {
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
+        desktopControlEnabled: Bool = false,
         allowTools: Bool,
         onContentDelta: (@Sendable (String) async -> Void)?
     ) async throws -> Plan {
@@ -609,6 +634,7 @@ extension CompatibleBrain: TextPlanner {
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
+            desktopControlEnabled: desktopControlEnabled,
             allowTools: allowTools,
             stream: true
         )
@@ -737,8 +763,8 @@ extension CompatibleBrain: TextPlanner {
             fixtures: allowedFixtures,
             allowTools: allowTools
         )
-        let validated = try Self.validateCompatiblePlan(plan)
-        return try validated.checked(mediaOnly: mediaOnly, desktop: false)
+        let validated = try Self.validateCompatiblePlan(plan, allowDesktopAgent: desktopControlEnabled)
+        return try validated.checked(mediaOnly: mediaOnly, desktop: desktopControlEnabled)
     }
 
     // MARK: - Request Construction
@@ -810,6 +836,7 @@ extension CompatibleBrain: TextPlanner {
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
+        desktopControlEnabled: Bool = false,
         allowTools: Bool
     ) -> (systemPrompt: String, tools: [[String: Any]]?) {
         guard allowTools else {
@@ -851,6 +878,9 @@ extension CompatibleBrain: TextPlanner {
         }
         if !mediaHints.isEmpty {
             sections.append("富媒体下行：\(mediaHints.joined(separator: "，"))；否定/转述句严禁发送。")
+        }
+        if desktopControlEnabled {
+            sections.append("多步桌面操控：在优酷/爱奇艺/哔哩哔哩/Safari/当前应用里看播放历史、搜片重播或点二级菜单时调\(desktopAgentToolName)（app留空=当前应用，严禁擅自切腾讯视频，搜索词只填干净关键词）。")
         }
         let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanMemory.isEmpty {
@@ -1135,6 +1165,26 @@ extension CompatibleBrain: TextPlanner {
                 ]
             ])
         }
+        if desktopControlEnabled {
+            let desktopAgentParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["goal"],
+                "properties": [
+                    "goal": ["type": "string", "description": "要完成的多步桌面目标（如查看优酷播放历史、搜索《我们生活在南京》）"],
+                    "app": ["type": "string", "description": "可选目标应用名（如优酷/Safari/哔哩哔哩），留空表示操作当前前台应用"],
+                    "max_steps": ["type": "integer", "description": "可选最大步数（1-8，默认6）"]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.desktopAgentToolName,
+                    "description": "多步视觉+AX树自主操控Mac桌面应用（点击二级菜单、搜索干净关键词、滚动与核验结果，严禁擅自切腾讯视频）",
+                    "parameters": desktopAgentParameters
+                ]
+            ])
+        }
         return (systemPrompt, tools)
     }
 
@@ -1149,6 +1199,7 @@ extension CompatibleBrain: TextPlanner {
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
+        desktopControlEnabled: Bool = false,
         allowTools: Bool,
         stream: Bool = false
     ) throws -> Data {
@@ -1160,6 +1211,7 @@ extension CompatibleBrain: TextPlanner {
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
+            desktopControlEnabled: desktopControlEnabled,
             allowTools: allowTools
         )
 
@@ -1334,6 +1386,12 @@ extension CompatibleBrain: TextPlanner {
         let body: String?
         let theme: String?
         let shapes: [CanvasSketch.Shape]?
+    }
+
+    private struct DesktopAgentArguments: Decodable {
+        let goal: String
+        let app: String?
+        let max_steps: Int?
     }
 
     private static func parseResponse(_ data: Data, fixtures: [String]?, allowTools: Bool) throws -> Plan {
@@ -1517,6 +1575,10 @@ extension CompatibleBrain: TextPlanner {
             default: "好的，我来在 Mac 悬浮画板上画好。"
             }
             return ([step], replyText)
+        case desktopAgentToolName:
+            let step = try parseDesktopAgentArguments(argumentsText)
+            let appPrefix = step.scope.map { "在「\($0)」里" } ?? ""
+            return ([step], "好，我帮你\(appPrefix)处理一下。")
         default:
             throw Problem.message("这个操作我暂时还办不到。")
         }
@@ -2205,6 +2267,34 @@ extension CompatibleBrain: TextPlanner {
         let step = ToolCall(.speakerAnnounce, value: 0, text: cleanMsg, scope: cleanTarget.isEmpty ? nil : cleanTarget)
         guard step.valid else {
             throw Problem.message("音箱播报参数不太对，麻烦再说一遍。")
+        }
+        return step
+    }
+
+    private static func parseDesktopAgentArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        let allowedKeys: Set<String> = ["goal", "app", "max_steps"]
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["goal"] is String,
+              Set(rawObject.keys).isSubset(of: allowedKeys),
+              let decoded = try? JSONDecoder().decode(DesktopAgentArguments.self, from: argumentsData) else {
+            throw Problem.message("没听清要在电脑上完成什么多步操作，麻烦再说一遍。")
+        }
+        let cleanGoal = decoded.goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanApp = (decoded.app ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanGoal.isEmpty, cleanGoal.count <= 200, !containsIllegalControlCharacter(cleanGoal),
+              cleanApp.count <= 40, !containsIllegalControlCharacter(cleanApp) else {
+            throw Problem.message("桌面操控参数格式不太对，麻烦再说一遍。")
+        }
+        let maxSteps: Int
+        if let requested = decoded.max_steps {
+            maxSteps = max(1, min(DesktopAgentRunConfig.hardMaxSteps, requested))
+        } else {
+            maxSteps = 0 // 0 means defaultMaxSteps (6)
+        }
+        let step = ToolCall(.desktopAgent, value: maxSteps, text: cleanGoal, scope: cleanApp.isEmpty ? nil : cleanApp)
+        guard step.valid else {
+            throw Problem.message("桌面操控参数不太对，麻烦再说一遍。")
         }
         return step
     }
