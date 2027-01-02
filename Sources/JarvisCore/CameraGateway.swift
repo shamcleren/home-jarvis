@@ -687,6 +687,10 @@ public struct CameraGatewayClient: Sendable {
                 (stream, status) = try await streamTransport(request)
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                throw CancellationError()
+            } catch let nsErr as NSError where nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                throw CancellationError()
             } catch {
                 throw Problem.message("无法连接摄像头网关或抓拍超时，请检查局域网连接与设备状态。")
             }
@@ -703,6 +707,10 @@ public struct CameraGatewayClient: Sendable {
                 throw problem
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                throw CancellationError()
+            } catch let nsErr as NSError where nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                throw CancellationError()
             } catch {
                 throw Problem.message("读取摄像头画面中断，请稍后再试。")
             }
@@ -714,6 +722,10 @@ public struct CameraGatewayClient: Sendable {
             do {
                 (data, status) = try await transport(request)
             } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                throw CancellationError()
+            } catch let nsErr as NSError where nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
                 throw CancellationError()
             } catch {
                 throw Problem.message("无法连接摄像头网关或抓拍超时，请检查局域网连接与设备状态。")
@@ -744,6 +756,10 @@ public struct CameraGatewayClient: Sendable {
         } catch let problem as Problem {
             throw problem
         } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            throw CancellationError()
+        } catch let nsErr as NSError where nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
             throw CancellationError()
         } catch {
             throw Problem.message("无法连接摄像头网关或抓拍超时，请检查局域网连接与设备状态。")

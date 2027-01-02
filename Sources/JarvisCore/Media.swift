@@ -93,46 +93,110 @@ extension Command {
             || bundleID == quickTimeBundleID
     }
 
+    /// Matches a running app against a user/agent-supplied preferred name (supporting Chinese/English aliases & bundle IDs,
+    /// e.g. `"优酷"` <-> `"Youku"` / `"com.youku.mac"`, `"哔哩哔哩"` <-> `"bilibili"` / `"tv.danmaku.bili"`).
+    public static func matchesAppName(_ app: RunningAppInfo, preferredName: String) -> Bool {
+        let clean = preferredName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        let key = clean.lowercased().filter { !$0.isWhitespace }
+        let appName = app.localizedName.lowercased().filter { !$0.isWhitespace }
+        let appBundle = app.bundleID.lowercased()
+
+        if !appName.isEmpty && (appName == key || appName.contains(key) || key.contains(appName)) {
+            return true
+        }
+        if !appBundle.isEmpty && appBundle.contains(key) {
+            return true
+        }
+        if let resolved = try? MacAppCatalog.resolve(clean) {
+            if appBundle == resolved.bundleIdentifier.lowercased() {
+                return true
+            }
+            let canonicalKey = resolved.canonicalName.lowercased().filter { !$0.isWhitespace }
+            if !appName.isEmpty && (appName == canonicalKey || appName.contains(canonicalKey)) {
+                return true
+            }
+            for alias in resolved.aliases where !alias.isEmpty {
+                if appBundle.contains(alias) || appName.contains(alias) {
+                    return true
+                }
+            }
+        }
+        let familyTokens: [[String]] = [
+            ["优酷", "优酷视频", "youku", "com.youku.mac", "com.youku.youku", "com.alibaba.youku"],
+            ["腾讯视频", "qqlive", "tenvideo", "com.tencent.tenvideo"],
+            ["爱奇艺", "iqiyi", "com.iqiyi.player", "com.qiyi.video"],
+            ["哔哩哔哩", "b站", "bilibili", "tv.danmaku.bili", "com.bilibili.bilibili"],
+            ["iina", "com.colliderli.iina"],
+            ["infuse", "com.firecore.infuse", "com.firecore.infuse-mac"],
+            ["vlc", "org.videolan.vlc"],
+            ["safari", "com.apple.safari"],
+            ["chrome", "谷歌浏览器", "com.google.chrome"]
+        ]
+        for group in familyTokens where group.contains(where: { key.contains($0) || $0.contains(key) }) {
+            if group.contains(where: { appBundle.contains($0) || (!appName.isEmpty && appName.contains($0)) }) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Deterministically selects the right video player for targeted pause/play/fullscreen:
-    /// 1) Frontmost recognized video/browser app;
-    /// 2) Most recently Jarvis-controlled app (`recentTarget`) if still running;
-    /// 3) Running visible dedicated video client (Youku/iQIYI/Tencent/Bilibili/IINA/VLC/Infuse/TV);
-    /// 4) Running visible browser (Safari/Chrome).
-    /// NEVER silently picks an inactive/background QuickTime Player!
+    /// 1) Strictly prioritize the current REAL foreground active video/browser window;
+    /// 2) Next, the most recently controlled/played video app (`recentAppName` or `recentTarget`) if still running;
+    /// 3) Only when unambiguous (exactly ONE visible dedicated video player running), fall back to that player —
+    ///    NEVER blindly fire Space into a background Tencent Video when multiple video apps exist or another app was used!
+    /// 4) Never silently pick an inactive/background QuickTime Player!
     public static func selectTargetVideoPlayer(
         frontmost: RunningAppInfo?,
         recentTarget: RunningAppInfo?,
+        recentAppName: String? = nil,
         runningApps: [RunningAppInfo]
     ) -> RunningAppInfo? {
         if let frontmost, !frontmost.isTerminated, isRecognizedVideoOrBrowser(frontmost.bundleID) {
             return frontmost
+        }
+        if let recentAppName, !recentAppName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let matchedRecent = runningApps.first(where: {
+                !$0.isTerminated
+                    && isRecognizedVideoOrBrowser($0.bundleID)
+                    && ($0.bundleID != quickTimeBundleID || !$0.isHidden)
+                    && matchesAppName($0, preferredName: recentAppName)
+            }) {
+                return matchedRecent
+            }
         }
         if let recentTarget, !recentTarget.isTerminated, isRecognizedVideoOrBrowser(recentTarget.bundleID) {
             if recentTarget.bundleID != quickTimeBundleID || !recentTarget.isHidden {
                 return recentTarget
             }
         }
-        if let dedicated = runningApps.first(where: {
+        let visibleDedicated = runningApps.filter {
             !$0.isTerminated && !$0.isHidden && isDedicatedVideoPlayer($0.bundleID)
-        }) {
-            return dedicated
         }
-        if let browser = runningApps.first(where: {
-            !$0.isTerminated && !$0.isHidden && browserPlayerBundles.contains($0.bundleID)
-        }) {
-            return browser
+        if visibleDedicated.count == 1 {
+            return visibleDedicated[0]
+        }
+        if visibleDedicated.isEmpty {
+            let visibleBrowsers = runningApps.filter {
+                !$0.isTerminated && !$0.isHidden && browserPlayerBundles.contains($0.bundleID)
+            }
+            if visibleBrowsers.count == 1 {
+                return visibleBrowsers[0]
+            }
         }
         return nil
     }
 
     public static func perform(_ call: ToolCall, target: NSRunningApplication?) async throws -> String {
-        try await perform(call, target: target, exitFullScreenOnPause: false)
+        try await perform(call, target: target, exitFullScreenOnPause: false, recentAppName: nil)
     }
 
     public static func perform(
         _ call: ToolCall,
         target: NSRunningApplication?,
-        exitFullScreenOnPause: Bool
+        exitFullScreenOnPause: Bool,
+        recentAppName: String? = nil
     ) async throws -> String {
         guard call.valid, call.action.media else { throw Problem.message("无效的媒体操作") }
         try JarvisStorage.requireLiveGUISideEffects("Media.perform(\(call.action.rawValue))")
@@ -160,6 +224,7 @@ extension Command {
             let chosenInfo = selectTargetVideoPlayer(
                 frontmost: frontApp.map(toInfo),
                 recentTarget: target.flatMap { $0.isTerminated ? nil : toInfo($0) },
+                recentAppName: recentAppName,
                 runningApps: runningRegular.map(toInfo)
             )
             if let chosenInfo,
@@ -294,11 +359,15 @@ extension Command {
         }
         let targetApp: NSRunningApplication?
         if let preferred = preferredAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !preferred.isEmpty {
-            let key = preferred.lowercased().filter { !$0.isWhitespace }
-            targetApp = running.first(where: {
-                let n = ($0.localizedName ?? "").lowercased().filter { !$0.isWhitespace }
-                let b = ($0.bundleIdentifier ?? "").lowercased()
-                return n.contains(key) || key.contains(n) && !n.isEmpty || b.contains(key)
+            targetApp = running.first(where: { app in
+                let info = RunningAppInfo(
+                    bundleID: app.bundleIdentifier ?? "",
+                    localizedName: app.localizedName ?? "",
+                    isActive: app.isActive,
+                    isHidden: app.isHidden,
+                    isTerminated: app.isTerminated
+                )
+                return matchesAppName(info, preferredName: preferred)
             }) ?? workspace.frontmostApplication.flatMap { $0.processIdentifier == ownPID ? nil : $0 }
         } else {
             let front = workspace.frontmostApplication.flatMap { $0.processIdentifier == ownPID ? nil : $0 }

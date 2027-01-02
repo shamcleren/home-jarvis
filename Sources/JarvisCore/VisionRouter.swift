@@ -914,8 +914,9 @@ public struct VisionRouter: Sendable {
             auditStore: auditStore,
             captureLatencyMs: snapshot.latencyMs
         )
+        let sanitizedAnswer = Self.sanitizeCameraVisionAnswer(analyzed.answer, sendPhoto: approved.sendPhoto)
         return VisionResult(
-            answer: analyzed.answer,
+            answer: sanitizedAnswer,
             route: analyzed.route,
             outbound: analyzed.outbound,
             provider: analyzed.provider,
@@ -930,14 +931,46 @@ public struct VisionRouter: Sendable {
     }
 
     /// Frames camera snapshot prompts so the multimodal model knows the camera frame was already captured
-    /// (and original photo already delivered when `sendPhoto == true`) and never claims it cannot take/send photos.
+    /// (and original photo will be attached automatically when `sendPhoto == true`) and never claims it cannot take/send photos.
     public static func buildCameraVisionPrompt(question: String, sendPhoto: Bool) -> String {
         let clean = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let core = clean.isEmpty ? "请描述画面中的关键情况。" : clean
         if sendPhoto {
-            return "【系统已自动拍摄摄像头画面并将原图发送给用户。请直接客观描述画面里的真实情况，严禁回复「我无法拍照」「我无法发送图片」或类似拒绝语句】\(core)"
+            return "【系统将自动附带原图发送给用户（原图发送给用户）。请直接客观描述画面里的真实情况，严禁回复或在文本中出现「照片尚未发送」「图片尚未发送」「照片未发送」「照片还没发」「无法发图」「不能发送照片」「我无法拍照」「我无法发送图片」等任何矛盾或拒绝措辞】\(core)"
         }
-        return "【以下是家庭摄像头刚拍摄的实时画面。请直接客观描述画面内容，切勿说无法拍照或无法查看画面】\(core)"
+        return "【以下是家庭摄像头刚拍摄的实时画面。请直接客观描述画面内容，切勿说无法拍照、无法发图、照片尚未发送或无法查看画面】\(core)"
+    }
+
+    private static let contradictoryPhotoClauses: [NSRegularExpression] = {
+        let patterns = [
+            #"(?:不过|但|但是|目前|当前|另外|注意[:：]?)?\s*(?:这张|该)?(?:照片|图片|原图|画面|截图)(?:目前|当前)?(?:还|仍|尚)?(?:未|没|没有|暂未|尚未)(?:自动)?(?:发送|发给你|发给您|发出|传给你|传给您|附带|上传|下发)[^。！？!?\n]*[。！？!?，,]?"#,
+            #"(?:不过|但|但是|抱歉|不好意思)?\s*(?:我|系统|本助手|目前|当前)?(?:暂时)?(?:无法|不能|没办法|没法|不支持)(?:直接)?(?:帮你|为您|给你)?(?:拍照|拍图|发图|发照片|发送图片|发送照片|发送原图|上传照片|传输图片)[^。！？!?\n]*[。！？!?，,]?"#,
+            #"(?:请|如需)(?:手动|自行)(?:查看|拍摄|发送)(?:照片|图片|原图)[^。！？!?\n]*[。！？!?，,]?"#
+        ]
+        return patterns.compactMap { try? NSRegularExpression(pattern: $0) }
+    }()
+
+    /// Post-processes camera vision summaries as a safety fallback to strip contradictory
+    /// "照片尚未发送 / 无法发图" clauses when the system already attaches the snapshot photo.
+    public static func sanitizeCameraVisionAnswer(_ raw: String, sendPhoto: Bool) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return sendPhoto ? "已拍好摄像头实时画面并将原图发送给你。" : ""
+        }
+        var cleaned = trimmed
+        for regex in contradictoryPhotoClauses {
+            let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: range, withTemplate: "")
+        }
+        cleaned = cleaned
+            .replacingOccurrences(of: "。。", with: "。")
+            .replacingOccurrences(of: "，，", with: "，")
+            .replacingOccurrences(of: "，。", with: "。")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "，,；; \n\t"))
+        if cleaned.isEmpty {
+            return sendPhoto ? "已拍好摄像头实时画面并将原图发送给你。" : trimmed
+        }
+        return cleaned
     }
 
     // MARK: - Default Read-Only Mac Display Screenshot

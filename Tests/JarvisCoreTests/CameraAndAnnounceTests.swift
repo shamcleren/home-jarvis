@@ -811,9 +811,11 @@ struct CameraAndAnnounceTests {
         #expect(rtLook.contains(#""ok":true"#))
         #expect(rtLook.contains("快递盒"))
 
+        let rtAnnounceTurnID = UUID()
+        controller.realtimeHub.setTurnUserTranscriptForTesting("在客厅音箱播报快递到了", turnID: rtAnnounceTurnID)
         let rtAnnounce = await controller.realtimeHub.runSingleTool(
             RealtimeFunctionCall(callID: "rt-ann-2", name: CompatibleBrain.speakerAnnounceToolName, arguments: #"{"message":"快递到了","target":"客厅音箱"}"#),
-            turnID: UUID()
+            turnID: rtAnnounceTurnID
         )
         #expect(rtAnnounce.contains(#""verified":true"#))
 
@@ -1036,9 +1038,11 @@ struct CameraAndAnnounceTests {
         for (idx, targetArg) in ["", "默认音箱", "默认音响", "客厅影院"].enumerated() {
             clockBox.set(makeDate(hour: 13, minute: idx + 1))
             let argsJSON = #"{"message":"开饭啦","target":"\#(targetArg)"}"#
+            let turnID = UUID()
+            controller.realtimeHub.setTurnUserTranscriptForTesting("用默认音箱播报开饭啦", turnID: turnID)
             let out = await controller.realtimeHub.runSingleTool(
                 RealtimeFunctionCall(callID: "rt-def-\(idx)", name: CompatibleBrain.speakerAnnounceToolName, arguments: argsJSON),
-                turnID: UUID()
+                turnID: turnID
             )
             #expect(out.contains(#""verified":true"#))
             #expect(announcedEntities.get().last == "media_player.living_room_cinema")

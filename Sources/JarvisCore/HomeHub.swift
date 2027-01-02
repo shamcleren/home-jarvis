@@ -214,6 +214,8 @@ public struct HomeHub: Sendable {
     private let key:String
     private let transport:Transport
     private let verificationDelaysMs:[Int]
+    private let announcementQueue: SpeakerAnnouncementQueue
+    private let announcementMinGapMs: Int
     private static let session = URLSession(configuration:.ephemeral,delegate:NoCloudRedirect(),delegateQueue:nil)
     private static func networkError(_ error:Error) -> Problem {
         if (error as? URLError)?.code == .notConnectedToInternet {
@@ -249,11 +251,19 @@ public struct HomeHub: Sendable {
               else { throw Problem.message("请输入 Home Assistant 的 HTTPS 或家庭局域网地址") }
         return url
     }
-    public init(address:String,key:String,verificationDelaysMs:[Int] = [150,400,750],transport:Transport? = nil) throws {
+    public init(
+        address:String,
+        key:String,
+        verificationDelaysMs:[Int] = [150,400,750],
+        announcementMinGapMs:Int = 350,
+        transport:Transport? = nil
+    ) throws {
         root = try Self.endpoint(address)
         guard !key.isEmpty, !key.contains(where: { $0.isWhitespace }) else { throw Problem.message("请配置 Home Assistant 访问令牌") }
         self.key = key
         self.verificationDelaysMs = verificationDelaysMs.isEmpty ? [0] : verificationDelaysMs
+        self.announcementQueue = SpeakerAnnouncementQueue()
+        self.announcementMinGapMs = max(0, announcementMinGapMs)
         self.transport = transport ?? { request in
             let (bytes,response) = try await Self.session.data(for:request)
             return (bytes,(response as? HTTPURLResponse)?.statusCode ?? 0)
@@ -354,13 +364,83 @@ public struct HomeHub: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Serializes HomePod / HA `media_player.play_media` calls per entity (including `backgroundInFlight` settle time)
+    /// with a minimum inter-announcement gap so concurrent requests never collide and trigger HomePod HTTP 500.
+    private actor SpeakerAnnouncementQueue {
+        private var busyEntities = Set<String>()
+        private var waiters = [(entities: Set<String>, continuation: CheckedContinuation<Void, Never>)]()
+        private var lastFinishedAt = [String: ContinuousClock.Instant]()
+
+        func acquire(entities: Set<String>, minGapMs: Int) async throws {
+            while !busyEntities.isDisjoint(with: entities) {
+                try Task.checkCancellation()
+                await withCheckedContinuation { continuation in
+                    waiters.append((entities, continuation))
+                }
+            }
+            if Task.isCancelled {
+                wakeEligibleWaiters()
+                throw CancellationError()
+            }
+            busyEntities.formUnion(entities)
+
+            if minGapMs > 0 {
+                let minGap = Duration.milliseconds(minGapMs)
+                var requiredWait: Duration = .zero
+                let now = ContinuousClock.now
+                for entity in entities {
+                    if let last = lastFinishedAt[entity] {
+                        let elapsed = last.duration(to: now)
+                        if elapsed < minGap {
+                            let rem = minGap - elapsed
+                            if rem > requiredWait { requiredWait = rem }
+                        }
+                    }
+                }
+                if requiredWait > .zero {
+                    do {
+                        try await Task.sleep(for: requiredWait)
+                    } catch {
+                        release(entities: entities, recordTimestamp: false)
+                        throw error
+                    }
+                }
+            }
+        }
+
+        func release(entities: Set<String>, recordTimestamp: Bool = true) {
+            busyEntities.subtract(entities)
+            if recordTimestamp {
+                let now = ContinuousClock.now
+                for entity in entities {
+                    lastFinishedAt[entity] = now
+                }
+            }
+            wakeEligibleWaiters()
+        }
+
+        private func wakeEligibleWaiters() {
+            var idx = 0
+            while idx < waiters.count {
+                if busyEntities.isDisjoint(with: waiters[idx].entities) {
+                    let waiter = waiters.remove(at: idx)
+                    waiter.continuation.resume()
+                    return
+                }
+                idx += 1
+            }
+        }
+    }
+
     /// Pushes an internal LAN WAV announcement URL to one or more `media_player.*` entities via
     /// `POST /api/services/media_player/play_media`, strictly gated by an `ExecutionPolicy`-issued
     /// `SpeakerResolvedAnnouncement` token.
     ///
+    /// - Serializes per-speaker playback via `SpeakerAnnouncementQueue` (holding the slot until HA's HTTP call
+    ///   actually settles, even after early `deliveryVerified` return) + minimum inter-request gap to prevent HomePod HTTP 500.
     /// - Uses a 30 s per-request timeout so blocking integrations (such as HomePod / `pyatv`) are never prematurely aborted.
-    /// - Retries once without `"announce": true` ONLY when HA explicitly returns HTTP 400 / 422 / 500 AND audio has not been delivered.
-    ///   NEVER retries on network timeout (`URLError.timedOut`), preventing double-play and 22 s stall loops.
+    /// - Retries once without `"announce": true` (with brief backoff on HTTP 500) ONLY when HA explicitly returns HTTP 400 / 422 / 500
+    ///   AND audio has not been delivered. NEVER retries on network timeout (`URLError.timedOut`), preventing double-play and stall loops.
     /// - When `deliveryWaiter` confirms the speaker has completely pulled the WAV and no HA 4xx/5xx arrives within
     ///   `postDeliveryGraceMs` (default 300 ms), returns `verified == true` immediately while letting HA finish in the background.
     public func announce(
@@ -369,6 +449,8 @@ public struct HomeHub: Sendable {
         timeoutSeconds: TimeInterval = 30.0,
         deliveryWaiter: (@Sendable () async -> Bool)? = nil,
         postDeliveryGraceMs: Int = 300,
+        minInterRequestGapMs: Int? = nil,
+        retryBackoffMs: Int = 350,
         onBackgroundSettled: (@Sendable () -> Void)? = nil
     ) async throws -> SpeakerAnnouncementResult {
         guard !approved.targets.isEmpty,
@@ -383,6 +465,13 @@ public struct HomeHub: Sendable {
         }
 
         let entityIDs = approved.targets.map(\.entity)
+        let entitySet = Set(entityIDs)
+        let effectiveGapMs = max(0, minInterRequestGapMs ?? announcementMinGapMs)
+        let effectiveBackoffMs = max(0, retryBackoffMs)
+        let queue = announcementQueue
+
+        try await queue.acquire(entities: entitySet, minGapMs: effectiveGapMs)
+
         let label = approved.targetNamesSummary
         let deliveredFlag = AtomicFlag()
         let hubCopy = self
@@ -414,6 +503,9 @@ public struct HomeHub: Sendable {
             // Retry once without `announce` ONLY for explicit schema/integration rejection (HTTP 400 / 422 / 500)
             // and only if the speaker did NOT already pull the audio clip.
             if (firstCode == 400 || firstCode == 422 || firstCode == 500) && !deliveredFlag.get() {
+                if firstCode == 500 && effectiveBackoffMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(effectiveBackoffMs))
+                }
                 let fallbackBody: [String: Any] = [
                     "entity_id": entityValue,
                     "media_content_id": mediaURL.absoluteString,
@@ -439,7 +531,14 @@ public struct HomeHub: Sendable {
         }
 
         guard let deliveryWaiter else {
-            return try await runHTTPRequest()
+            do {
+                let res = try await runHTTPRequest()
+                await queue.release(entities: entitySet, recordTimestamp: true)
+                return res
+            } catch {
+                await queue.release(entities: entitySet, recordTimestamp: true)
+                throw error
+            }
         }
 
         let (stream, continuation) = AsyncStream<AnnounceRaceEvent>.makeStream()
@@ -453,6 +552,9 @@ public struct HomeHub: Sendable {
             } catch {
                 outcome = .failure(error)
             }
+            // Hold the serial queue slot until HA's play_media call actually completes (even for backgroundInFlight),
+            // preventing a second HomePod announcement from colliding with an active pyatv session and causing HTTP 500.
+            await queue.release(entities: entitySet, recordTimestamp: true)
             haFinishedFlag.set()
             continuation.yield(.haFinished(outcome))
             if returnedEarlyFlag.get() {
@@ -485,7 +587,7 @@ public struct HomeHub: Sendable {
                 returnedEarlyFlag.set()
                 deliveryTask.cancel()
                 continuation.finish()
-                // Keep `haTask` running in the background so pyatv / HomePod finishes cleanly before clip teardown.
+                // Keep `haTask` running in the background so pyatv / HomePod finishes cleanly before releasing the serial slot.
                 _ = haTask
                 return SpeakerAnnouncementResult(
                     verified: true,
@@ -499,6 +601,7 @@ public struct HomeHub: Sendable {
 
         deliveryTask.cancel()
         haTask.cancel()
+        await queue.release(entities: entitySet, recordTimestamp: false)
         throw Problem.message("音箱「\(label)」播报已中断。")
     }
 

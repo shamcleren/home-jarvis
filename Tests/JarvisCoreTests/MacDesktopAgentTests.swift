@@ -852,13 +852,15 @@ struct MacDesktopAgentTests {
             return Calendar.current.date(from: comps) ?? Date()
         }
 
+        let rtAnnTurnID = UUID()
+        controller.realtimeHub.setTurnUserTranscriptForTesting("用家庭影院播报开饭啦", turnID: rtAnnTurnID)
         let rtToolOutput = await controller.realtimeHub.runSingleTool(
             RealtimeFunctionCall(
                 callID: "rt-ann-clean",
                 name: CompatibleBrain.speakerAnnounceToolName,
                 arguments: #"{"message":"开饭啦","target":"家庭影院"}"#
             ),
-            turnID: UUID()
+            turnID: rtAnnTurnID
         )
         #expect(rtToolOutput.contains(#""verified":true"#))
         #expect(rtToolOutput.contains("家庭影院"))

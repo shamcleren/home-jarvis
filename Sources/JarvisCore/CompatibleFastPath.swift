@@ -57,7 +57,10 @@ public enum SpokenChineseNormalizer {
             // Whisper homophone "查几上/查几那/茶机上" -> "茶几上/茶几那" (never alters "查几个"/"查几天").
             (#"(?:查几|茶机|擦几)(?=[上里边旁那这])"#, "茶几"),
             // Whisper homophone "博宝/波报/播包" in speaker announcement context -> "播报".
-            (#"((?:音箱|音响|喇叭|全屋|默认)[^，,。？！?!]{0,4})(?:博宝|波报|播包)"#, "$1播报")
+            (#"((?:音箱|音响|喇叭|全屋|默认)[^，,。？！?!]{0,4})(?:博宝|波报|播包)"#, "$1播报"),
+            // Realtime/Whisper ASR homophones "Bank Mini" / "麦克米尼" paired with Mac power/system intents -> "Mac mini".
+            (#"(?i)(?:bank\s*mini|back\s*mini|mack\s*mini|mac\s*mimi|麦克米尼|麦米尼|迈克米尼|马克米尼|麦\s*mini|麦克\s*mini)(?=[^，,。？！?!]{0,8}(?:关机|关掉|重启|重新启动|睡眠|休眠|状态|内存|磁盘|硬盘))"#, "Mac mini"),
+            (#"(?i)((?:关机|重启|重新启动|睡眠|休眠)[^，,。？！?!]{0,4})(?:bank\s*mini|back\s*mini|mack\s*mini|mac\s*mimi|麦克米尼|麦米尼|迈克米尼|马克米尼|麦\s*mini|麦克\s*mini)"#, "$1Mac mini")
         ]
         return specs.compactMap { pattern, template in
             guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }

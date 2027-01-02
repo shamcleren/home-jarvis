@@ -170,7 +170,7 @@ public enum ExecutionPolicy {
 
     private static let writeSuppressionMarkers = [
         "他说", "她说", "刚才说", "刚说", "转述", "引用",
-        "如果", "假如", "要是", "万一",
+        "如果", "假如", "要是", "万一", "假设",
         "先别把", "别把", "不要把", "不用把", "不必把",
         "先别将", "别将", "不要将", "不用将",
         "先不要", "先不用",
@@ -195,15 +195,80 @@ public enum ExecutionPolicy {
         "如果", "假如", "要是", "万一", "假设",
         "别记住", "不要记住", "不用记住", "别记下来", "不要记下来", "不用记下来",
         "别记", "不要记", "不用记", "先别记", "先不要记",
+        "取消", "别执行", "不执行", "不用了", "不要了", "别动",
         "算了", "「", "」", "“", "”", "\""
     ]
 
     /// Code-level anti-accidental-write guard for local long-term memory writes:
-    /// suppresses hallucinated `remember` calls on negated, retracted, quoted, or hypothetical utterances.
+    /// suppresses hallucinated `remember` calls on negated, retracted, quoted, cancelled, or hypothetical utterances.
     public static func isMemoryWriteSuppressedByUtterance(_ raw: String) -> Bool {
         let compact = raw.filter { !$0.isWhitespace }
         guard !compact.isEmpty else { return false }
+        if parseConfirmationIntent(raw) == .cancel {
+            return true
+        }
         return memoryWriteSuppressionMarkers.contains(where: compact.contains)
+    }
+
+    private static let statusQuestionMarkers = [
+        "开着吗", "亮着吗", "关着吗",
+        "开着没", "亮着没", "关着没",
+        "开着没有", "亮着没有", "关着没有",
+        "开了吗", "关了吗", "亮了吗",
+        "开了没", "关了没", "亮了没",
+        "开没开", "关没关", "亮没亮",
+        "有没有开", "有没有关", "有没有亮",
+        "是不是开着", "是不是关着", "是不是亮着",
+        "是不是开了", "是不是关了", "是不是亮了",
+        "现在亮吗", "现在开吗", "现在关吗",
+        "还开着吗", "还亮着吗", "还关着吗",
+        "都关了吗", "都开着吗", "都亮着吗",
+        "哪些灯开着", "有哪些灯开着", "还有灯开着吗", "有灯开着吗",
+        "什么状态", "是什么状态", "状态怎么样", "什么情况", "是什么情况",
+        "是多少度", "多少度", "几度", "在线吗"
+    ]
+
+    private static let explicitHomeWriteActionMarkers = [
+        "打开", "开启", "点亮", "关闭", "关掉", "关上", "熄灭",
+        "调亮", "调暗", "调高", "调低", "调到", "调成", "调至",
+        "设为", "设置为", "设置成", "切换", "切到", "切为",
+        "帮我开", "帮我关", "给我开", "给我关", "替我开", "替我关",
+        "开一下", "关一下", "开灯", "关灯",
+        "拉开", "拉上", "合上", "运行场景", "启动场景"
+    ]
+
+    private static let explicitBaWriteRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: #"(?:把|将)[^，,。？！?!]{1,20}(?:开|关|调|设|切|拉|合|熄|亮)"#)
+    }()
+
+    /// Deterministic pure status-question detector protecting household devices from hallucinated model writes
+    /// (e.g. "客厅灯开着吗？", "卧室灯关了没", "现在客厅灯亮着吗") while still allowing polite imperative
+    /// requests with explicit write verbs (e.g. "能帮我把客厅灯打开吗？").
+    public static func isPureStatusQuestionUtterance(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = SpokenChineseNormalizer.normalize(trimmed)
+        let compactRaw = trimmed.filter { !$0.isWhitespace }
+        let compactNorm = normalized.filter { !$0.isWhitespace }
+
+        for candidate in [compactRaw, compactNorm] {
+            if explicitHomeWriteActionMarkers.contains(where: candidate.contains) {
+                return false
+            }
+            if let regex = explicitBaWriteRegex {
+                let range = NSRange(candidate.startIndex..<candidate.endIndex, in: candidate)
+                if regex.firstMatch(in: candidate, range: range) != nil {
+                    return false
+                }
+            }
+        }
+
+        for candidate in [compactRaw, compactNorm] {
+            if statusQuestionMarkers.contains(where: candidate.contains) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Code-level anti-accidental-write guard for household write actions:
@@ -980,18 +1045,21 @@ public enum ExecutionPolicy {
         let normalizedSize = ImageGenerationSettings.supportedSizes.contains(requestedSize)
             ? requestedSize
             : "1024x1024"
-        let normalizedQuality = ImageGenerationSettings.parseQuality(rawQuality)
+        let normalizedQualityAndModel = ImageGenerationSettings.normalizeCloudModelAndQuality(
+            model: rawModel,
+            quality: rawQuality
+        )
+        let normalizedQuality = normalizedQualityAndModel.quality
         let normalizedModel: String? = {
-            guard let raw = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            guard let resolved = normalizedQualityAndModel.model, !resolved.isEmpty else {
                 return nil
             }
-            let resolved = ImageGenerationSettings.resolveCloudModelAlias(raw)
             guard resolved.count <= 64,
                   !resolved.contains(where: \.isWhitespace),
                   !resolved.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
                 return nil
             }
-            return ImageGenerationSettings.migratedCloudModel(resolved)
+            return resolved
         }()
         return .allow(ImageGenerationRequest(
             prompt: boundedPrompt,
@@ -1148,9 +1216,49 @@ public enum ExecutionPolicy {
         return ([], false, "家里没找到「\(cleaned)」这台播报音箱，目前可用的有：\(names)。")
     }
 
+    private static let explicitSpeakerAnnounceIntentMarkers: [String] = [
+        "广播", "播报", "博宝", "波报", "播包",
+        "音箱", "音响", "喇叭", "homepod", "家庭影院", "客厅影院", "小爱",
+        "喊一下", "喊一声", "喊大家", "喊人", "喊话",
+        "叫一下", "叫一声", "叫大家", "叫人",
+        "提醒大家", "通知大家", "全屋说", "全屋喊", "全屋通知", "全屋提醒",
+        "外放", "公放", "大声喊",
+        "在客厅说", "往客厅说", "对客厅说", "向客厅说", "跟客厅说", "给家里喊", "让音箱说"
+    ]
+
+    /// Returns `true` only when the user's own utterance explicitly asks for speaker/HomePod broadcast or calling people.
+    /// Everyday Q&A, image/sketch casting, camera look, and playback failures return `false` so HomePod never hijacks replies.
+    public static func hasExplicitSpeakerAnnounceIntent(
+        _ utterance: String,
+        speakerBindings: [HomeBinding] = []
+    ) -> Bool {
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = SpokenChineseNormalizer.normalize(trimmed)
+        let compactRaw = trimmed.lowercased().filter { !$0.isWhitespace }
+        let compactNorm = normalized.lowercased().filter { !$0.isWhitespace }
+        for candidate in [compactRaw, compactNorm] {
+            if explicitSpeakerAnnounceIntentMarkers.contains(where: candidate.contains) {
+                return true
+            }
+        }
+        // Also allow when the user explicitly names a bound `media_player.*` speaker alias in their utterance.
+        let speakerAliases = speakerBindings
+            .filter(\.isMediaPlayer)
+            .map { $0.name.lowercased().filter { !$0.isWhitespace } }
+            .filter { $0.count >= 2 }
+        for alias in speakerAliases {
+            if compactRaw.contains(alias) || compactNorm.contains(alias) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Evaluates an HA `media_player` TTS announcement request and issues an internal `SpeakerResolvedAnnouncement` token.
-    /// Enforces role guardrails (`child`/`guest` hard-denied), utterance negation suppression, 80-char hard cap,
-    /// strict `media_player.*` target whitelist, and confirmation escalation for quiet hours / multi-speaker broadcast.
+    /// Enforces role guardrails (`child`/`guest` hard-denied), utterance negation suppression, explicit broadcast intent
+    /// (or internal timer trigger), 80-char hard cap, strict `media_player.*` target whitelist, and confirmation escalation
+    /// for quiet hours / multi-speaker broadcast.
     public static func evaluateSpeakerAnnounce(
         message rawMessage: String,
         targetQuery: String = "",
@@ -1163,13 +1271,24 @@ public enum ExecutionPolicy {
         quietHours: QuietHours = .default,
         now: Date = Date(),
         calendar: Calendar = .current,
-        memberRole: FamilyRole = .owner
+        memberRole: FamilyRole = .owner,
+        isTimerTriggered: Bool = false
     ) -> SpeakerAnnounceDecision {
         if memberRole.isRestricted {
             return .deny(message: FamilyRole.restrictedActionPrompt)
         }
         if !utterance.isEmpty, isWriteSuppressedByUtterance(utterance) {
             return .deny(message: "好的，这次先不通过音箱播报。")
+        }
+
+        let allowedPool = effectiveBindings(
+            bound: bindings,
+            discovered: discoveredBindings,
+            restrictToBoundTargets: restrictToBoundTargets
+        )
+
+        if !isTimerTriggered && !hasExplicitSpeakerAnnounceIntent(utterance, speakerBindings: allowedPool) {
+            return .deny(message: "当前回复将直接通过当前设备对话回答，未检测到明确的外放或音箱广播意图，已拦截音箱播报。")
         }
 
         let strippedScalars = rawMessage.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
@@ -1184,11 +1303,6 @@ public enum ExecutionPolicy {
             return .deny(message: "单次音箱播报最多支持 \(SpeakerAnnouncementSettings.maxMessageLength) 个字，麻烦精简一下再说。")
         }
 
-        let allowedPool = effectiveBindings(
-            bound: bindings,
-            discovered: discoveredBindings,
-            restrictToBoundTargets: restrictToBoundTargets
-        )
         let resolution = resolveAnnouncementSpeakers(
             targetQuery: targetQuery,
             in: allowedPool,

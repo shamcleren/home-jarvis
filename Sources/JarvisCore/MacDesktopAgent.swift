@@ -663,6 +663,73 @@ public struct DesktopAgentRunConfig: Sendable {
     }
 }
 
+/// Deterministic result of checking whether a foreground video player is actively playing
+/// (e.g., dual-frame motion diff + foreground window/player verification).
+public struct DesktopPlaybackProbeResult: Equatable, Sendable {
+    public let isPlaying: Bool
+    public let frontmostAppName: String
+    public let frontmostBundleID: String
+    public let frameDelta: Double?
+    public let reason: String
+
+    public init(
+        isPlaying: Bool,
+        frontmostAppName: String = "",
+        frontmostBundleID: String = "",
+        frameDelta: Double? = nil,
+        reason: String = ""
+    ) {
+        self.isPlaying = isPlaying
+        self.frontmostAppName = frontmostAppName
+        self.frontmostBundleID = frontmostBundleID
+        self.frameDelta = frameDelta
+        self.reason = reason
+    }
+}
+
+/// Lightweight, read-only visual perception hook emitted during `MacDesktopAgent.run`
+/// for downstream Mac HUD / target highlight box / click ripple / orb synchronization.
+/// Defaults to `nil` (zero overhead and zero side effects in unit tests).
+public struct DesktopAgentVisualEvent: Equatable, Sendable {
+    public enum Phase: String, Equatable, Sendable, CaseIterable {
+        case started
+        case highlighting
+        case acting
+        case completed
+        case cancelled
+        case failed
+    }
+
+    public let stepIndex: Int
+    public let maxSteps: Int
+    public let goal: String
+    public let summary: String
+    public let actionKind: String
+    public let targetPoint: CGPoint?
+    public let targetRect: CGRect?
+    public let phase: Phase
+
+    public init(
+        stepIndex: Int,
+        maxSteps: Int,
+        goal: String,
+        summary: String,
+        actionKind: String,
+        targetPoint: CGPoint? = nil,
+        targetRect: CGRect? = nil,
+        phase: Phase
+    ) {
+        self.stepIndex = stepIndex
+        self.maxSteps = maxSteps
+        self.goal = goal
+        self.summary = summary
+        self.actionKind = actionKind
+        self.targetPoint = targetPoint
+        self.targetRect = targetRect
+        self.phase = phase
+    }
+}
+
 // MARK: - Multi-Step Visual + AX Tree Autonomous Desktop Agent
 
 /// Native zero-dependency `Observe → Reason → Act → Verify` multi-step macOS autonomous desktop agent.
@@ -672,6 +739,7 @@ public struct DesktopAgentRunConfig: Sendable {
 /// - `DataPolicy` multimodal vision routing (Local `qwen3-vl` 0 cloud outbound vs Cloud `gpt-6.1-terra`)
 /// - Sensitive app & high-risk action hard stop (`need_confirmation`)
 /// - Unsolicited Tencent Video hijack defense & clean search keyword sanitization
+/// - Deterministic playback-state readback (dual-frame motion diff + foreground player check)
 /// - Immediate cancellation between atomic steps (`DesktopAgentCancellationToken`)
 /// - Redacted `AuditLogStore` ledger with 0 screenshot bytes / 0 base64 / 0 password values
 public struct MacDesktopAgent: Sendable {
@@ -680,6 +748,11 @@ public struct MacDesktopAgent: Sendable {
     public typealias ActionExecutor = @MainActor (DesktopAgentAction, DesktopScreenObservation) async throws -> Void
     public typealias StepSleep = @Sendable (Int) async throws -> Void
     public typealias ProgressHandler = @MainActor (_ stepLabel: String, _ completed: Bool) -> Void
+    public typealias PlaybackStateProbe = @MainActor (_ observation: DesktopScreenObservation, _ requestedApp: String?) async throws -> DesktopPlaybackProbeResult
+    public typealias VisualEventHandler = @MainActor (DesktopAgentVisualEvent) -> Void
+
+    public static let defaultPlaybackMotionThreshold: Double = 1.25
+    public static let defaultPlaybackProbeDelayMs: Int = 450
 
     private let observer: Observer?
     private let planner: Planner?
@@ -687,6 +760,8 @@ public struct MacDesktopAgent: Sendable {
     private let transport: CloudBrain.Transport?
     private let postActionDelayMs: Int
     private let sleep: StepSleep?
+    private let playbackStateProbe: PlaybackStateProbe?
+    private let visualEventHandler: VisualEventHandler?
 
     public var hasCustomPlanner: Bool { planner != nil }
 
@@ -696,7 +771,9 @@ public struct MacDesktopAgent: Sendable {
         executor: ActionExecutor? = nil,
         transport: CloudBrain.Transport? = nil,
         postActionDelayMs: Int = DesktopAgentRunConfig.defaultPostActionDelayMs,
-        sleep: StepSleep? = nil
+        sleep: StepSleep? = nil,
+        playbackStateProbe: PlaybackStateProbe? = nil,
+        onVisualEvent: VisualEventHandler? = nil
     ) {
         self.observer = observer
         self.planner = planner
@@ -704,6 +781,180 @@ public struct MacDesktopAgent: Sendable {
         self.transport = transport
         self.postActionDelayMs = max(0, postActionDelayMs)
         self.sleep = sleep
+        self.playbackStateProbe = playbackStateProbe
+        self.visualEventHandler = onVisualEvent
+    }
+
+    // MARK: - Deterministic Video Playback Readback Helpers
+
+    /// Returns `true` when the autonomous desktop goal is intended to start/resume video playback.
+    public static func isPlaybackGoal(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let playMarkers = ["播放", "重播", "续播", "看一集", "看正片", "点播", "打开播放", "继续看", "放一下"]
+        let nonPlayMarkers = ["播放历史", "观看历史", "历史记录", "暂停", "别播", "不要播"]
+        if nonPlayMarkers.contains(where: { lower.contains($0) })
+            && !lower.contains("重播")
+            && !lower.contains("播放《")
+            && !lower.contains("播放「")
+            && !lower.contains("开始播放")
+            && !lower.contains("点击播放") {
+            return false
+        }
+        return playMarkers.contains(where: { lower.contains($0) })
+    }
+
+    /// Returns `true` for atomic actions that can directly start/resume video playback.
+    public static func isPlaybackTriggerAction(_ action: DesktopAgentAction) -> Bool {
+        switch action {
+        case .click, .doubleClick:
+            return true
+        case .pressKey(let key, let modifiers) where modifiers.isEmpty:
+            let lower = key.lowercased()
+            return lower == "space" || lower == "return" || lower == "enter"
+        default:
+            return false
+        }
+    }
+
+    /// Computes grayscale mean-absolute-difference across the central video region (inset 15% H / 20% V)
+    /// of two in-memory image frames (JPEG/PNG). Pure in-memory, zero disk I/O, zero GUI side effects.
+    public static func measureVideoMotionDelta(frameA: Data, frameB: Data) -> Double? {
+        func decodeCGImage(_ data: Data) -> CGImage? {
+            guard !data.isEmpty,
+                  let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            return CGImageSourceCreateImageAtIndex(src, 0, nil)
+        }
+        func sampleCenterGray(_ image: CGImage) -> [UInt8]? {
+            let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            let cropRect = full.insetBy(dx: full.width * 0.15, dy: full.height * 0.2)
+            let source = (cropRect.width >= 4 && cropRect.height >= 4)
+                ? (image.cropping(to: cropRect) ?? image)
+                : image
+            var bytes = [UInt8](repeating: 0, count: 64 * 64)
+            return bytes.withUnsafeMutableBytes { ptr -> [UInt8]? in
+                guard let ctx = CGContext(
+                    data: ptr.baseAddress,
+                    width: 64,
+                    height: 64,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 64,
+                    space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: 0
+                ) else { return nil }
+                ctx.draw(source, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+                return Array(ptr)
+            }
+        }
+        guard let imgA = decodeCGImage(frameA),
+              let imgB = decodeCGImage(frameB),
+              let grayA = sampleCenterGray(imgA),
+              let grayB = sampleCenterGray(imgB) else {
+            return nil
+        }
+        let sum = zip(grayA, grayB).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+        return Double(sum) / Double(grayA.count)
+    }
+
+    /// Dual-frame motion + foreground video window playback probe (~450ms apart).
+    /// Supports injected `capture` and `sleepMs` closures for 100% deterministic in-memory unit testing.
+    @MainActor
+    public static func defaultDualFramePlaybackProbe(
+        requestedApp: String?,
+        capture: @MainActor () async throws -> DesktopScreenObservation,
+        sleepMs: StepSleep? = nil,
+        delayMs: Int = defaultPlaybackProbeDelayMs,
+        motionThreshold: Double = defaultPlaybackMotionThreshold
+    ) async throws -> DesktopPlaybackProbeResult {
+        try Task.checkCancellation()
+        let first = try await capture()
+        let firstInfo = Media.RunningAppInfo(
+            bundleID: first.frontmostBundleID,
+            localizedName: first.frontmostAppName,
+            isActive: true
+        )
+        let isRecognizedFirst = Media.isRecognizedVideoOrBrowser(first.frontmostBundleID)
+            || (requestedApp.map { Media.matchesAppName(firstInfo, preferredName: $0) } ?? false)
+        guard isRecognizedFirst else {
+            return DesktopPlaybackProbeResult(
+                isPlaying: false,
+                frontmostAppName: first.frontmostAppName,
+                frontmostBundleID: first.frontmostBundleID,
+                frameDelta: nil,
+                reason: "当前前台不是已识别的视频播放窗口"
+            )
+        }
+        if delayMs > 0 {
+            if let sleepMs {
+                try await sleepMs(delayMs)
+            } else {
+                try await Task.sleep(for: .milliseconds(delayMs))
+            }
+        }
+        try Task.checkCancellation()
+        let second = try await capture()
+        let secondInfo = Media.RunningAppInfo(
+            bundleID: second.frontmostBundleID,
+            localizedName: second.frontmostAppName,
+            isActive: true
+        )
+        let isRecognizedSecond = Media.isRecognizedVideoOrBrowser(second.frontmostBundleID)
+            || (requestedApp.map { Media.matchesAppName(secondInfo, preferredName: $0) } ?? false)
+        guard isRecognizedSecond else {
+            return DesktopPlaybackProbeResult(
+                isPlaying: false,
+                frontmostAppName: second.frontmostAppName,
+                frontmostBundleID: second.frontmostBundleID,
+                frameDelta: nil,
+                reason: "窗口已切离视频播放器"
+            )
+        }
+        guard let delta = measureVideoMotionDelta(frameA: first.jpegData, frameB: second.jpegData) else {
+            return DesktopPlaybackProbeResult(
+                isPlaying: false,
+                frontmostAppName: second.frontmostAppName,
+                frontmostBundleID: second.frontmostBundleID,
+                frameDelta: nil,
+                reason: "无法计算双帧视频画面差分"
+            )
+        }
+        let playing = delta > motionThreshold
+        return DesktopPlaybackProbeResult(
+            isPlaying: playing,
+            frontmostAppName: second.frontmostAppName,
+            frontmostBundleID: second.frontmostBundleID,
+            frameDelta: delta,
+            reason: playing
+                ? String(format: "双帧视频画面持续运动（Δ=%.2f）", delta)
+                : String(format: "双帧视频画面基本静止（Δ=%.2f）", delta)
+        )
+    }
+
+    private static func visualTargetGeometry(
+        for action: DesktopAgentAction,
+        observation: DesktopScreenObservation
+    ) -> (point: CGPoint?, rect: CGRect?) {
+        switch action {
+        case .click(let x, let y, let index), .doubleClick(let x, let y, let index):
+            let pt = CGPoint(x: x, y: y)
+            let elem = index.flatMap { observation.element(atIndex: $0) } ?? observation.elementNear(x: x, y: y)
+            if let elem, elem.width > 0, elem.height > 0 {
+                let rect = CGRect(
+                    x: elem.centerX - elem.width / 2.0,
+                    y: elem.centerY - elem.height / 2.0,
+                    width: elem.width,
+                    height: elem.height
+                )
+                return (pt, rect)
+            }
+            return (pt, nil)
+        case .scroll(_, let x, let y):
+            if let x, let y {
+                return (CGPoint(x: x, y: y), nil)
+            }
+            return (nil, nil)
+        default:
+            return (nil, nil)
+        }
     }
 
     // MARK: - Static Safety Guardrails & Keyword Extraction
@@ -948,10 +1199,34 @@ public struct MacDesktopAgent: Sendable {
     @MainActor
     public func run(
         config: DesktopAgentRunConfig,
-        progress: ProgressHandler? = nil
+        progress: ProgressHandler? = nil,
+        onVisualEvent: VisualEventHandler? = nil
     ) async -> DesktopAgentOutcome {
         let started = ContinuousClock.now
         let effectiveRequestedApp = config.requestedApp ?? Self.detectRequestedApp(from: config.goal)
+        let visualCallback = onVisualEvent ?? visualEventHandler
+        var latestStepIndex = 0
+
+        func emitVisual(
+            stepIndex: Int,
+            summary: String,
+            actionKind: String,
+            targetPoint: CGPoint? = nil,
+            targetRect: CGRect? = nil,
+            phase: DesktopAgentVisualEvent.Phase
+        ) {
+            guard let visualCallback else { return }
+            visualCallback(DesktopAgentVisualEvent(
+                stepIndex: stepIndex,
+                maxSteps: config.maxSteps,
+                goal: config.goal,
+                summary: summary,
+                actionKind: actionKind,
+                targetPoint: targetPoint,
+                targetRect: targetRect,
+                phase: phase
+            ))
+        }
 
         func finish(
             status: DesktopAgentOutcome.Status,
@@ -961,6 +1236,34 @@ public struct MacDesktopAgent: Sendable {
             outbound: AuditOutbound,
             provider: String
         ) async -> DesktopAgentOutcome {
+            let terminalPhase: DesktopAgentVisualEvent.Phase
+            let terminalKind: String
+            switch status {
+            case .completed:
+                terminalPhase = .completed
+                terminalKind = "done"
+            case .cancelled:
+                terminalPhase = .cancelled
+                terminalKind = "cancelled"
+            case .needsConfirmation:
+                terminalPhase = .failed
+                terminalKind = "need_confirmation"
+            case .denied:
+                terminalPhase = .failed
+                terminalKind = "denied"
+            case .maxStepsReached:
+                terminalPhase = .failed
+                terminalKind = "max_steps_reached"
+            case .failed:
+                terminalPhase = .failed
+                terminalKind = "failed"
+            }
+            emitVisual(
+                stepIndex: max(latestStepIndex, steps.count),
+                summary: summary,
+                actionKind: terminalKind,
+                phase: terminalPhase
+            )
             let elapsed = Self.elapsedMs(since: started)
             let outcome = DesktopAgentOutcome(
                 status: status,
@@ -1038,6 +1341,14 @@ public struct MacDesktopAgent: Sendable {
         var lastOutbound: AuditOutbound = config.policy == .local ? .none : .cloud
         var lastProvider = "视觉桌面引擎"
         var guardNote: String?
+        let isPlaybackGoal = Self.isPlaybackGoal(config.goal)
+
+        emitVisual(
+            stepIndex: 0,
+            summary: effectiveRequestedApp.map { "开始操作「\($0)」" } ?? "开始桌面自主操控",
+            actionKind: "start",
+            phase: .started
+        )
 
         func isCancelledNow() -> Bool {
             Task.isCancelled || (config.cancellationToken?.isCancelled ?? false)
@@ -1051,6 +1362,7 @@ public struct MacDesktopAgent: Sendable {
         }
 
         for stepNum in 1...config.maxSteps {
+            latestStepIndex = stepNum
             if isCancelledNow() {
                 let msg = executedSteps.isEmpty ? "已按要求停止桌面操作。" : "已停止后续桌面操作（已完成 \(executedSteps.count) 步）。"
                 return await finish(
@@ -1282,15 +1594,34 @@ public struct MacDesktopAgent: Sendable {
                 continue
             }
 
-            // ACT: Execute atomic action
+            // ACT: Emit lightweight visual highlight & acting hooks, then execute atomic action
             let stepSummary = resolvedAction.redactedSummary()
+            let targetGeo = Self.visualTargetGeometry(for: resolvedAction, observation: observation)
+            emitVisual(
+                stepIndex: stepNum,
+                summary: stepSummary,
+                actionKind: resolvedAction.name,
+                targetPoint: targetGeo.point,
+                targetRect: targetGeo.rect,
+                phase: .highlighting
+            )
+            emitVisual(
+                stepIndex: stepNum,
+                summary: stepSummary,
+                actionKind: resolvedAction.name,
+                targetPoint: targetGeo.point,
+                targetRect: targetGeo.rect,
+                phase: .acting
+            )
             progress?(stepSummary, false)
+            var stepExecutedOK = false
             do {
                 if let executor {
                     try await executor(resolvedAction, observation)
                 } else {
                     try await NativeDesktopActionExecutor.execute(resolvedAction, observation: observation)
                 }
+                stepExecutedOK = true
                 executedSteps.append(DesktopAgentStepRecord(
                     stepNumber: stepNum,
                     actionName: resolvedAction.name,
@@ -1334,8 +1665,14 @@ public struct MacDesktopAgent: Sendable {
                 )
             }
 
-            // VERIFY DELAY: Wait ~0.6s after action so UI settles before next Observe frame
-            if stepNum < config.maxSteps && postActionDelayMs > 0 {
+            let shouldProbePlaybackNow = isPlaybackGoal
+                && stepExecutedOK
+                && Self.isPlaybackTriggerAction(resolvedAction)
+                && (playbackStateProbe != nil || (observer == nil && JarvisStorage.allowsLiveGUISideEffects()))
+
+            // VERIFY DELAY: Wait ~0.6s after action so UI settles before next Observe frame or post-action playback probe
+            // (including on the LAST step when running post-action playback confirmation!).
+            if (stepNum < config.maxSteps || shouldProbePlaybackNow) && postActionDelayMs > 0 {
                 do {
                     if let sleep {
                         try await sleep(postActionDelayMs)
@@ -1352,6 +1689,73 @@ public struct MacDesktopAgent: Sendable {
                         outbound: lastOutbound,
                         provider: lastProvider
                     )
+                }
+            }
+
+            // DETERMINISTIC PLAYBACK READBACK:
+            // After clicking/triggering play on a video playback goal (including the final step), confirm via
+            // dual-frame video motion diff + foreground player check whether playback already started.
+            // Immediately complete the task so the vision model never clicks again and pauses a playing video!
+            if shouldProbePlaybackNow {
+                do {
+                    let probeResult: DesktopPlaybackProbeResult
+                    if let playbackStateProbe {
+                        probeResult = try await playbackStateProbe(observation, effectiveRequestedApp)
+                    } else {
+                        probeResult = try await Self.defaultDualFramePlaybackProbe(
+                            requestedApp: effectiveRequestedApp,
+                            capture: { try await NativeDesktopObserver.capture() },
+                            sleepMs: sleep
+                        )
+                    }
+                    if isCancelledNow() {
+                        let msg = "已停止后续桌面操作（已完成 \(executedSteps.count) 步）。"
+                        return await finish(
+                            status: .cancelled,
+                            summary: msg,
+                            steps: executedSteps,
+                            route: lastRoute,
+                            outbound: lastOutbound,
+                            provider: lastProvider
+                        )
+                    }
+                    if probeResult.isPlaying {
+                        let appDisplay: String = {
+                            if !probeResult.frontmostAppName.isEmpty { return probeResult.frontmostAppName }
+                            if let effectiveRequestedApp, !effectiveRequestedApp.isEmpty { return effectiveRequestedApp }
+                            return observation.frontmostAppName.isEmpty ? "视频播放器" : observation.frontmostAppName
+                        }()
+                        let doneSummary = "已在「\(appDisplay)」确认开始播放。"
+                        executedSteps.append(DesktopAgentStepRecord(
+                            stepNumber: stepNum,
+                            actionName: "verify_playback",
+                            redactedSummary: probeResult.reason.isEmpty ? doneSummary : "播放态核实成功：\(probeResult.reason)",
+                            targetApp: appDisplay,
+                            succeeded: true
+                        ))
+                        progress?(doneSummary, true)
+                        return await finish(
+                            status: .completed,
+                            summary: doneSummary,
+                            steps: executedSteps,
+                            route: lastRoute,
+                            outbound: lastOutbound,
+                            provider: lastProvider
+                        )
+                    }
+                } catch {
+                    if isCancellationError(error) {
+                        let msg = "已停止后续桌面操作（已完成 \(executedSteps.count) 步）。"
+                        return await finish(
+                            status: .cancelled,
+                            summary: msg,
+                            steps: executedSteps,
+                            route: lastRoute,
+                            outbound: lastOutbound,
+                            provider: lastProvider
+                        )
+                    }
+                    // Non-fatal probe error: continue normal visual observe-reason loop.
                 }
             }
         }

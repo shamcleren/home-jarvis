@@ -810,6 +810,7 @@ struct RichMediaDeliveryTests {
         switch ExecutionPolicy.evaluateSpeakerAnnounce(
             message: "开饭啦",
             targetQuery: "家庭影院",
+            utterance: "在家庭影院播报开饭啦",
             bindings: [speaker],
             quietHours: QuietHours(enabled: false)
         ) {

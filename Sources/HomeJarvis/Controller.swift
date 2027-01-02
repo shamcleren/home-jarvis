@@ -82,6 +82,8 @@ final class Controller {
     @ObservationIgnored let visionRouter: VisionRouter
     @ObservationIgnored let macDesktopAgent: MacDesktopAgent
     @ObservationIgnored var activeDesktopCancelToken: DesktopAgentCancellationToken?
+    @ObservationIgnored var onDesktopAgentVisualEvent: MacDesktopAgent.VisualEventHandler?
+    @ObservationIgnored var lastControlledVideoAppName: String?
     @ObservationIgnored let wakeWordEngine: WakeWordEngine
     @ObservationIgnored let cameraGatewayClient: CameraGatewayClient
     @ObservationIgnored let lanAudioBroadcaster: LANAudioBroadcaster
@@ -2514,9 +2516,19 @@ final class Controller {
                 auditStore: auditLogStore,
                 cancellationToken: cancelToken
             )
-            let outcome = await macDesktopAgent.run(config: config) { label, completed in
-                self.reportStep(label, completed, activity: completed ? .acting : .looking)
-            }
+            let outcome = await macDesktopAgent.run(
+                config: config,
+                progress: { label, completed in
+                    self.reportStep(label, completed, activity: completed ? .acting : .looking)
+                },
+                onVisualEvent: onDesktopAgentVisualEvent
+            )
+            let effectiveVideoApp: String? = {
+                if let requestedApp, !requestedApp.isEmpty { return requestedApp }
+                if !appHint.isEmpty { return appHint }
+                return outcome.steps.last(where: { !$0.targetApp.isEmpty })?.targetApp
+            }()
+            recordControlledVideoApp(effectiveVideoApp)
             visionAuditRecordedThisTurn = true
             lastTurnRoute = outcome.route
             guard session == generation else { return Feedback("已停止", warning: true) }
@@ -2524,7 +2536,7 @@ final class Controller {
             case .completed:
                 var finalAnswer = outcome.summary
                 if Self.isVideoPlaybackGoal(step.text) && automatic && Media.shouldExpand(sentence, enabled: movieFullScreen) {
-                    if let expanded = try? await expandVideoAfterPlayback(preferredAppName: requestedApp) {
+                    if let expanded = try? await expandVideoAfterPlayback(preferredAppName: effectiveVideoApp) {
                         reportStep(expanded, true, activity: .acting)
                         if !finalAnswer.contains("全屏") {
                             finalAnswer += "，并已自动切到全屏。"
@@ -3760,6 +3772,22 @@ final class Controller {
         present(.speakerAnnounce(approval))
     }
 
+    func stageMacDangerousApproval(
+        operation: MacDangerousOperation,
+        target: String?,
+        sentence: String,
+        prompt: String
+    ) -> MacDangerousApproval {
+        let approval = MacDangerousApproval(
+            operation: operation,
+            target: target,
+            sentence: sentence,
+            prompt: prompt
+        )
+        present(.macDangerous(approval))
+        return approval
+    }
+
     func cancelPendingFromRealtime() -> Bool {
         guard pending != nil else { return false }
         pending = nil
@@ -3768,6 +3796,19 @@ final class Controller {
     }
 
     func confirmPendingHomeFromRealtime() async throws -> (spoken: String, details: [String], warning: Bool)? {
+        if case .macDangerous(let approval) = pending {
+            pending = nil
+            guard ContinuousClock.now < approval.expires else {
+                throw Problem.message("确认已失效，请重新说一遍。")
+            }
+            let message: String
+            if let dangerousMacHandler {
+                message = try await dangerousMacHandler(approval.operation, approval.target)
+            } else {
+                message = "出于系统安全保护，「\(approval.operation.label)」请在 Mac 本机系统菜单中手动完成。"
+            }
+            return (message, [message], false)
+        }
         if case .speakerAnnounce(let approval) = pending {
             pending = nil
             guard ContinuousClock.now < approval.expires else {
@@ -4130,12 +4171,45 @@ final class Controller {
         onFeedback?(feedback)
     }
 
+    func recordControlledVideoApp(_ rawName: String?) {
+        guard let clean = rawName?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return }
+        let probe = Media.RunningAppInfo(bundleID: clean, localizedName: clean)
+        let videoCandidates = ["优酷", "腾讯视频", "爱奇艺", "哔哩哔哩", "IINA", "Infuse", "VLC", "Safari", "Chrome", "电视"]
+        guard Media.isRecognizedVideoOrBrowser(clean)
+            || videoCandidates.contains(where: { Media.matchesAppName(probe, preferredName: $0) }) else {
+            return
+        }
+        lastControlledVideoAppName = clean
+        if JarvisStorage.allowsLiveGUISideEffects() {
+            let ownPID = getpid()
+            if let running = NSWorkspace.shared.runningApplications.first(where: { app in
+                app.activationPolicy == .regular && !app.isTerminated && app.processIdentifier != ownPID
+                    && Media.matchesAppName(
+                        Media.RunningAppInfo(
+                            bundleID: app.bundleIdentifier ?? "",
+                            localizedName: app.localizedName ?? "",
+                            isActive: app.isActive,
+                            isHidden: app.isHidden
+                        ),
+                        preferredName: clean
+                    )
+            }) {
+                target = running
+            }
+        }
+    }
+
     func performMediaTool(_ call: ToolCall, utterance: String = "") async throws -> String {
         try Task.checkCancellation()
         if call.action.media {
             let wantsClose = utterance.contains("关掉") || utterance.contains("关闭") || utterance.contains("退出播放")
-            if call.action == .pause && wantsClose && usesDefaultMediaHandler {
-                return try await Media.perform(call, target: target, exitFullScreenOnPause: true)
+            if usesDefaultMediaHandler {
+                return try await Media.perform(
+                    call,
+                    target: target,
+                    exitFullScreenOnPause: call.action == .pause && wantsClose,
+                    recentAppName: lastControlledVideoAppName
+                )
             }
             return try await media(call, target)
         }
@@ -4143,16 +4217,11 @@ final class Controller {
     }
 
     static func isVideoPlaybackGoal(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        let playMarkers = ["播放", "重播", "续播", "看一集", "看正片", "点播", "打开播放", "继续看"]
-        let nonPlayMarkers = ["播放历史", "观看历史", "历史记录", "暂停", "别播", "不要播"]
-        if nonPlayMarkers.contains(where: { lower.contains($0) }) && !lower.contains("重播") && !lower.contains("播放《") && !lower.contains("播放「") {
-            return false
-        }
-        return playMarkers.contains(where: { lower.contains($0) })
+        MacDesktopAgent.isPlaybackGoal(text)
     }
 
     func expandVideoAfterPlayback(preferredAppName: String?) async throws -> String? {
+        recordControlledVideoApp(preferredAppName)
         if let custom = videoFullScreenExpander {
             return try await custom(preferredAppName, target)
         }
@@ -4359,7 +4428,9 @@ final class Controller {
                 if case .deny(let message) = decision {
                     throw Problem.message(message)
                 }
-                return try await macControl.openWhitelistedApp(name)
+                let openedSummary = try await macControl.openWhitelistedApp(name)
+                recordControlledVideoApp(name)
+                return openedSummary
             }
             guard desktopEnabled else {
                 // Surface the safe catalog validation message (including injection / denied admin app errors).
@@ -4473,9 +4544,10 @@ final class Controller {
                     : "搜索「\(cleanTitle)」"
             }
 
+            let finalResolvedApp = resolvedApp
             let config = DesktopAgentRunConfig(
                 goal: resolvedGoal,
-                requestedApp: resolvedApp,
+                requestedApp: finalResolvedApp,
                 maxSteps: maxSteps ?? DesktopAgentRunConfig.defaultMaxSteps,
                 desktopEnabled: desktopEnabled,
                 memberRole: activeMemberRole,
@@ -4489,9 +4561,18 @@ final class Controller {
                 auditStore: auditLogStore,
                 cancellationToken: cancelToken
             )
-            let outcome = await macDesktopAgent.run(config: config) { label, completed in
-                progress(label, completed ? .acting : .looking, completed, resolvedApp)
-            }
+            let outcome = await macDesktopAgent.run(
+                config: config,
+                progress: { label, completed in
+                    progress(label, completed ? .acting : .looking, completed, finalResolvedApp)
+                },
+                onVisualEvent: onDesktopAgentVisualEvent
+            )
+            let effectiveVideoApp: String? = {
+                if let finalResolvedApp, !finalResolvedApp.isEmpty { return finalResolvedApp }
+                return outcome.steps.last(where: { !$0.targetApp.isEmpty })?.targetApp
+            }()
+            recordControlledVideoApp(effectiveVideoApp)
             switch outcome.status {
             case .completed:
                 var finalSummary = outcome.summary
@@ -4499,9 +4580,9 @@ final class Controller {
                     && automatic
                     && Media.shouldExpand(argument, enabled: movieFullScreen)
                 if shouldAutoExpand {
-                    progress("正在为你切到全屏播放…", .acting, false, resolvedApp)
-                    if let expanded = try? await expandVideoAfterPlayback(preferredAppName: resolvedApp) {
-                        progress(expanded, .acting, true, resolvedApp)
+                    progress("正在为你切到全屏播放…", .acting, false, effectiveVideoApp)
+                    if let expanded = try? await expandVideoAfterPlayback(preferredAppName: effectiveVideoApp) {
+                        progress(expanded, .acting, true, effectiveVideoApp)
                         if !finalSummary.contains("全屏") {
                             finalSummary += "，并已自动切到全屏。"
                         }
@@ -5125,7 +5206,8 @@ final class Controller {
         message: String,
         targetQuery: String,
         utterance: String,
-        source: AuditSource
+        source: AuditSource,
+        isTimerTriggered: Bool = false
     ) async throws -> SpeakerAnnounceOutcome {
         let decision = ExecutionPolicy.evaluateSpeakerAnnounce(
             message: message,
@@ -5138,7 +5220,8 @@ final class Controller {
             confirmationMode: confirmationMode,
             quietHours: announcementQuietHours,
             now: announcementClock(),
-            memberRole: activeMemberRole
+            memberRole: activeMemberRole,
+            isTimerTriggered: isTimerTriggered
         )
         let actor = memberName.isEmpty ? "默认成员" : memberName
         switch decision {

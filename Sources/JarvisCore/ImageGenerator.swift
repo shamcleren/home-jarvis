@@ -98,6 +98,48 @@ public struct ImageGenerationSettings: Codable, Equatable, Sendable {
         }
     }
 
+    /// Deterministically normalizes malformed cloud image model names (such as `gpt-image-2.6-high`, `*-hd`, `*-ultra`,
+    /// `*-fast`, `*-low`) into valid GPT Image 2.x model IDs and fills `quality` when not explicitly specified.
+    public static func normalizeCloudModelAndQuality(
+        model rawModel: String?,
+        quality rawQuality: String?
+    ) -> (model: String?, quality: String?) {
+        let explicitQuality = parseQuality(rawQuality)
+        guard let rawModel else { return (nil, explicitQuality) }
+        let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (nil, explicitQuality) }
+
+        if isRetiredCloudModel(trimmed) {
+            return (defaultCloudModel, explicitQuality)
+        }
+
+        let resolvedAlias = resolveCloudModelAlias(trimmed)
+        let lowerResolved = resolvedAlias.lowercased()
+        if supportedCloudModels.contains(lowerResolved) {
+            return (lowerResolved, explicitQuality)
+        }
+
+        // Detect hallucinated quality suffixes appended to model names (e.g. `gpt-image-2.6-high`, `*-hd`, `*-ultra`, `*-fast`, `*-low`).
+        let highSuffixes = ["-high", "_high", "-hd", "_hd", "-ultra", "_ultra", "-hq", "_hq", "-fine", "_fine", "-4k", "_4k", "-best", "_best", "-pro", "_pro", "-max", "_max", "-高清", "高清"]
+        let lowSuffixes = ["-fast", "_fast", "-low", "_low", "-draft", "_draft", "-lite", "_lite", "-quick", "_quick", "-turbo", "_turbo", "-极速", "-低画质"]
+        let mediumSuffixes = ["-medium", "_medium", "-standard", "_standard", "-default", "_default", "-balanced", "_balanced"]
+
+        if lowerResolved == "high" || lowerResolved == "hd" || lowerResolved == "ultra"
+            || highSuffixes.contains(where: { lowerResolved.hasSuffix($0) }) {
+            return ("gpt-image-2.6-sunburst", explicitQuality ?? "high")
+        }
+        if lowerResolved == "fast" || lowerResolved == "low"
+            || lowSuffixes.contains(where: { lowerResolved.hasSuffix($0) }) {
+            return ("gpt-image-2.6-flare", explicitQuality ?? "low")
+        }
+        if lowerResolved == "medium" || lowerResolved == "standard"
+            || mediumSuffixes.contains(where: { lowerResolved.hasSuffix($0) }) {
+            return ("gpt-image-2.6-flare", explicitQuality ?? "medium")
+        }
+
+        return (migratedCloudModel(resolvedAlias), explicitQuality)
+    }
+
     /// Parses canonical English or natural Chinese quality values into `low`/`medium`/`high`/`auto`.
     public static func parseQuality(_ raw: String?) -> String? {
         guard let raw else { return nil }
@@ -296,6 +338,7 @@ public struct ImageGenerationResult: Equatable, Sendable {
     public let warning: Bool
     public let latencyMs: Int
     public let actualModel: String?
+    public let actualQuality: String?
     public let fallbackModelsTried: [String]
 
     public init(
@@ -307,6 +350,7 @@ public struct ImageGenerationResult: Equatable, Sendable {
         warning: Bool = false,
         latencyMs: Int = 0,
         actualModel: String? = nil,
+        actualQuality: String? = nil,
         fallbackModelsTried: [String] = []
     ) {
         self.attachment = attachment
@@ -317,6 +361,7 @@ public struct ImageGenerationResult: Equatable, Sendable {
         self.warning = warning
         self.latencyMs = max(0, latencyMs)
         self.actualModel = actualModel
+        self.actualQuality = actualQuality
         self.fallbackModelsTried = fallbackModelsTried
     }
 }
@@ -417,7 +462,7 @@ public struct ImageGenerator: Sendable {
         }
 
         var inferredQuality: String?
-        let highHints = ["高画质", "画精细", "精细一点", "精细些", "精画", "高质量画", "高清一点", "画高清", "画得精细"]
+        let highHints = ["高画质", "画精细", "精细一点", "精细些", "精画", "高质量画", "高清一点", "画高清", "画得精细", "高清", "超清", "精修"]
         let lowHints = ["低画质", "极速画", "快速草图", "省钱画", "画快一点", "快点画", "随便快速画"]
         let mediumHints = ["中画质", "标准画质", "均衡画质"]
         if highHints.contains(where: { lower.contains($0) }) {
@@ -596,10 +641,14 @@ public struct ImageGenerator: Sendable {
                 )
             }
 
-            let primaryModel = approved.modelOverride ?? settings.cloudModel
+            let normalizedCloud = ImageGenerationSettings.normalizeCloudModelAndQuality(
+                model: approved.modelOverride ?? settings.cloudModel,
+                quality: approved.quality
+            )
+            let primaryModel = normalizedCloud.model ?? settings.cloudModel
             let chain = ImageGenerationSettings.fallbackChain(startingWith: primaryModel)
             let effectiveSize = approved.size.isEmpty ? settings.defaultSize : approved.size
-            let effectiveQuality = approved.quality ?? settings.defaultQuality
+            let effectiveQuality = normalizedCloud.quality ?? settings.defaultQuality
             var triedModels = [String]()
             var failureSummaries = [String]()
 
@@ -632,8 +681,8 @@ public struct ImageGenerator: Sendable {
                     let ms = await recordAudit(
                         route: .cloud,
                         outbound: .cloud,
-                        summary: "[AI 绘图 · \(candidateModel)\(fallbackNote)] \(AuditRedactor.redact(approved.prompt, maxLength: 70)) → 已生成 \(attachment.filename)（\(attachment.formattedByteCount)）",
-                        actions: ["AI 绘图（\(provider)）"],
+                        summary: "[AI 绘图 · \(candidateModel) · quality=\(effectiveQuality)\(fallbackNote)] \(AuditRedactor.redact(approved.prompt, maxLength: 70)) → 已生成 \(attachment.filename)（\(attachment.formattedByteCount)）",
+                        actions: ["AI 绘图（\(provider) · quality=\(effectiveQuality)）"],
                         verified: true
                     )
                     return ImageGenerationResult(
@@ -645,6 +694,7 @@ public struct ImageGenerator: Sendable {
                         warning: false,
                         latencyMs: ms,
                         actualModel: candidateModel,
+                        actualQuality: effectiveQuality,
                         fallbackModelsTried: triedModels
                     )
                 } catch let apiErr as UpstreamImageError {
@@ -662,7 +712,7 @@ public struct ImageGenerator: Sendable {
                     _ = await recordAudit(
                         route: .cloud,
                         outbound: .cloud,
-                        summary: "[AI 绘图失败 · \(triedModels.joined(separator: "→"))] \(AuditRedactor.redact(finalMsg, maxLength: 140))",
+                        summary: "[AI 绘图失败 · \(triedModels.joined(separator: "→")) · quality=\(effectiveQuality)] \(AuditRedactor.redact(finalMsg, maxLength: 140))",
                         actions: [],
                         verified: false
                     )

@@ -296,7 +296,9 @@ final class RealtimeHub {
             controller.persona.systemPrefix(),
             "运行环境：你运行在用户的 Mac 上，通过 iPhone 实时语音对话。",
             "对话工作记忆：主动记住用户在当前对话中交代的临时信息、暗号、偏好、约定和后续修改；若用户更新旧规则，以最新修改为准，被问到时直接准确回答，不要拒绝记住会话内信息。",
-            "家居安全：只操作用户明确要求的已绑定设备；未在清单中的设备须诚实告知未找到并给候选名澄清，绝不猜测代换；否定或取消（如「先别关」「算了」）时绝对不要调用控制动作。",
+            "家居安全：只操作用户明确要求的已绑定设备；未在清单中的设备须诚实告知未找到并给候选名澄清，绝不猜测代换；用户询问设备状态（如「客厅灯开着吗？」「卧室灯关了没」）时只能用 op=status 只读查询，严禁误发 on/off 写操作；否定或取消（如「先别关」「算了」）时绝对不要调用控制动作。",
+            "诚实与防空承诺：任何工具一旦返回 cancelled=true、running_in_background=false、ok=false、error 或被用户打断，表示该任务已彻底终止且后台不再运行；严禁声称「还在后台跑」「画面识别还在进行」「稍后自动补发」，必须如实告知已取消或失败，并询问是否需要重新触发。",
+            "语音回复通道原则：默认「哪里问、哪里答」（直接通过当前手机/Mac 对话语音回复用户）；日常问答、画图/涂鸦投屏、拍照识图、桌面操控进度或操控失败一律直接口头回复，严禁调用 speaker_announce 让客厅音箱抢话；仅在用户明确要求音箱/HomePod 广播、喊人或定时提醒到点时才调用 speaker_announce。",
             "执行节奏：调用 control_home、media_control、mac_control 等快工具时直接调用工具，不要先说「好的稍等我来查一下」等过渡废话，拿到结果后再一次性简洁回复；只有调用慢任务 desktop_task 返回 started 后，才先用一句简短自然的话告知已开始处理。",
             "米家清单：" + (deviceGroups.isEmpty ? "未绑定设备（可提醒在 Mac「米家」面板同步）" : deviceGroups.joined(separator: "；"))
         ]
@@ -312,14 +314,14 @@ final class RealtimeHub {
         if !customAliasLines.isEmpty {
             parts.append("自定义房间灯组：" + customAliasLines.joined(separator: "；") + "（支持房间多灯、全屋所有灯及「除了某房间以外的所有灯」批量传给 control_home）。")
         }
-        parts.append("查询/控制米家调用 control_home（operations 可一次组合多设备查/控，并支持房间名、全屋所有灯与排除某房间表达）；媒体和音量调用 media_control。若 control_home 返回 requires_confirmation=true，请用简短自然中文复述并询问用户确认；用户回答确认或取消时调用 confirm_pending。")
+        parts.append("查询/控制米家调用 control_home（operations 可一次组合多设备查/控，并支持房间名、全屋所有灯与排除某房间表达）；媒体和音量调用 media_control。高危 Mac 系统操作（将 Mac mini 关机、重启、睡眠、强制退出进程、删除文件，注意听写可能把 Mac mini 误听成 Bank Mini / 麦克米尼）必须调用 mac_dangerous 挂起二次确认，绝不直接执行、严禁改去访达查找，也绝不能谎称没有关机工具。若 control_home / speaker_announce / mac_dangerous 返回 requires_confirmation=true，请用简短自然中文复述并询问用户确认；用户回答确认或取消时调用 confirm_pending（取消时绝不误调 memory_manage）。")
         let hasLocalVision = controller.visionSettings.enabled
             && !controller.visionSettings.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !controller.visionSettings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if controller.desktopEnabled {
             parts.append("打开应用和窗口操作调用 mac_control。")
             if controller.hasDesktopAgentVisionReady {
-                parts.append("多步操作 Mac 桌面应用（如打开优酷查看播放历史、在当前前台应用或指定 App 中搜索影片/重播、点击二级菜单、翻页滚动与结果核验）调用异步工具 desktop_task（task 填 autonomous，argument 填清晰目标，app 填目标应用名如「优酷」「Safari」「哔哩哔哩」或留空表示当前前台应用；严禁擅自切换到腾讯视频；输入只填干净关键词，禁填整句指令）。先简短自然告知「好，我帮你打开/处理一下」，完成后会自动播报真实结果。")
+                parts.append("多步操作 Mac 桌面应用（如打开优酷查看播放历史、在当前前台应用或指定 App 中搜索影片/重播、点击二级菜单、翻页滚动与结果核验）调用异步工具 desktop_task（task 填 autonomous，argument 填清晰目标，app 填目标应用名如「优酷」「Safari」「哔哩哔哩」或留空表示当前前台应用；严禁擅自切换到腾讯视频；输入只填干净关键词，禁填整句指令）。先简短自然告知「好，我帮你打开/处理一下」，完成后会在当前对话自动告知真实结果（切勿调用音箱播报）。")
             } else {
                 parts.append("未开启视觉模型，若需看屏或多步操作请提示在 Mac 大脑设置开启本地视觉或云端窗口识别。")
             }
@@ -349,7 +351,7 @@ final class RealtimeHub {
         if !mediaCaps.isEmpty {
             parts.append("富媒体与内置画板分工：\(mediaCaps.joined(separator: "、"))。简单几何图形/示意图/大字提醒直接调内置 \(CompatibleBrain.macCanvasToolName)（0ms 秒画）；写实画作或按家里摄像头画面艺术涂鸦重绘（如「在 Mac 上涂鸦画一下家里现在的情况」）走「先 \(CompatibleBrain.cameraLookToolName) 看实景 → 再 \(CompatibleBrain.generateImageToolName)(show_on_mac: true)」（生图不可用时再降级到 \(CompatibleBrain.macCanvasToolName) 并诚实说明）；严禁绕道调用 mac_control / desktop_task 打开第三方画图软件。工具返回已发送后简短自然告知即可。")
         }
-        parts.append("常用词汇准确识别提醒：生图（非深图）、画图、涂鸦、画板、优酷、腾讯视频、全屏、暂停播放、客厅摄像头、家庭影院。")
+        parts.append("常用词汇准确识别提醒：Mac mini（勿误作 Bank Mini / 麦克米尼）、关机、重启、生图（非深图）、画图、涂鸦、画板、优酷、腾讯视频、全屏、暂停播放、客厅摄像头、家庭影院。")
         let speakerAliases = controller.effectiveAnnouncementSpeakerAliases
         if !speakerAliases.isEmpty {
             let defaultName = controller.resolvedDefaultAnnouncementSpeakerName
@@ -360,7 +362,7 @@ final class RealtimeHub {
                 return name
             }
             let mouthLabel = defaultName.map { "「\($0)」" } ?? ""
-            parts.append("你向空间/家人喊话的「嘴巴」是默认播报音箱\(mouthLabel)（可用：\(annotatedSpeakers.joined(separator: "、"))）：凡涉及向客厅/房间播报、喊人、广播提醒，主动用你的默认音箱调用 \(CompatibleBrain.speakerAnnounceToolName) 喊话（单次最多80字；说「默认音箱」或未指定具体音箱时 target 留空；若返回 requires_confirmation=true，请简短复述并询问确认后调用 confirm_pending）。播报完成后直接自然告知结果即可，严禁提及或输出任何音频链接或 URL。注意：仅跟当前通话人一对一聊天时仍通过当前语音直接回复，不要误广播。")
+            parts.append("你向空间/家人喊话的「嘴巴」是默认播报音箱\(mouthLabel)（可用：\(annotatedSpeakers.joined(separator: "、"))）：仅当用户明确要求向客厅/房间播报、喊人、广播提醒或定时提醒到点时，才调用 \(CompatibleBrain.speakerAnnounceToolName)（单次最多80字；说「默认音箱」或未指定具体音箱时 target 留空；若返回 requires_confirmation=true，请简短复述并询问确认后调用 confirm_pending）。播报完成后直接自然告知结果即可，严禁提及或输出任何音频链接或 URL。注意：默认哪里问、哪里答，日常问答、拍照识图、涂鸦投屏、桌面操控失败一律通过当前语音直接回复，不要误广播。")
         }
         if !cachedMemoryPrompt.isEmpty {
             parts.append("已记住的长期信息：\n" + cachedMemoryPrompt)
@@ -441,7 +443,7 @@ final class RealtimeHub {
 
         if let confirmTool = try? RealtimeTool(
             name: "confirm_pending",
-            description: "在已有待确认的高危家居操作时，根据用户明确回复执行确认或取消。",
+            description: "在已有待确认的高危家居、音箱播报或 Mac 系统操作（关机/重启/睡眠/强制退出/删除文件）时，根据用户明确回复执行确认或取消。",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -455,6 +457,28 @@ final class RealtimeHub {
             ]
         ) {
             list.append(confirmTool)
+        }
+
+        if let macDangerousTool = try? RealtimeTool(
+            name: "mac_dangerous",
+            description: "申请执行高危 Mac 系统操作（shutdown=关机、restart=重启、sleep=睡眠、force_quit=强制退出进程、delete_file=删除文件）。绝不直接执行，而是严格挂起待确认状态并向用户询问二次确认；严禁把关机/重启指令误转访达查找或声称没有关机工具。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "operation": [
+                        "type": "string",
+                        "enum": ["shutdown", "restart", "sleep", "force_quit", "delete_file"],
+                        "description": "高危操作类型：shutdown 关机，restart 重启，sleep 睡眠，force_quit 强制退出进程，delete_file 删除文件"
+                    ],
+                    "target": [
+                        "type": "string",
+                        "description": "可选目标对象名称（force_quit 填进程/应用名，delete_file 填文件名；关机/重启/睡眠可留空）"
+                    ]
+                ] as [String: Any],
+                "required": ["operation"]
+            ]
+        ) {
+            list.append(macDangerousTool)
         }
 
         if let media = try? RealtimeTool(
@@ -792,7 +816,7 @@ final class RealtimeHub {
         if let controller, controller.effectiveRichMediaCapabilities.canGenerateImage,
            let genImageTool = try? RealtimeTool(
             name: CompatibleBrain.generateImageToolName,
-            description: "根据用户描述用 AI 生图生成写实/艺术画作并发送到手机对话气泡（如需同步展示在 Mac 悬浮画板上请传 show_on_mac=true；严格遵循本地/混合数据策略）。",
+            description: "根据用户描述用 AI 生图生成写实/艺术画作并发送到手机对话气泡（如需同步展示在 Mac 悬浮画板上请传 show_on_mac=true；日常快画用 gpt-image-2.6-flare，高清/精修用 model=gpt-image-2.6-sunburst + quality=high，禁止把画质词拼进 model；严格遵循本地/混合数据策略）。",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -807,12 +831,13 @@ final class RealtimeHub {
                     ],
                     "quality": [
                         "type": "string",
-                        "enum": ImageGenerationSettings.supportedQualities,
-                        "description": "可选画质档位覆写（low=极速省钱/medium=均衡默认/high=精细高清/auto），用户要求画精细一点或快一点时传入"
+                        "enum": ["low", "medium", "high", "auto"],
+                        "description": "可选画质档位覆写（low=极速省钱 / medium=均衡默认 / high=精细高清 / auto=自动）。用户要求高清/精修时传 quality=high 并搭配 model=gpt-image-2.6-sunburst"
                     ],
                     "model": [
                         "type": "string",
-                        "description": "可选单次云端生图模型覆写（如 gpt-image-2.6-sunburst/gpt-image-2.6-flare/gpt-image-2），不传则沿用当前默认模型"
+                        "enum": ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2"],
+                        "description": "可选单次云端生图模型覆写：日常快画用 gpt-image-2.6-flare；高清/精修用 model=gpt-image-2.6-sunburst + quality=high；禁止把画质词（如 high/hd/ultra/low）拼进 model，不传则沿用当前默认模型"
                     ],
                     "show_on_mac": [
                         "type": "boolean",
@@ -888,7 +913,7 @@ final class RealtimeHub {
             }
             if let announceTool = try? RealtimeTool(
                 name: CompatibleBrain.speakerAnnounceToolName,
-                description: "通过家庭 Home Assistant 音箱（如 HomePod / 通用 HA 音箱）播报简短口语语音或全屋广播（建议 1-2 句、列举不超过 3 项，最多 80 字，避免长清单拖慢合成）。说「默认音箱」或未指定具体音箱时 target 留空。可用音箱：" + annotatedSpeakers.joined(separator: "、"),
+                description: "通过家庭 Home Assistant 音箱（如 HomePod / 通用 HA 音箱）广播或喊人（仅在用户明确要求音箱广播、喊人或定时提醒到点时调用；日常对话、拍照识图、涂鸦投屏、桌面操控失败严禁调用；最多 80 字，未指定音箱时 target 留空）。可用音箱：" + annotatedSpeakers.joined(separator: "、"),
                 parameters: [
                     "type": "object",
                     "properties": [
@@ -1320,7 +1345,7 @@ final class RealtimeHub {
                     let s = try await ensureSession()
                     guard activeTurnID == turnID else { return }
                     s.recordSummary(turnID: turnID, user: userLabel, assistant: spokenAnswer)
-                    let prompt = "【拍图识别结果】用户\(userLabel)。识别结论：\(spokenAnswer)。请用简洁自然的中文口语直接播报结论，后续若用户追问请结合该结论回答。"
+                    let prompt = "【拍图识别结果】用户\(userLabel)。识别结论：\(spokenAnswer)。请用简洁自然的中文口语直接在当前对话回复用户（禁止调用 speaker_announce 或通过家庭音箱外放），后续若用户追问请结合该结论回答。"
                     try await s.sendUserText(prompt, createResponse: true)
                     return
                 } catch {
@@ -1392,11 +1417,19 @@ final class RealtimeHub {
         if localVoicePipeline.isActive {
             localVoicePipeline.interrupt(notifyLinks: false) { _ in }
         }
+        let hadSlowOrToolInFlight = slowTask != nil || toolTask != nil
         slowTaskToken = UUID()
         controller?.activeDesktopCancelToken?.cancel()
         controller?.activeDesktopCancelToken = nil
         slowTask?.cancel()
         slowTask = nil
+        if hadSlowOrToolInFlight {
+            session?.recordSummary(
+                turnID: interruptedID ?? UUID(),
+                user: "任务打断",
+                assistant: "刚才的识图或后台桌面任务已取消，后台不再运行，不会自动补发。"
+            )
+        }
         pendingAudioFrames.removeAll()
         if let turnID = activeTurnID {
             let partial = turnAssistantTranscript[turnID] ?? ""
@@ -1450,6 +1483,23 @@ final class RealtimeHub {
             session?.updateSummaryUser(turnID: turnID, user: transcript)
             controller?.updateRealtimeUserTranscript(id: turnID, text: transcript)
             broadcast(.userTranscript(turnID: turnID, text: transcript, isFinal: true))
+            if let controller, controller.pending != nil,
+               ExecutionPolicy.parseConfirmationIntent(transcript) == .cancel {
+                let cancelled = controller.cancelPendingFromRealtime()
+                if cancelled && activeTurnID == turnID {
+                    responseInFlight = false
+                    toolTask?.cancel()
+                    toolTask = nil
+                    turnActions[turnID, default: []].append("已取消待确认操作")
+                    turnAssistantTranscript[turnID] = "好的，已取消。"
+                    controller.appendRealtimeAssistantDelta(id: turnID, delta: "好的，已取消。")
+                    broadcast(.assistantTranscriptDelta(turnID: turnID, delta: "好的，已取消。"))
+                    Task { @MainActor [weak self] in
+                        try? await self?.session?.cancelResponse()
+                    }
+                    finalizeTurn(turnID: turnID)
+                }
+            }
 
         case .outputAudioDelta(_, let pcm):
             guard activeTurnID != nil, responseInFlight else { return }
@@ -1710,15 +1760,49 @@ final class RealtimeHub {
         }
     }
 
+    /// Exposed internally so unit tests can associate a turn's original user utterance before calling `runSingleTool`.
+    func setTurnUserTranscriptForTesting(_ text: String, turnID: UUID) {
+        turnUserTranscript[turnID] = text
+    }
+
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError || Task.isCancelled { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return true }
+        return false
+    }
+
     /// Exposed internally so unit tests can directly verify fast/slow tool dispatch and safety clarifications.
     func runSingleTool(_ call: RealtimeFunctionCall, turnID: UUID) async -> String {
         turnTotalTools[turnID, default: 0] += 1
         let args = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? [String: Any]) ?? [:]
+
+        // Deterministic pending-confirmation cancellation guard:
+        // When an active pending confirmation exists and the user says "取消 / 算了 / 别执行",
+        // ALWAYS cancel the pending action and NEVER let a hallucinated tool (e.g. `memory_manage`) fire!
+        if call.name != "confirm_pending",
+           let controller, controller.pending != nil,
+           let rawUtterance = turnUserTranscript[turnID],
+           ExecutionPolicy.parseConfirmationIntent(rawUtterance) == .cancel {
+            let cancelled = controller.cancelPendingFromRealtime()
+            emitToolStatus(turnID: turnID, label: "已取消待确认操作", activity: .acting, completed: true)
+            return Self.json([
+                "ok": true,
+                "cancelled": cancelled,
+                "intercepted_pending_cancel": true,
+                "spoken": "好的，已取消。",
+                "instruction": "已取消当前待确认操作，严禁保存记忆或执行其他动作，请直接简短回复「好的，已取消。」"
+            ])
+        }
+
         switch call.name {
         case "control_home":
             return await executeHomeTool(args: args, turnID: turnID)
         case "confirm_pending":
             return await executeConfirmPendingTool(args: args, turnID: turnID)
+        case "mac_dangerous":
+            return executeMacDangerousTool(args: args, turnID: turnID)
         case "media_control":
             return await executeMediaTool(args: args, turnID: turnID)
         case "mac_control":
@@ -1893,8 +1977,19 @@ final class RealtimeHub {
                 "spoken": result.answer
             ])
         } catch {
+            if Self.isCancellationError(error) {
+                let cancelMsg = "该摄像头识图任务已取消，后台不再运行。"
+                emitToolStatus(turnID: turnID, label: cancelMsg, activity: .looking, completed: true)
+                return Self.json([
+                    "ok": false,
+                    "cancelled": true,
+                    "running_in_background": false,
+                    "error": cancelMsg,
+                    "instruction": "该任务已取消，后台不再运行，严禁声称仍在后台处理或稍后自动补发；请如实告知用户已取消并询问是否需要重新查看。"
+                ])
+            }
             emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .looking, completed: true)
-            return Self.json(["ok": false, "error": error.localizedDescription])
+            return Self.json(["ok": false, "running_in_background": false, "error": error.localizedDescription])
         }
     }
 
@@ -1915,8 +2010,19 @@ final class RealtimeHub {
                 "spoken": result.answer
             ])
         } catch {
+            if Self.isCancellationError(error) {
+                let cancelMsg = "该截屏发送任务已取消，后台不再运行。"
+                emitToolStatus(turnID: turnID, label: cancelMsg, activity: .looking, completed: true)
+                return Self.json([
+                    "ok": false,
+                    "cancelled": true,
+                    "running_in_background": false,
+                    "error": cancelMsg,
+                    "instruction": "该任务已取消，后台不再运行，严禁声称仍在后台处理或稍后自动补发。"
+                ])
+            }
             emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .looking, completed: true)
-            return Self.json(["ok": false, "error": error.localizedDescription])
+            return Self.json(["ok": false, "running_in_background": false, "error": error.localizedDescription])
         }
     }
 
@@ -1975,9 +2081,21 @@ final class RealtimeHub {
                 "spoken": result.answer
             ])
         } catch {
+            if Self.isCancellationError(error) {
+                let cancelMsg = "该生图任务已取消，后台不再运行。"
+                emitToolStatus(turnID: turnID, label: cancelMsg, activity: .acting, completed: true)
+                return Self.json([
+                    "ok": false,
+                    "cancelled": true,
+                    "running_in_background": false,
+                    "photo_sent": false,
+                    "error": cancelMsg,
+                    "instruction": "该任务已取消，后台不再运行，严禁声称仍在后台生成或稍后自动补发。"
+                ])
+            }
             let safeError = AuditRedactor.redact(error.localizedDescription, maxLength: 160)
             emitToolStatus(turnID: turnID, label: safeError, activity: .acting, completed: true)
-            return Self.json(["ok": false, "photo_sent": false, "error": safeError])
+            return Self.json(["ok": false, "running_in_background": false, "photo_sent": false, "error": safeError])
         }
     }
 
@@ -2052,7 +2170,9 @@ final class RealtimeHub {
         guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
         let message = (args["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let target = (args["target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let utterance = turnUserTranscript[turnID] ?? message
+        // Always check the user's actual utterance (never fall back to the LLM-generated `message`),
+        // so everyday Q&A, image casting, camera look, or playback failures can NEVER trigger HomePod broadcast.
+        let utterance = turnUserTranscript[turnID] ?? ""
         do {
             turnDelegatedAuditTools[turnID, default: 0] += 1
             let outcome = try await controller.prepareOrPerformSpeakerAnnounce(
@@ -2064,7 +2184,13 @@ final class RealtimeHub {
             switch outcome {
             case .denied(let reason):
                 emitToolStatus(turnID: turnID, label: "播报已拦截", activity: .acting, completed: true)
-                return Self.json(["ok": false, "denied": true, "spoken": reason, "error": reason])
+                return Self.json([
+                    "ok": false,
+                    "denied": true,
+                    "spoken": reason,
+                    "error": reason,
+                    "instruction": "已禁止通过家庭音箱外放，请直接用当前语音对话简短回复用户。"
+                ])
             case .needsConfirmation(let approval):
                 controller.stageSpeakerAnnounceApproval(approval)
                 broadcast(.pending(id: approval.id, summary: approval.prompt))
@@ -2217,6 +2343,81 @@ final class RealtimeHub {
         }
     }
 
+    private func executeMacDangerousTool(args: [String: Any], turnID: UUID) -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let rawOp = (args["operation"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let op = MacDangerousOperation(rawValue: rawOp), op != .desktopWrite else {
+            return Self.json(["ok": false, "error": "不支持的高危 Mac 操作类型：\(rawOp)"])
+        }
+        let target = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTarget = (target?.isEmpty == false) ? target : nil
+        let rawUtterance = turnUserTranscript[turnID] ?? ""
+        let normalizedUtterance = SpokenChineseNormalizer.normalize(rawUtterance)
+        if !rawUtterance.isEmpty && (ExecutionPolicy.isWriteSuppressedByUtterance(rawUtterance) || ExecutionPolicy.isWriteSuppressedByUtterance(normalizedUtterance)) {
+            emitToolStatus(turnID: turnID, label: "已拦截高危操作", activity: .acting, completed: true)
+            return Self.json([
+                "ok": false,
+                "suppressed": true,
+                "executed": false,
+                "spoken": "好的，这次先不执行\(op.label)。"
+            ])
+        }
+        let decision = ExecutionPolicy.evaluate(
+            [ToolCall(.macDangerousAction, text: op.rawValue, scope: cleanTarget)],
+            entry: .realtime,
+            bindings: controller.bindings,
+            desktopEnabled: controller.desktopEnabled,
+            confirmationMode: controller.confirmationMode,
+            restrictToBoundTargets: controller.restrictToBoundTargets,
+            memberRole: controller.activeMemberRole
+        )
+        switch decision {
+        case .deny(let message):
+            emitToolStatus(turnID: turnID, label: "高危操作已拦截", activity: .acting, completed: true)
+            return Self.json(["ok": false, "denied": true, "executed": false, "error": message, "spoken": message])
+        case .requireConfirmation(_, let prompt, _):
+            let sentence = normalizedUtterance.isEmpty ? prompt : normalizedUtterance
+            let approval = controller.stageMacDangerousApproval(
+                operation: op,
+                target: cleanTarget,
+                sentence: sentence,
+                prompt: prompt
+            )
+            emitToolStatus(turnID: turnID, label: "待确认 · \(approval.summary)", activity: .acting, completed: true)
+            broadcast(.pending(id: approval.id, summary: prompt))
+            return Self.json([
+                "ok": true,
+                "requires_confirmation": true,
+                "executed": false,
+                "pending_id": approval.id.uuidString,
+                "operation": op.rawValue,
+                "prompt": prompt,
+                "spoken": prompt,
+                "message": "该高危操作尚未执行，已挂起等待用户明确二次确认。请用简短自然的中文询问用户：\(prompt)"
+            ])
+        case .allow:
+            // Defense-in-depth: never directly execute dangerous Mac operations without confirmation.
+            let prompt = op.confirmationPrompt(target: cleanTarget)
+            let approval = controller.stageMacDangerousApproval(
+                operation: op,
+                target: cleanTarget,
+                sentence: normalizedUtterance.isEmpty ? prompt : normalizedUtterance,
+                prompt: prompt
+            )
+            emitToolStatus(turnID: turnID, label: "待确认 · \(approval.summary)", activity: .acting, completed: true)
+            broadcast(.pending(id: approval.id, summary: prompt))
+            return Self.json([
+                "ok": true,
+                "requires_confirmation": true,
+                "executed": false,
+                "pending_id": approval.id.uuidString,
+                "operation": op.rawValue,
+                "prompt": prompt,
+                "spoken": prompt
+            ])
+        }
+    }
+
     private func executeHomeTool(args: [String: Any], turnID: UUID) async -> String {
         guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
         guard let ops = args["operations"] as? [[String: Any]], !ops.isEmpty else {
@@ -2225,6 +2426,19 @@ final class RealtimeHub {
         guard ops.count <= HomeHub.maxBatchQueryTargets else {
             return Self.json(["ok": false, "error": "一次最多执行 \(HomeHub.maxBatchQueryTargets) 项米家操作"])
         }
+
+        // Deterministic anti-accidental-write guard for Realtime `control_home` (Audit #378):
+        // Inspect the original user utterance for negation/hypothetical suppression AND pure status questions
+        // BEFORE dispatching any write service to Home Assistant.
+        let rawUtterance = turnUserTranscript[turnID] ?? ""
+        let normalizedUtterance = SpokenChineseNormalizer.normalize(rawUtterance)
+        let writeSuppressed = !rawUtterance.isEmpty && (
+            ExecutionPolicy.isWriteSuppressedByUtterance(rawUtterance)
+                || ExecutionPolicy.isWriteSuppressedByUtterance(normalizedUtterance)
+        )
+        let isPureStatusQuestion = !rawUtterance.isEmpty && ExecutionPolicy.isPureStatusQuestionUtterance(rawUtterance)
+        var downgradedWriteToStatus = false
+        var suppressedWriteCount = 0
 
         let bindings = controller.effectiveHomeBindings
         let rooms = controller.rooms
@@ -2239,11 +2453,16 @@ final class RealtimeHub {
         var results = [[String: Any]]()
 
         for item in ops {
-            let op = (item["op"] as? String ?? "").lowercased()
+            let requestedOp = (item["op"] as? String ?? "").lowercased()
+            let isWriteOp = requestedOp != "status"
+            if isWriteOp && writeSuppressed {
+                suppressedWriteCount += 1
+                continue
+            }
             let name = item["device"] as? String ?? ""
 
             let matchedTargets: [HomeBinding]
-            if op == "scene" {
+            if requestedOp == "scene" {
                 matchedTargets = ExecutionPolicy.resolveBinding(name, in: bindings, rooms: rooms).map { [$0] } ?? []
             } else {
                 let aggregated = ExecutionPolicy.resolveTargets(
@@ -2277,7 +2496,20 @@ final class RealtimeHub {
             }
 
             for binding in matchedTargets {
-                let dedupeKey = "\(op)|\(binding.entity)"
+                let effectiveOp: String
+                if isWriteOp && isPureStatusQuestion {
+                    // Pure status question ("客厅灯开着吗？" / "卧室灯关了没"): NEVER execute write services;
+                    // automatically downgrade controllable devices to read-only `status` query.
+                    if binding.isScene || binding.phoneName != nil {
+                        suppressedWriteCount += 1
+                        continue
+                    }
+                    effectiveOp = "status"
+                    downgradedWriteToStatus = true
+                } else {
+                    effectiveOp = requestedOp
+                }
+                let dedupeKey = "\(effectiveOp)|\(binding.entity)"
                 guard seenPairs.insert(dedupeKey).inserted else { continue }
 
                 if let phoneShortcut = binding.phoneName {
@@ -2285,7 +2517,7 @@ final class RealtimeHub {
                     emitToolStatus(turnID: turnID, label: "提示手机快捷指令「\(phoneShortcut)」", activity: .acting, completed: true)
                     results.append([
                         "device": binding.name,
-                        "op": op,
+                        "op": effectiveOp,
                         "ok": true,
                         "requires_phone_confirmation": true,
                         "shortcut": phoneShortcut,
@@ -2294,7 +2526,7 @@ final class RealtimeHub {
                     continue
                 }
                 let call: ToolCall
-                switch op {
+                switch effectiveOp {
                 case "status":
                     call = ToolCall(.homeStatus, text: binding.name)
                 case "on":
@@ -2346,11 +2578,21 @@ final class RealtimeHub {
                 case "scene":
                     call = ToolCall(.homeScene, text: binding.name)
                 default:
-                    return Self.json(["ok": false, "error": "不支持的家居动作：\(op)"])
+                    return Self.json(["ok": false, "error": "不支持的家居动作：\(effectiveOp)"])
                 }
                 toolCalls.append(call)
-                rawOps.append(op)
+                rawOps.append(effectiveOp)
             }
+        }
+
+        if toolCalls.isEmpty && suppressedWriteCount > 0 {
+            emitToolStatus(turnID: turnID, label: "已拦截误写操作", activity: .acting, completed: true)
+            return Self.json([
+                "ok": false,
+                "suppressed": true,
+                "spoken": "好的，这次先不动设备。",
+                "error": "检测到用户原句包含否定、取消或假设表达，已安全拦截设备写入操作。"
+            ])
         }
 
         guard toolCalls.count <= HomeHub.maxBatchQueryTargets else {
@@ -2494,7 +2736,12 @@ final class RealtimeHub {
         }
         let allOK = results.allSatisfy { ($0["ok"] as? Bool) == true }
         if !allOK { turnFailedVerification.insert(turnID) }
-        return Self.json(["ok": allOK, "results": results])
+        var payload: [String: Any] = ["ok": allOK, "results": results]
+        if downgradedWriteToStatus {
+            payload["downgraded_to_status"] = true
+            payload["instruction"] = "用户原句是状态查询问句，系统已自动改为只读状态查询且未执行任何开关写入，请直接如实回答当前状态。"
+        }
+        return Self.json(payload)
     }
 
     private func executeMediaTool(args: [String: Any], turnID: UUID) async -> String {
@@ -2677,7 +2924,7 @@ final class RealtimeHub {
         turnUsage[reportTurnID] = []
         turnStartInstant[reportTurnID] = .now
         responseInFlight = true
-        let prompt = "【家庭计时器提醒】\(spoken)。请用一句简短亲切的中文直接播报提醒用户。"
+        let prompt = "【家庭计时器提醒】\(spoken)。请用一句简短亲切的中文直接在当前对话口头提醒用户。"
         do {
             let s = try await ensureSession()
             guard activeTurnID == reportTurnID, !Task.isCancelled else { return }
@@ -2754,9 +3001,22 @@ final class RealtimeHub {
                 self.emitToolStatus(turnID: turnID, label: outcome, activity: .acting, completed: true)
                 await self.injectSlowTaskResult(outcome, isError: false)
             } catch is CancellationError {
+                self.session?.recordSummary(
+                    turnID: turnID,
+                    user: "后台桌面任务已取消",
+                    assistant: "刚才的后台桌面任务已取消，后台不再运行，不会自动补发。"
+                )
                 return
             } catch {
                 guard self.slowTaskToken == token else { return }
+                if Self.isCancellationError(error) {
+                    self.session?.recordSummary(
+                        turnID: turnID,
+                        user: "后台桌面任务已取消",
+                        assistant: "刚才的后台桌面任务已取消，后台不再运行，不会自动补发。"
+                    )
+                    return
+                }
                 let errText = error.localizedDescription
                 self.emitToolStatus(turnID: turnID, label: errText, activity: .acting, completed: true)
                 await self.injectSlowTaskResult(errText, isError: true)
@@ -2768,7 +3028,7 @@ final class RealtimeHub {
             "task": taskName,
             "argument": argument,
             "app": targetApp ?? "",
-            "message": "后台任务已开始执行，请先简短自然告知用户正在处理，完成后会自动播报结果。"
+            "message": "后台任务已开始执行，请先简短自然告知用户正在处理，完成后会在当前对话自动告知结果（禁止调用音箱播报）。"
         ])
     }
 
@@ -2790,8 +3050,8 @@ final class RealtimeHub {
         controller?.beginRealtimeTurn(id: reportTurnID, request: isError ? "后台任务状态" : "后台任务结果", stage: outcome, activity: .acting)
         responseInFlight = true
         let prompt = isError
-            ? "【系统通知】刚才的后台桌面任务执行失败：\(outcome)。请用一句简短自然的中文向用户说明情况。"
-            : "【系统通知】刚才的后台桌面任务已完成：\(outcome)。请用一句简短自然的中文向用户播报结果。"
+            ? "【系统通知】刚才的后台桌面任务执行失败且已停止（后台不再运行）：\(outcome)。请用一句简短自然的中文在当前对话向用户如实说明情况，禁止调用音箱播报或声称仍在后台处理。"
+            : "【系统通知】刚才的后台桌面任务已完成：\(outcome)。请用一句简短自然的中文直接在当前对话向用户说明结果，禁止调用音箱播报。"
         do {
             let s = try await ensureSession()
             guard activeTurnID == reportTurnID else { return }
