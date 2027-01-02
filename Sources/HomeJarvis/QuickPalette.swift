@@ -367,12 +367,13 @@ struct PaletteNotice: Identifiable, Equatable {
 
     var liveEnabled: Bool { controller.pairing != nil }
 
-    init(_ controller: Controller, defaults: UserDefaults = .standard) {
+    init(_ controller: Controller, defaults: UserDefaults? = nil) {
         self.controller = controller
-        self.defaults = defaults
-        self.pinned = defaults.bool(forKey: "jarvis.palettePinned")
-        self.ttsEnabled = defaults.bool(forKey: "jarvis.tts")
-        self.captionsEnabled = defaults.bool(forKey: "jarvis.captions")
+        let store = defaults ?? controller.defaultsStore
+        self.defaults = store
+        self.pinned = store.bool(forKey: "jarvis.palettePinned")
+        self.ttsEnabled = store.bool(forKey: "jarvis.tts")
+        self.captionsEnabled = store.bool(forKey: "jarvis.captions")
         speech.localTTSResolver = { [weak controller] in
             guard let controller else { return nil }
             return controller.realtimeHub.localVoicePipeline.validatedExternalTTSProvider(controller: controller)
@@ -557,6 +558,7 @@ final class PalettePanel: NSPanel {
     let vm: QuickPaletteModel
     private let defaults: UserDefaults
     private let activateAppOnExpand: Bool
+    private let presentWindows: Bool
     private(set) var inputPanel: PalettePanel?
     private(set) var pillPanel: PalettePanel?
     private(set) var toastPanel: PalettePanel?
@@ -572,14 +574,17 @@ final class PalettePanel: NSPanel {
 
     init(
         _ controller: Controller,
-        defaults: UserDefaults = .standard,
+        defaults: UserDefaults? = nil,
         installHotkeys: Bool = true,
         startObservation: Bool = true,
-        activateAppOnExpand: Bool = true
+        activateAppOnExpand: Bool = true,
+        presentWindows: Bool = JarvisStorage.allowsLiveGUISideEffects()
     ) {
-        self.defaults = defaults
+        let store = defaults ?? controller.defaultsStore
+        self.defaults = store
         self.activateAppOnExpand = activateAppOnExpand
-        vm = QuickPaletteModel(controller, defaults: defaults)
+        self.presentWindows = presentWindows
+        vm = QuickPaletteModel(controller, defaults: store)
         vm.isOrbVisible = false
         vm.orbPresentationVisible = false
         vm.panelPresentationVisible = false
@@ -731,9 +736,11 @@ final class PalettePanel: NSPanel {
         if reduceMotion {
             vm.panelPresentationVisible = true
             hidePillImmediately()
-            panel.orderFrontRegardless()
-            if activateAppOnExpand { NSApp.activate(ignoringOtherApps: false) }
-            panel.makeKey()
+            if presentWindows {
+                panel.orderFrontRegardless()
+                if activateAppOnExpand { NSApp.activate(ignoringOtherApps: false) }
+                panel.makeKey()
+            }
             return
         }
 
@@ -743,9 +750,11 @@ final class PalettePanel: NSPanel {
         } else {
             vm.panelPresentationVisible = true
         }
-        panel.orderFrontRegardless()
-        if activateAppOnExpand { NSApp.activate(ignoringOtherApps: false) }
-        panel.makeKey()
+        if presentWindows {
+            panel.orderFrontRegardless()
+            if activateAppOnExpand { NSApp.activate(ignoringOtherApps: false) }
+            panel.makeKey()
+        }
 
         let expandDuration = transitionTimingOverride?.expand ?? Self.defaultExpandDuration
         transitionTask = Task { @MainActor [weak self] in
@@ -832,7 +841,9 @@ final class PalettePanel: NSPanel {
                 vm.orbPresentationVisible = false
                 vm.isOrbVisible = true
                 pill.contentView?.layoutSubtreeIfNeeded()
-                pill.orderFrontRegardless()
+                if presentWindows {
+                    pill.orderFrontRegardless()
+                }
                 Task { @MainActor [weak self] in
                     await Task.yield()
                     guard let self,
@@ -844,7 +855,9 @@ final class PalettePanel: NSPanel {
             } else {
                 vm.isOrbVisible = true
                 vm.orbPresentationVisible = true
-                pill.orderFrontRegardless()
+                if presentWindows {
+                    pill.orderFrontRegardless()
+                }
             }
         } else {
             vm.isOrbVisible = true
@@ -925,7 +938,9 @@ final class PalettePanel: NSPanel {
         panel.applyChrome(for: .toast)
         panel.contentView = host
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
-        panel.orderFrontRegardless()
+        if presentWindows {
+            panel.orderFrontRegardless()
+        }
     }
 
     private func hideForMovie(_ app: NSRunningApplication) {

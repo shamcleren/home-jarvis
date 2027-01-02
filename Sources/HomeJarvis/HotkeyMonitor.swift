@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import Foundation
+import JarvisCore
 
 /// Global Carbon hotkey (`Option + Space`) for toggling the floating bar, plus Esc / double-Esc emergency stop.
 @MainActor final class HotkeyMonitor {
@@ -18,6 +19,7 @@ import Foundation
 
     func start() {
         stop()
+        guard JarvisStorage.allowsLiveGUISideEffects() else { return }
         installToggleShortcut()
         installEscapeMonitors()
     }

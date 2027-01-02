@@ -135,6 +135,7 @@ extension Command {
         exitFullScreenOnPause: Bool
     ) async throws -> String {
         guard call.valid, call.action.media else { throw Problem.message("无效的媒体操作") }
+        try JarvisStorage.requireLiveGUISideEffects("Media.perform(\(call.action.rawValue))")
         guard AXIsProcessTrusted() else { throw Problem.message("请在控制台授权辅助功能，以便发送媒体键") }
         if call.action == .seek { return try await seek(call.value, target: target) }
 
@@ -284,6 +285,7 @@ extension Command {
         fallbackTarget: NSRunningApplication? = nil
     ) async throws -> String? {
         try Task.checkCancellation()
+        try JarvisStorage.requireLiveGUISideEffects("Media.expandActiveVideoPlayer")
         guard AXIsProcessTrusted() else { return nil }
         let workspace = NSWorkspace.shared
         let ownPID = getpid()

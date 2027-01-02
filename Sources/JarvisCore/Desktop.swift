@@ -109,6 +109,7 @@ public enum Desktop {
 
     public static func open(_ name: String) async throws -> NSRunningApplication {
         let url = try find(name)
+        try JarvisStorage.requireLiveGUISideEffects("Desktop.open(\(name))")
         let app = try await NSWorkspace.shared.openApplication(at:url,configuration:.init())
         // Launch completion precedes the app's first activation on a cold launch.
         if app.activationPolicy == .regular {
@@ -139,6 +140,7 @@ public enum Desktop {
     }
 
     public static func capture(_ app: NSRunningApplication, id: CGWindowID? = nil, front:Bool = false) async throws -> Frame {
+        try JarvisStorage.requireLiveGUISideEffects("Desktop.capture")
         let id = id ?? (front ? frontWindow(app) : nil)
         guard !app.isTerminated, app.processIdentifier != getpid() else { throw Problem.message("请先打开目标应用") }
         guard CGPreflightScreenCaptureAccess() else {
@@ -214,6 +216,7 @@ extension Desktop {
     public static func activate(_ app: NSRunningApplication) async throws {
         try Task.checkCancellation()
         guard !app.isTerminated else { throw Problem.message("目标应用已退出") }
+        try JarvisStorage.requireLiveGUISideEffects("Desktop.activate(\(app.localizedName ?? "app"))")
         if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.UserNotificationCenter" {
             throw Problem.message("请先在 Mac 处理系统权限弹窗，再重新发起")
         }
@@ -269,6 +272,7 @@ extension Desktop {
     // Never send a global keystroke to whichever application happens to be active.
     public static func execute(_ proposal: Proposal, searchTitle: String? = nil) async throws {
         guard proposal.expires > .now else { throw Problem.message("确认已过期，请重新发起") }
+        try JarvisStorage.requireLiveGUISideEffects("Desktop.execute")
         guard AXIsProcessTrusted() else { throw Problem.message("请在系统设置的辅助功能中允许家庭助手") }
         let app = proposal.app
         let needsActivation = !app.isActive

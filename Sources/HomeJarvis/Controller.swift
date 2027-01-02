@@ -93,9 +93,9 @@ final class Controller {
     @ObservationIgnored var videoFullScreenExpander: (@MainActor (_ preferredAppName: String?, _ fallbackTarget: NSRunningApplication?) async throws -> String?)?
     @ObservationIgnored var lastRichMediaImage: (data: Data, title: String)?
     @ObservationIgnored var macScreenCaptureOverride: (@Sendable () async throws -> Data)?
-    @ObservationIgnored var cloudKeyLoader: (CloudModel) -> String? = BrainSettings.load
-    @ObservationIgnored var compatibleCredentialStore: CompatibleSettings.CredentialStore = .keychain
-    @ObservationIgnored var speechCredentialStore: LocalSpeechSettings.CredentialStore = .keychain
+    @ObservationIgnored var cloudKeyLoader: (CloudModel) -> String? = Controller.defaultCloudKeyLoader
+    @ObservationIgnored var compatibleCredentialStore: CompatibleSettings.CredentialStore = Controller.defaultCompatibleCredentialStore
+    @ObservationIgnored var speechCredentialStore: LocalSpeechSettings.CredentialStore = Controller.defaultSpeechCredentialStore
     @ObservationIgnored var cameraCredentialLoader: (CameraGatewayEndpoint) -> String = Controller.loadCameraGatewayCredential
     @ObservationIgnored var announcementClock: @Sendable () -> Date = { Date() }
     @ObservationIgnored var announcementRouteResolver: @Sendable (String, UInt16) -> String? = { host, port in
@@ -108,17 +108,19 @@ final class Controller {
     @ObservationIgnored private let familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider?
     @ObservationIgnored var onTimerAlert: ((FamilyTimerItem, String, Bool) -> Void)?
     @ObservationIgnored private let dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)?
-    @ObservationIgnored var knowledgeVault = LocalKnowledgeVault(config: KnowledgeVaultConfig.load())
-    @ObservationIgnored var mcpRegistry = MCPRegistry(configs: MCPServerConfig.loadAll())
-    var librarySearchRoots: [String] = LibrarySearchSettings.loadRoots()
-    var persona: AssistantPersona = AssistantPersona.load()
-    var visionSettings: LocalVisionSettings = LocalVisionSettings.load()
-    var imageGenerationSettings: ImageGenerationSettings = ImageGenerationSettings.load()
-    var wakeWordConfig: WakeWordConfig = WakeWordConfig.load()
-    var cameraGatewayAddress: String = CameraSettings.loadGatewayAddress()
-    var cameraBindings: [CameraBinding] = CameraSettings.loadBindings()
-    var defaultAnnouncementSpeakerEntityID: String = SpeakerAnnouncementSettings.loadDefaultEntityID()
-    var announcementQuietHours: QuietHours = SpeakerAnnouncementSettings.loadQuietHours()
+    @ObservationIgnored private let fallbackDefaults: UserDefaults
+    @ObservationIgnored private let isolatedDefaultsSuiteName: String?
+    @ObservationIgnored var knowledgeVault: LocalKnowledgeVault
+    @ObservationIgnored var mcpRegistry: MCPRegistry
+    var librarySearchRoots: [String]
+    var persona: AssistantPersona
+    var visionSettings: LocalVisionSettings
+    var imageGenerationSettings: ImageGenerationSettings
+    var wakeWordConfig: WakeWordConfig
+    var cameraGatewayAddress: String
+    var cameraBindings: [CameraBinding]
+    var defaultAnnouncementSpeakerEntityID: String
+    var announcementQuietHours: QuietHours
     var activeMemberRole: FamilyRole = .owner
     var activeMember: FamilyMember?
     var servicesSnapshot: LocalServicesSnapshot?
@@ -132,7 +134,7 @@ final class Controller {
     func updateLibrarySearchRoots(_ roots: [String], defaults: UserDefaults? = nil) {
         let normalized = LibrarySearchSettings.normalizeRoots(roots)
         librarySearchRoots = normalized
-        LibrarySearchSettings.saveRoots(normalized, to: defaults ?? userDefaults ?? .standard)
+        LibrarySearchSettings.saveRoots(normalized, to: defaults ?? defaultsStore)
         configRevision &+= 1
         realtimeHub.refreshSessionConfig()
     }
@@ -140,20 +142,20 @@ final class Controller {
     func updatePersona(_ next: AssistantPersona, defaults: UserDefaults? = nil) {
         let normalized = next.normalized()
         persona = normalized
-        normalized.save(to: defaults ?? userDefaults ?? .standard)
+        normalized.save(to: defaults ?? defaultsStore)
         configRevision &+= 1
         realtimeHub.refreshSessionConfig()
     }
 
     func updateVisionSettings(_ next: LocalVisionSettings, defaults: UserDefaults? = nil) {
         visionSettings = next
-        next.save(to: defaults ?? userDefaults ?? .standard)
+        next.save(to: defaults ?? defaultsStore)
         configRevision &+= 1
     }
 
     func updateImageGenerationSettings(_ next: ImageGenerationSettings, defaults: UserDefaults? = nil) {
         imageGenerationSettings = next
-        next.save(to: defaults ?? userDefaults ?? .standard)
+        next.save(to: defaults ?? defaultsStore)
         configRevision &+= 1
         realtimeHub.refreshSessionConfig()
     }
@@ -198,7 +200,7 @@ final class Controller {
 
     func updateWakeWordConfig(_ next: WakeWordConfig, defaults: UserDefaults? = nil) {
         wakeWordConfig = next
-        next.save(to: defaults ?? userDefaults ?? .standard)
+        next.save(to: defaults ?? defaultsStore)
         wakeWordEngine.updateConfig(next)
         wakeWordListener.syncWithConfig()
         configRevision &+= 1
@@ -207,7 +209,7 @@ final class Controller {
     func updateCameraGatewayAddress(_ address: String, defaults: UserDefaults? = nil) {
         let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
         cameraGatewayAddress = trimmed
-        CameraSettings.saveGatewayAddress(trimmed, to: defaults ?? userDefaults ?? .standard)
+        CameraSettings.saveGatewayAddress(trimmed, to: defaults ?? defaultsStore)
         configRevision &+= 1
         realtimeHub.refreshSessionConfig()
     }
@@ -215,7 +217,7 @@ final class Controller {
     func updateCameraBindings(_ bindings: [CameraBinding], defaults: UserDefaults? = nil) {
         let clean = CameraSettings.normalize(bindings)
         cameraBindings = clean
-        CameraSettings.saveBindings(clean, to: defaults ?? userDefaults ?? .standard)
+        CameraSettings.saveBindings(clean, to: defaults ?? defaultsStore)
         configRevision &+= 1
         realtimeHub.refreshSessionConfig()
     }
@@ -223,14 +225,14 @@ final class Controller {
     func updateDefaultAnnouncementSpeaker(_ entityID: String, defaults: UserDefaults? = nil) {
         let clean = entityID.trimmingCharacters(in: .whitespacesAndNewlines)
         defaultAnnouncementSpeakerEntityID = clean
-        SpeakerAnnouncementSettings.saveDefaultEntityID(clean, to: defaults ?? userDefaults ?? .standard)
+        SpeakerAnnouncementSettings.saveDefaultEntityID(clean, to: defaults ?? defaultsStore)
         configRevision &+= 1
         realtimeHub.refreshSessionConfig()
     }
 
     func updateAnnouncementQuietHours(_ next: QuietHours, defaults: UserDefaults? = nil) {
         announcementQuietHours = next
-        SpeakerAnnouncementSettings.saveQuietHours(next, to: defaults ?? userDefaults ?? .standard)
+        SpeakerAnnouncementSettings.saveQuietHours(next, to: defaults ?? defaultsStore)
         configRevision &+= 1
     }
 
@@ -277,6 +279,7 @@ final class Controller {
     }
 
     nonisolated static func loadCameraGatewayCredential(_ endpoint: CameraGatewayEndpoint) -> String {
+        guard !JarvisStorage.isRunningUnitTests else { return "" }
         guard UserDefaults.standard.bool(forKey: CameraSettings.hasKeyPreferenceKey) else {
             return ""
         }
@@ -332,13 +335,13 @@ final class Controller {
 
     func updateRoomAliases(_ next: [String: [String]], defaults: UserDefaults? = nil) {
         roomAliases = next
-        RoomAliasStore.save(next, to: defaults ?? userDefaults ?? .standard)
+        RoomAliasStore.save(next, to: defaults ?? defaultsStore)
         configRevision &+= 1
         realtimeHub.refreshSessionConfig()
     }
 
-    private var defaultsStore: UserDefaults {
-        userDefaults ?? .standard
+    var defaultsStore: UserDefaults {
+        userDefaults ?? fallbackDefaults
     }
 
     var memberName: String {
@@ -471,7 +474,7 @@ final class Controller {
     }
 
     func updateKnowledgeVault(_ config: KnowledgeVaultConfig) {
-        config.save()
+        config.save(to: defaultsStore)
         Task { @MainActor in
             await knowledgeVault.updateConfig(config)
             await realtimeHub.reloadExtensionContext()
@@ -479,11 +482,34 @@ final class Controller {
     }
 
     func updateMCPServers(_ configs: [MCPServerConfig]) {
-        MCPServerConfig.saveAll(configs)
+        MCPServerConfig.saveAll(configs, to: defaultsStore)
         Task { @MainActor in
             await mcpRegistry.updateConfigs(configs)
             await realtimeHub.reloadExtensionContext()
         }
+    }
+
+    private static func defaultHub() -> HomeHub? {
+        JarvisStorage.isRunningUnitTests ? nil : HomeSettings.load()
+    }
+
+    private static var defaultCloudKeyLoader: (CloudModel) -> String? {
+        if JarvisStorage.isRunningUnitTests {
+            return { _ in nil }
+        }
+        return BrainSettings.load
+    }
+
+    private static var defaultCompatibleCredentialStore: CompatibleSettings.CredentialStore {
+        JarvisStorage.isRunningUnitTests
+            ? CompatibleSettings.CredentialStore(load: { _ in nil }, save: { _, _ in }, delete: { _ in })
+            : .keychain
+    }
+
+    private static var defaultSpeechCredentialStore: LocalSpeechSettings.CredentialStore {
+        JarvisStorage.isRunningUnitTests
+            ? LocalSpeechSettings.CredentialStore(load: { _ in nil }, save: { _, _ in }, delete: { _ in })
+            : .keychain
     }
 
     func openSettings() {
@@ -498,7 +524,7 @@ final class Controller {
     private let audio: AudioHandler
 
     init(
-        hub: HomeHub? = HomeSettings.load(),
+        hub: HomeHub? = Controller.defaultHub(),
         media: Media.Handler? = nil,
         audio: @escaping AudioHandler = SystemAudio.perform,
         memoryStore: MemoryStore = MemoryStore(),
@@ -526,6 +552,35 @@ final class Controller {
         familyBriefingExternalProvider: FamilyBriefingService.ExternalNoteProvider? = nil,
         dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)? = nil
     ) {
+        let initialDefaults: UserDefaults
+        if JarvisStorage.isRunningUnitTests {
+            let isolated = JarvisStorage.makeIsolatedUserDefaults(tag: "controller")
+            initialDefaults = isolated.defaults
+            self.isolatedDefaultsSuiteName = isolated.suiteName
+        } else {
+            initialDefaults = .standard
+            self.isolatedDefaultsSuiteName = nil
+        }
+        self.fallbackDefaults = initialDefaults
+        self.knowledgeVault = LocalKnowledgeVault(config: KnowledgeVaultConfig.load(from: initialDefaults))
+        self.mcpRegistry = MCPRegistry(configs: MCPServerConfig.loadAll(from: initialDefaults))
+        self.librarySearchRoots = librarySearchRoots.map(LibrarySearchSettings.normalizeRoots)
+            ?? LibrarySearchSettings.loadRoots(from: initialDefaults)
+        self.persona = persona?.normalized() ?? AssistantPersona.load(from: initialDefaults)
+        self.visionSettings = visionSettings ?? LocalVisionSettings.load(from: initialDefaults)
+        self.imageGenerationSettings = imageGenerationSettings ?? ImageGenerationSettings.load(from: initialDefaults)
+        let resolvedWakeConfig = wakeWordConfig ?? WakeWordConfig.load(from: initialDefaults)
+        self.wakeWordConfig = resolvedWakeConfig
+        self.wakeWordEngine = wakeWordEngine ?? WakeWordEngine(config: resolvedWakeConfig)
+        self.cameraGatewayAddress = CameraSettings.loadGatewayAddress(from: initialDefaults)
+        self.cameraBindings = CameraSettings.loadBindings(from: initialDefaults)
+        self.defaultAnnouncementSpeakerEntityID = SpeakerAnnouncementSettings.loadDefaultEntityID(from: initialDefaults)
+        self.announcementQuietHours = SpeakerAnnouncementSettings.loadQuietHours(from: initialDefaults)
+        self.allowRemoteInLocalPreference = initialDefaults.object(forKey: DataPolicy.allowRemoteInLocalPreferenceKey) as? Bool
+        self.rooms = JarvisStorage.isRunningUnitTests ? [:] : HomeSettings.rooms()
+        self.roomAliases = RoomAliasStore.load(from: initialDefaults)
+        self.bindings = JarvisStorage.isRunningUnitTests ? [] : HomeSettings.bindings()
+
         self.hub = hub
         self.media = media ?? Media.perform
         self.usesDefaultMediaHandler = (media == nil)
@@ -546,23 +601,8 @@ final class Controller {
         self.speakerAnnouncementLimiter = speakerAnnouncementLimiter
         self.imageGenerator = imageGenerator
         self.macScreenCaptureOverride = macScreenCaptureOverride
-        if let imageGenerationSettings {
-            self.imageGenerationSettings = imageGenerationSettings
-        }
-        let resolvedWakeConfig = wakeWordConfig ?? WakeWordConfig.load()
-        self.wakeWordConfig = resolvedWakeConfig
-        self.wakeWordEngine = wakeWordEngine ?? WakeWordEngine(config: resolvedWakeConfig)
-        if let visionSettings {
-            self.visionSettings = visionSettings
-        }
         self.familyBriefingExternalProvider = familyBriefingExternalProvider
         self.dangerousMacHandler = dangerousMacHandler
-        if let librarySearchRoots {
-            self.librarySearchRoots = LibrarySearchSettings.normalizeRoots(librarySearchRoots)
-        }
-        if let persona {
-            self.persona = persona.normalized()
-        }
         self.desktopCanvas.onSendToJarvis = { [weak self] data, title in
             guard let self else { return }
             Task { @MainActor in
@@ -579,6 +619,12 @@ final class Controller {
             await self.familyTimerStore.setOnFire { [weak self] item, missed in
                 await self?.handleTimerFired(item: item, missed: missed)
             }
+        }
+    }
+
+    deinit {
+        if let suite = isolatedDefaultsSuiteName {
+            UserDefaults().removePersistentDomain(forName: suite)
         }
     }
 
@@ -640,7 +686,7 @@ final class Controller {
     private(set) var cloudVision = false
     private(set) var dataPolicy: DataPolicy = .realtime
     private(set) var allowLAN = false
-    private(set) var allowRemoteInLocalPreference: Bool? = UserDefaults.standard.object(forKey: DataPolicy.allowRemoteInLocalPreferenceKey) as? Bool
+    private(set) var allowRemoteInLocalPreference: Bool? = nil
     var selectedPairingMemberName: String?
     @ObservationIgnored private(set) var lastTurnUsedFastPath = false
     @ObservationIgnored private(set) var lastTurnRoute: AuditRoute = .fastPath
@@ -738,7 +784,7 @@ final class Controller {
             retireListener()
         }
         guard !hosts.isEmpty else { connectionStatus = "等待家庭网络"; return }
-        let last = UserDefaults.standard.string(forKey:"jarvis.listenHost")
+        let last = defaultsStore.string(forKey:"jarvis.listenHost")
         start(hosts.first(where: { $0 == last }) ?? hosts[0], show:false)
     }
 
@@ -801,7 +847,7 @@ final class Controller {
         speechStore: LocalSpeechSettings.CredentialStore? = nil,
         cloudKeyLoader: ((CloudModel) -> String?)? = nil
     ) throws {
-        let targetDefaults = defaults ?? userDefaults ?? .standard
+        let targetDefaults = defaults ?? defaultsStore
         let nextAllowLAN = allowLAN ?? self.allowLAN
         let targetCompatStore = compatibleStore ?? self.compatibleCredentialStore
         let targetSpeechStore = speechStore ?? self.speechCredentialStore
@@ -1009,23 +1055,25 @@ final class Controller {
     }
 
     func restoreLocalSpeech(
-        defaults: UserDefaults = .standard,
-        speechStore: LocalSpeechSettings.CredentialStore = .keychain,
+        defaults: UserDefaults? = nil,
+        speechStore: LocalSpeechSettings.CredentialStore? = nil,
         policy: DataPolicy? = nil,
         allowLAN: Bool? = nil
     ) {
+        let resolvedDefaults = defaults ?? defaultsStore
+        let resolvedSpeechStore = speechStore ?? self.speechCredentialStore
         let effectivePolicy = policy ?? self.dataPolicy
         let effectiveAllowLAN = allowLAN ?? self.allowLAN
-        let asrMode = LocalSpeechSettings.asrMode(in: defaults)
-        let ttsMode = LocalSpeechSettings.ttsMode(in: defaults)
+        let asrMode = LocalSpeechSettings.asrMode(in: resolvedDefaults)
+        let ttsMode = LocalSpeechSettings.ttsMode(in: resolvedDefaults)
 
         var restoredASR: OpenAICompatibleASR?
         var asrError: String?
         if asrMode == .externalOpenAICompatible {
             do {
                 restoredASR = try LocalSpeechSettings.restoreASR(
-                    from: defaults,
-                    store: speechStore,
+                    from: resolvedDefaults,
+                    store: resolvedSpeechStore,
                     policy: effectivePolicy,
                     allowLAN: effectiveAllowLAN
                 )
@@ -1039,8 +1087,8 @@ final class Controller {
         if ttsMode == .externalOpenAICompatible {
             do {
                 restoredTTS = try LocalSpeechSettings.restoreTTS(
-                    from: defaults,
-                    store: speechStore,
+                    from: resolvedDefaults,
+                    store: resolvedSpeechStore,
                     policy: effectivePolicy,
                     allowLAN: effectiveAllowLAN
                 )
@@ -1062,13 +1110,17 @@ final class Controller {
     }
 
     func restoreBrain(
-        defaults: UserDefaults = .standard,
-        compatibleStore: CompatibleSettings.CredentialStore = .keychain,
-        speechStore: LocalSpeechSettings.CredentialStore = .keychain,
-        cloudKeyLoader: @escaping (CloudModel) -> String? = BrainSettings.load
+        defaults: UserDefaults? = nil,
+        compatibleStore: CompatibleSettings.CredentialStore? = nil,
+        speechStore: LocalSpeechSettings.CredentialStore? = nil,
+        cloudKeyLoader: ((CloudModel) -> String?)? = nil
     ) {
         guard !restored else { return }
         restored = true
+        let defaults = defaults ?? defaultsStore
+        let compatibleStore = compatibleStore ?? self.compatibleCredentialStore
+        let speechStore = speechStore ?? self.speechCredentialStore
+        let cloudKeyLoader = cloudKeyLoader ?? self.cloudKeyLoader
         userDefaults = defaults
         self.compatibleCredentialStore = compatibleStore
         self.speechCredentialStore = speechStore
@@ -1253,13 +1305,13 @@ final class Controller {
     var catalogSyncing = false
     @ObservationIgnored var catalogRevision = UUID()
     @ObservationIgnored var syncDue = Date.distantPast
-    var rooms = HomeSettings.rooms() {
+    var rooms: [RoomLighting: String] = [:] {
         didSet { realtimeHub.refreshSessionConfig() }
     }
-    var roomAliases: [String: [String]] = RoomAliasStore.load() {
+    var roomAliases: [String: [String]] = [:] {
         didSet { realtimeHub.refreshSessionConfig() }
     }
-    var bindings = HomeSettings.bindings() {
+    var bindings: [HomeBinding] = [] {
         didSet { realtimeHub.refreshSessionConfig() }
     }
     var discoveredHomeBindings = [HomeBinding]() {
@@ -1270,7 +1322,7 @@ final class Controller {
             if let userDefaults {
                 ExecutionPolicy.saveConfirmationMode(confirmationMode, in: userDefaults)
             } else if restored {
-                ExecutionPolicy.saveConfirmationMode(confirmationMode)
+                ExecutionPolicy.saveConfirmationMode(confirmationMode, in: defaultsStore)
             }
         }
     }
@@ -1279,7 +1331,7 @@ final class Controller {
             if let userDefaults {
                 ExecutionPolicy.saveRestrictToBoundTargets(restrictToBoundTargets, in: userDefaults)
             } else if restored {
-                ExecutionPolicy.saveRestrictToBoundTargets(restrictToBoundTargets)
+                ExecutionPolicy.saveRestrictToBoundTargets(restrictToBoundTargets, in: defaultsStore)
             }
             realtimeHub.refreshSessionConfig()
         }
@@ -1433,7 +1485,7 @@ final class Controller {
             retireListener()
             binding = true
             listeningEnabled = !loopback
-            let configured = UserDefaults.standard.integer(forKey:"jarvis.listenPort")
+            let configured = defaultsStore.integer(forKey:"jarvis.listenPort")
             let port: UInt16 = (1024...65535).contains(configured) && configured != 8787 ? UInt16(configured) : 8788
             let activeRemote = loopback ? nil : effectiveRemoteHost(for: dataPolicy)
             connectionStatus = "正在连接"
@@ -1461,7 +1513,7 @@ final class Controller {
                 self.showCode = self.revealNextCode && pair != nil
                 if let pair {
                     self.revealNextCode = false
-                    if !loopback { UserDefaults.standard.set(host,forKey:"jarvis.listenHost") }
+                    if !loopback { self.defaultsStore.set(host,forKey:"jarvis.listenHost") }
                     let suffix = pair.remoteHost != nil ? " + 远程" : ""
                     self.connectionStatus = "在线 · \(host):\(pair.port)\(suffix)"
                 } else {
@@ -4505,7 +4557,7 @@ final class Controller {
     // MARK: - Conversational Assistant Configuration (Single Source of Truth)
 
     func buildConfigSummary() async -> AssistantConfigSummary {
-        let defaults = userDefaults ?? .standard
+        let defaults = defaultsStore
         let scenes = await familySceneStore.list()
         let savedTTS = LocalSpeechSettings.savedTTS(in: defaults)
         let savedASR = LocalSpeechSettings.savedASR(in: defaults)
@@ -5299,7 +5351,7 @@ final class Controller {
             return (prompt, "assistant_config 待确认", true)
 
         case .allow:
-            let defaults = userDefaults ?? .standard
+            let defaults = defaultsStore
             let (spoken, auditAction): (String, String) = try await {
                 switch payload.action {
                 case .getSummary:
@@ -5681,8 +5733,9 @@ final class Controller {
     func applyConversationalConfig(
         _ rawText: String,
         source: AuditSource = .mac,
-        speechStore: LocalSpeechSettings.CredentialStore = .keychain
+        speechStore: LocalSpeechSettings.CredentialStore? = nil
     ) async -> (ok: Bool, reply: String) {
+        let resolvedSpeechStore = speechStore ?? self.speechCredentialStore
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             return (false, "告诉我你想查看或修改哪项设置吧。")
@@ -5699,7 +5752,7 @@ final class Controller {
                     entry: .compatible,
                     sentence: text,
                     source: source,
-                    speechStore: speechStore
+                    speechStore: resolvedSpeechStore
                 )
                 return (!result.denied, result.spoken)
             } catch {
@@ -5726,7 +5779,7 @@ final class Controller {
                         entry: .compatible,
                         sentence: text,
                         source: source,
-                        speechStore: speechStore
+                        speechStore: resolvedSpeechStore
                     )
                     return (!result.denied, result.spoken)
                 }
@@ -5758,7 +5811,7 @@ final class Controller {
                         entry: .standard,
                         sentence: text,
                         source: source,
-                        speechStore: speechStore
+                        speechStore: resolvedSpeechStore
                     )
                     return (!result.denied, result.spoken)
                 }

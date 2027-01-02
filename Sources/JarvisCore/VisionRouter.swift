@@ -944,6 +944,7 @@ public struct VisionRouter: Sendable {
 
     @MainActor
     public static func captureMainDisplayJPEG(maxDimension: CGFloat = 1280, quality: CGFloat = 0.78) async throws -> Data {
+        try JarvisStorage.requireLiveGUISideEffects("VisionRouter.captureMainDisplayJPEG")
         guard CGPreflightScreenCaptureAccess() else {
             throw Problem.message("请在系统设置中允许家庭助手录制屏幕，再让我看电脑屏幕。")
         }

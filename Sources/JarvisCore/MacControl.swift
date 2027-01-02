@@ -402,6 +402,7 @@ public final class MacControlService {
         guard let url = appURL else {
             throw Problem.message("这台电脑上还没安装「\(app.canonicalName)」。")
         }
+        try JarvisStorage.requireLiveGUISideEffects("MacControlService.openApplication(\(app.canonicalName))")
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         let running = try await workspace.openApplication(at: url, configuration: config)

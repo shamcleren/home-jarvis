@@ -22,6 +22,10 @@ import NaturalLanguage
     private var generation: UInt64 = 0
 
     func enqueue(_ pcm24k: Data, onDrained: @escaping @MainActor () -> Void) {
+        guard JarvisStorage.allowsLiveGUISideEffects() else {
+            onDrained()
+            return
+        }
         let sampleCount = pcm24k.count / 2
         guard sampleCount > 0 else { return }
         drainCallback = onDrained
@@ -228,6 +232,10 @@ import NaturalLanguage
         if let systemSpeakOverride {
             isSpeaking = true
             systemSpeakOverride(text)
+            return
+        }
+        guard JarvisStorage.allowsLiveGUISideEffects() else {
+            isSpeaking = false
             return
         }
         let utterance = AVSpeechUtterance(string: text)

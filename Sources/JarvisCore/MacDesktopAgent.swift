@@ -1574,6 +1574,7 @@ public enum NativeDesktopObserver {
     ]
 
     public static func capture(maxDimension: CGFloat = DesktopImageEncoder.defaultMaxDimension) async throws -> DesktopScreenObservation {
+        try JarvisStorage.requireLiveGUISideEffects("NativeDesktopObserver.capture")
         guard CGPreflightScreenCaptureAccess() else {
             throw Problem.message("请在系统设置中允许家庭助手录制屏幕，再执行桌面自主操控。")
         }
@@ -1739,6 +1740,12 @@ public enum NativeDesktopObserver {
 public enum NativeDesktopActionExecutor {
     public static func execute(_ action: DesktopAgentAction, observation: DesktopScreenObservation) async throws {
         try Task.checkCancellation()
+        switch action {
+        case .openApp, .click, .doubleClick, .typeText, .pressKey, .scroll:
+            try JarvisStorage.requireLiveGUISideEffects("NativeDesktopActionExecutor.\(action.name)")
+        case .wait, .done, .needConfirmation:
+            break
+        }
         switch action {
         case .openApp(let name):
             _ = try await Desktop.open(name)

@@ -32,7 +32,7 @@ import JarvisLink
 
     func observe(_ text:String, onOpen:@escaping @MainActor (NSRunningApplication) -> Void,
                  onFocus:@escaping @MainActor () -> Void) {
-        guard !cancelled, !committed else { return }
+        guard !cancelled, !committed, JarvisStorage.allowsLiveGUISideEffects() else { return }
         let next = Self.previewApp(text)
         if first != next {
             first = next

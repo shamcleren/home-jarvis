@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import ImageIO
+import JarvisCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -256,9 +257,8 @@ final class DesktopCanvasPanel {
     }
 
     private func presentPanelIfAvailable() {
-        // Skip instantiating real AppKit windows when running under headless `swift test`.
-        guard NSApp != nil, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-              !CommandLine.arguments.contains(where: { $0.contains("xctest") || $0.contains("swiftpm-testing-helper") }) else {
+        // Skip instantiating real AppKit windows when running under automated unit tests.
+        guard NSApp != nil, JarvisStorage.allowsLiveGUISideEffects() else {
             return
         }
 

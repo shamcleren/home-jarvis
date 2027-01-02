@@ -1,4 +1,5 @@
 import AppKit
+import JarvisCore
 import QuartzCore
 
 /// On-demand, click-through screen overlay for subtle click ripples and optional bottom captions.
@@ -11,6 +12,7 @@ import QuartzCore
     private var captionHideWork: DispatchWorkItem?
 
     func showClickRipple(at displayPoint: CGPoint) {
+        guard NSApp != nil, JarvisStorage.allowsLiveGUISideEffects() else { return }
         let size: CGFloat = 96
         let screenPoint = Self.cocoaPoint(fromDisplayPoint: displayPoint)
         let frame = NSRect(x: screenPoint.x - size / 2, y: screenPoint.y - size / 2, width: size, height: size)
@@ -60,6 +62,7 @@ import QuartzCore
     }
 
     func showCaption(_ text: String) {
+        guard NSApp != nil, JarvisStorage.allowsLiveGUISideEffects() else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 

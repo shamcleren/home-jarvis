@@ -533,10 +533,24 @@ private actor RoutingSignal {
     @Test @MainActor func readOnlyBoundaryRejectsIllegalCallsAndPreservesShortcutRule() async throws {
         let ha = MockReadOnlyHA(["light.living": "off", "switch.kitchen": "on"])
         var mediaCalls = [ToolCall]()
-        let controller = Controller { call, _ in
-            mediaCalls.append(call)
-            return "已执行受限媒体键"
-        }
+        var openedApps = [String]()
+        let mockMacControl = MacControlService(
+            statusProvider: { _ in
+                MacSystemSnapshot(diskAvailableGB: 100, diskTotalGB: 256, memoryUsedGB: 6, memoryTotalGB: 16)
+            },
+            appOpener: { app in
+                openedApps.append(app.canonicalName)
+                return "已打开\(app.canonicalName)。"
+            }
+        )
+        let controller = Controller(
+            hub: nil,
+            media: { call, _ in
+                mediaCalls.append(call)
+                return "已执行受限媒体键"
+            },
+            macControl: mockMacControl
+        )
         controller.desktopEnabled = true
         controller.automatic = true
         controller.bindings = try HomeBinding.parse("""
@@ -577,8 +591,10 @@ private actor RoutingSignal {
         #expect(await ha.posts.isEmpty)
         #expect(await ha.gets.filter { $0 != "/api/states" }.isEmpty)
         #expect(mediaCalls.isEmpty)
+        #expect(openedApps.isEmpty)
 
-        // Dictation in compatible mode must NOT trigger desktop preview even when desktop & automatic are on.
+        // Dictation in compatible mode must NOT trigger desktop preview even when desktop & automatic are on,
+        // and any committed whitelisted app open must go through the injected mock MacControlService (never real NSWorkspace).
         let dictationBrain = try CompatibleBrain(
             endpoint: CompatibleEndpoint("http://127.0.0.1:11434/v1"),
             model: "qwen-chat"
@@ -599,6 +615,7 @@ private actor RoutingSignal {
         #expect(controller.target == nil)
         #expect(dictated.provider == "qwen-chat")
         #expect(dictated.warning != true)
+        #expect(openedApps == ["计算器"])
 
         // Restricted shortcut entry stays independent and uses local Command.parse without calling compatibleBrain.
         let forbiddenShortcutBrain = try CompatibleBrain(

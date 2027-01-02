@@ -132,7 +132,7 @@ public struct RealtimeTokenUsage: Sendable, Codable, Equatable {
 }
 
 @MainActor @Observable public final class UsageMeter {
-    public static let shared = UsageMeter(defaults:.standard)
+    public static let shared = UsageMeter(defaults: JarvisStorage.defaultUserDefaults)
     private let defaults: UserDefaults
     private let now: () -> Date
     private var day:Date

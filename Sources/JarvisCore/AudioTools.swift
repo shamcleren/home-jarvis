@@ -34,13 +34,16 @@ public enum SystemAudio {
         let mute = kAudioDevicePropertyMute
         switch step.action {
         case .systemVolume, .adjustSystemVolume:
+            try JarvisStorage.requireLiveGUISideEffects("SystemAudio.\(step.action.rawValue)")
             guard let old = read(device, level, Float32(0)) else {
                 throw Problem.message("当前输出不支持系统音量。HDMI 输出请使用电视或音响遥控器")
             }
             let change = Float32(step.value) / 100
             let next = step.action == .systemVolume ? change : old + change
             try write(device, level, min(1, max(0, next)))
-        case .muteSystem, .unmuteSystem: try write(device, mute, UInt32(step.action == .muteSystem ? 1 : 0))
+        case .muteSystem, .unmuteSystem:
+            try JarvisStorage.requireLiveGUISideEffects("SystemAudio.\(step.action.rawValue)")
+            try write(device, mute, UInt32(step.action == .muteSystem ? 1 : 0))
         case .systemStatus: break
         default: throw Problem.message("非系统音量动作")
         }
