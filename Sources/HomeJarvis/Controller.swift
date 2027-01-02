@@ -89,7 +89,7 @@ final class Controller {
     @ObservationIgnored let lanAudioBroadcaster: LANAudioBroadcaster
     @ObservationIgnored let speakerAnnouncementLimiter: SpeakerAnnouncementLimiter
     @ObservationIgnored let imageGenerator: ImageGenerator
-    @ObservationIgnored let desktopCanvas = DesktopCanvasPanel()
+    @ObservationIgnored let desktopCanvas: DesktopCanvasPanel
     @ObservationIgnored var canvasDisplayHandler: (@MainActor (_ imageData: Data, _ title: String, _ subtitle: String?) -> Void)?
     @ObservationIgnored var canvasCloseHandler: (@MainActor () -> Void)?
     @ObservationIgnored var videoFullScreenExpander: (@MainActor (_ preferredAppName: String?, _ fallbackTarget: NSRunningApplication?) async throws -> String?)?
@@ -118,6 +118,7 @@ final class Controller {
     var persona: AssistantPersona
     var visionSettings: LocalVisionSettings
     var imageGenerationSettings: ImageGenerationSettings
+    var canvasDefaultMode: MacCanvasDisplayMode
     var wakeWordConfig: WakeWordConfig
     var cameraGatewayAddress: String
     var cameraBindings: [CameraBinding]
@@ -160,6 +161,14 @@ final class Controller {
         next.save(to: defaults ?? defaultsStore)
         configRevision &+= 1
         realtimeHub.refreshSessionConfig()
+    }
+
+    func updateCanvasDefaultMode(_ mode: MacCanvasDisplayMode, defaults: UserDefaults? = nil) {
+        canvasDefaultMode = mode
+        let targetDefaults = defaults ?? defaultsStore
+        mode.save(to: targetDefaults)
+        desktopCanvas.setDisplayMode(mode, persist: targetDefaults === defaultsStore)
+        configRevision &+= 1
     }
 
     var effectiveRichMediaCapabilities: CompatibleBrain.RichMediaCapabilities {
@@ -571,6 +580,8 @@ final class Controller {
         self.persona = persona?.normalized() ?? AssistantPersona.load(from: initialDefaults)
         self.visionSettings = visionSettings ?? LocalVisionSettings.load(from: initialDefaults)
         self.imageGenerationSettings = imageGenerationSettings ?? ImageGenerationSettings.load(from: initialDefaults)
+        self.canvasDefaultMode = MacCanvasDisplayMode.load(from: initialDefaults)
+        self.desktopCanvas = DesktopCanvasPanel(defaults: initialDefaults)
         let resolvedWakeConfig = wakeWordConfig ?? WakeWordConfig.load(from: initialDefaults)
         self.wakeWordConfig = resolvedWakeConfig
         self.wakeWordEngine = wakeWordEngine ?? WakeWordEngine(config: resolvedWakeConfig)
@@ -615,6 +626,13 @@ final class Controller {
             guard let self else { return }
             self.lastRichMediaImage = (data: data, title: title)
             self.realtimeHub.broadcastCanvasImage(data, caption: "Mac 手绘涂鸦 · \(title)")
+        }
+        self.desktopCanvas.onDisplayModeChanged = { [weak self] mode in
+            guard let self else { return }
+            if self.canvasDefaultMode != mode {
+                self.canvasDefaultMode = mode
+                self.configRevision &+= 1
+            }
         }
         Task { [weak self] in
             guard let self else { return }
@@ -1585,6 +1603,14 @@ final class Controller {
     }
 
     private var activeChannel: Channel?
+
+    func cancelActiveDesktopAgent() {
+        activeDesktopCancelToken?.cancel()
+        activeDesktopCancelToken = nil
+        if job != nil || pending != nil {
+            interrupt()
+        }
+    }
 
     func interrupt(keepListening:Bool = false) {
         activeDesktopCancelToken?.cancel()
@@ -2763,6 +2789,15 @@ final class Controller {
                     }
                     // A new unrelated instruction supersedes the previous pending confirmation.
                     pending = nil
+                }
+                // Pre-LLM deterministic fast route for Mac canvas default display mode switches
+                // (e.g. "以后画板默认用全局透明模式" / "切回卡片画板") so natural utterances work in 0ms across all brains.
+                if !shortcut,
+                   let canvasModeConfig = ConversationalConfigParser.parse(sentence),
+                   canvasModeConfig.action == .setCanvasMode {
+                    let encoded = try canvasModeConfig.encodedText()
+                    let step = ToolCall(.assistantConfig, text: encoded, scope: canvasModeConfig.action.rawValue)
+                    return try await executeAssistantConfigSteps([step], entry: .compatible, sentence: sentence)
                 }
                 // Pre-LLM deterministic fast route for offline native Mac floating canvas (`mac_canvas`):
                 // closes canvas, projects last image, or renders local vector shapes/big-text cards in < 50ms!
@@ -4698,7 +4733,8 @@ final class Controller {
             imageGenerationLabel: imageGenerationSettings.sanitizedSummary(
                 policy: dataPolicy,
                 hasOpenAIKey: hasOpenAIKeyForSummary
-            )
+            ),
+            canvasDisplayMode: canvasDefaultMode
         )
     }
 
@@ -5795,6 +5831,16 @@ final class Controller {
                     updateImageGenerationSettings(updated, defaults: defaults)
                     let desc = changes.joined(separator: "，")
                     return ("好的，已将\(desc)，下次生图即刻生效。", "set_image_config: \(desc)")
+
+                case .setCanvasMode:
+                    guard let mode = MacCanvasDisplayMode.parse(payload.canvasMode) else {
+                        throw Problem.message("Mac 画板支持「卡片画板」或「全局透明叠加」两种模式，请再说一遍。")
+                    }
+                    updateCanvasDefaultMode(mode, defaults: defaults)
+                    return (
+                        "好的，已将 Mac 画板默认模式切换为「\(mode.label)」，以后打开画板将自动使用该模式。",
+                        "set_canvas_mode: \(mode.rawValue)"
+                    )
                 }
             }()
 

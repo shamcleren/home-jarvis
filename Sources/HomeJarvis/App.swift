@@ -99,6 +99,7 @@ import JarvisLink
         model.microphone.cancel()
         model.wakeWordListener.stop()
         model.macSpeech.stop()
+        model.desktopCanvas.close()
         maintenance?.cancel()
         companion?.stop()
         model.stop()
@@ -137,6 +138,12 @@ import JarvisLink
                 get: { UserDefaults.standard.bool(forKey: "jarvis.palettePinned") },
                 set: { delegate.companion?.setPinned($0) }
             ))
+            Button("打开悬浮涂鸦画板") {
+                delegate.model.desktopCanvas.openBlankSketchpad()
+            }
+            Button("全局透明屏幕批注") {
+                delegate.model.desktopCanvas.openBlankSketchpad(mode: .transparentOverlay)
+            }
             if delegate.model.busy { Button("停止当前任务") { delegate.model.interrupt() } }
             Button("显示 / 隐藏控制台") { delegate.toggleConsole() }.keyboardShortcut("o")
             Button("首次设置") {

@@ -1025,6 +1025,7 @@ extension CompatibleBrain: TextPlanner {
             if action == .manageCamera && cleanCameras.isEmpty { return nil }
             if action == .setAnnouncementSpeaker && cleanSpeakers.isEmpty { return nil }
             if action == .setImageConfig && !richMedia.canGenerateImage { return nil }
+            if action == .setCanvasMode && !richMedia.canUseMacCanvas { return nil }
             return action.rawValue
         }
         let assistantConfigParameters: [String: Any] = [
@@ -1360,6 +1361,7 @@ extension CompatibleBrain: TextPlanner {
         let image_model: String?
         let image_size: String?
         let image_quality: String?
+        let canvas_mode: String?
     }
 
     private struct CameraLookArguments: Decodable {
@@ -2005,7 +2007,8 @@ extension CompatibleBrain: TextPlanner {
             "voice_preset", "tts_enabled",
             "routine_name", "triggers", "routine_actions", "description",
             "camera_name", "privacy_zone", "speaker_name",
-            "image_model", "image_size", "image_quality"
+            "image_model", "image_size", "image_quality",
+            "canvas_mode"
         ]
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
               rawObject["action"] is String,
@@ -2116,7 +2119,8 @@ extension CompatibleBrain: TextPlanner {
             speakerName: try cleanOpt(resolvedSpeakerName, maxLen: 32),
             imageModel: try cleanOpt(resolvedImageModel, maxLen: 64),
             imageSize: try cleanOpt(resolvedImageSize, maxLen: 24),
-            imageQuality: try cleanOpt(resolvedImageQuality, maxLen: 24)
+            imageQuality: try cleanOpt(resolvedImageQuality, maxLen: 24),
+            canvasMode: try cleanOpt(decoded.canvas_mode ?? (action == .setCanvasMode ? (decoded.value ?? decoded.name) : nil), maxLen: 32)
         )
 
         switch action {
@@ -2158,6 +2162,10 @@ extension CompatibleBrain: TextPlanner {
         case .setImageConfig:
             guard payload.imageModel != nil || payload.imageSize != nil || payload.imageQuality != nil else {
                 throw Problem.message("请告诉我要切换哪个生图模型、画质档位或尺寸。")
+            }
+        case .setCanvasMode:
+            guard payload.canvasMode != nil else {
+                throw Problem.message("请告诉我要把 Mac 画板设为卡片模式还是全局透明模式。")
             }
         }
 

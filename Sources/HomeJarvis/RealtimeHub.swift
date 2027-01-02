@@ -740,7 +740,8 @@ final class RealtimeHub {
                     "speaker_name": ["type": "string", "description": "默认播报音箱别名"],
                     "image_model": ["type": "string", "description": "云端生图模型（gpt-image-2.6-flare/gpt-image-2.6-sunburst/gpt-image-2/gpt-image-2.5-flare/gpt-image-2.5-sunburst）"],
                     "image_quality": ["type": "string", "enum": ImageGenerationSettings.supportedQualities, "description": "默认生图画质档位（low/medium/high/auto，默认 medium）"],
-                    "image_size": ["type": "string", "description": "默认生图尺寸（1024x1024/1536x1024/1024x1536/auto）"]
+                    "image_size": ["type": "string", "description": "默认生图尺寸（1024x1024/1536x1024/1024x1536/auto）"],
+                    "canvas_mode": ["type": "string", "enum": MacCanvasDisplayMode.allCases.map(\.rawValue), "description": "Mac 悬浮画板默认模式（card 卡片画板 / transparentOverlay 全局透明屏幕批注）"]
                 ] as [String: Any],
                 "required": ["action"]
             ]
@@ -1929,7 +1930,8 @@ final class RealtimeHub {
             speakerName: args["speaker_name"] as? String,
             imageModel: args["image_model"] as? String,
             imageSize: args["image_size"] as? String,
-            imageQuality: args["image_quality"] as? String
+            imageQuality: args["image_quality"] as? String,
+            canvasMode: args["canvas_mode"] as? String
         )
         let utterance = turnUserTranscript[turnID] ?? action.label
         do {

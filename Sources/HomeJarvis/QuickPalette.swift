@@ -185,9 +185,11 @@ enum MiniDockVisualState: Equatable, Sendable {
         hasPendingConfirmation: Bool,
         hasServiceIssue: Bool,
         isOnline: Bool,
-        isExecutingTool: Bool = false
+        isExecutingTool: Bool = false,
+        isDesktopAgentActive: Bool = false
     ) -> MiniDockVisualState {
         if hasPendingConfirmation { return .attention(.pendingConfirmation) }
+        if isDesktopAgentActive { return .acting }
         if isListening { return .listening }
         if isSpeaking { return .speaking }
         if isExecutingTool { return .acting }
@@ -241,10 +243,127 @@ enum MiniDockVisualState: Equatable, Sendable {
     var accentColor: Color { accentRGB.swiftUIColor }
 }
 
+/// 5-state Living Nebula visual state unified with the iPhone Living Nebula Orb.
+enum MacNebulaWorkKind: Equatable, Sendable {
+    case thinking
+    case looking
+    case acting
+    case drawing
+}
+
+enum MacNebulaOrbState: Equatable, Sendable {
+    case idle
+    case listening
+    case working(kind: MacNebulaWorkKind)
+    case speaking
+    case warning(MiniDockVisualState.AttentionReason)
+
+    var isBusy: Bool {
+        switch self {
+        case .working, .speaking: true
+        case .idle, .listening, .warning: false
+        }
+    }
+
+    var statusTitle: String {
+        switch self {
+        case .idle: "Jarvis · 就绪"
+        case .listening: "Jarvis · 聆听中"
+        case .working(.thinking): "Jarvis · 思考中"
+        case .working(.looking): "Jarvis · 视觉观察中"
+        case .working(.acting): "Jarvis · 自主操控中"
+        case .working(.drawing): "Jarvis · 绘图中"
+        case .speaking: "Jarvis · 播报中"
+        case .warning(.pendingConfirmation): "Jarvis · 待确认操作"
+        case .warning(.offlineOrIssue): "Jarvis · 服务待检查"
+        }
+    }
+
+    static func classifyWork(
+        stage: String,
+        activity: JarvisActivity?,
+        isDesktopAgentActive: Bool = false
+    ) -> MacNebulaWorkKind {
+        if isDesktopAgentActive {
+            return .acting
+        }
+        let lower = stage.lowercased()
+        let drawingHints = ["生图", "画图", "画画", "绘图", "画板", "涂鸦", "渲染", "生成图片", "image", "draw"]
+        if drawingHints.contains(where: { lower.contains($0) }) {
+            return .drawing
+        }
+        let lookingHints = ["看", "摄像头", "截屏", "画面", "视觉", "屏幕", "camera", "vision"]
+        if activity == .looking || lookingHints.contains(where: { lower.contains($0) }) {
+            return .looking
+        }
+        let actingHints = ["操控", "打开", "播放", "点击", "执行", "设备", "灯光", "窗口", "搜索", "发送", "mac"]
+        if activity == .acting || actingHints.contains(where: { lower.contains($0) }) {
+            return .acting
+        }
+        return .thinking
+    }
+
+    static func resolve(
+        isListening: Bool,
+        isSpeaking: Bool,
+        isBusy: Bool,
+        isDesktopAgentActive: Bool = false,
+        isRealtimePhoneActive: Bool = false,
+        activeStage: String? = nil,
+        activeActivity: JarvisActivity? = nil,
+        hasPendingConfirmation: Bool = false,
+        hasServiceIssue: Bool = false,
+        isOnline: Bool = true
+    ) -> MacNebulaOrbState {
+        if hasPendingConfirmation {
+            return .warning(.pendingConfirmation)
+        }
+        if isDesktopAgentActive {
+            return .working(kind: .acting)
+        }
+        if isListening {
+            return .listening
+        }
+        if isSpeaking {
+            return .speaking
+        }
+        let cleanStage = activeStage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isBusy || !cleanStage.isEmpty {
+            let kind = classifyWork(
+                stage: cleanStage,
+                activity: activeActivity,
+                isDesktopAgentActive: isDesktopAgentActive
+            )
+            return .working(kind: kind)
+        }
+        if isRealtimePhoneActive {
+            return .listening
+        }
+        if hasServiceIssue || !isOnline {
+            return .warning(.offlineOrIssue)
+        }
+        return .idle
+    }
+}
+
 /// Governs orb animation activity so accessibility Reduce Motion and hidden/expanded states burn zero idle cycles.
 struct MiniDockMotionPolicy: Equatable, Sendable {
     let runAmbientIdleAnimations: Bool
     let runActiveTimeline: Bool
+    let nebulaTimelinePaused: Bool
+    let nebulaMinimumInterval: TimeInterval
+
+    init(
+        runAmbientIdleAnimations: Bool,
+        runActiveTimeline: Bool,
+        nebulaTimelinePaused: Bool = true,
+        nebulaMinimumInterval: TimeInterval = 1.0
+    ) {
+        self.runAmbientIdleAnimations = runAmbientIdleAnimations
+        self.runActiveTimeline = runActiveTimeline
+        self.nebulaTimelinePaused = nebulaTimelinePaused
+        self.nebulaMinimumInterval = nebulaMinimumInterval
+    }
 
     static func resolve(
         state: MiniDockVisualState,
@@ -252,14 +371,27 @@ struct MiniDockMotionPolicy: Equatable, Sendable {
         reduceMotion: Bool
     ) -> MiniDockMotionPolicy {
         guard isOrbVisible, !reduceMotion else {
-            return MiniDockMotionPolicy(runAmbientIdleAnimations: false, runActiveTimeline: false)
+            return MiniDockMotionPolicy(
+                runAmbientIdleAnimations: false,
+                runActiveTimeline: false,
+                nebulaTimelinePaused: true,
+                nebulaMinimumInterval: 1.0
+            )
         }
         if state.showsAnimatedMotion {
-            return MiniDockMotionPolicy(runAmbientIdleAnimations: false, runActiveTimeline: true)
+            return MiniDockMotionPolicy(
+                runAmbientIdleAnimations: false,
+                runActiveTimeline: true,
+                nebulaTimelinePaused: false,
+                nebulaMinimumInterval: 1.0 / 36.0
+            )
         }
+        // Low-power 12 fps cosmic breathing drift in standby / soft amber pulse in warning.
         return MiniDockMotionPolicy(
             runAmbientIdleAnimations: state.showsAmbientIdleMotion,
-            runActiveTimeline: false
+            runActiveTimeline: false,
+            nebulaTimelinePaused: false,
+            nebulaMinimumInterval: 1.0 / 12.0
         )
     }
 }
@@ -349,6 +481,7 @@ struct PaletteNotice: Identifiable, Equatable {
     @Published var draftText = ""
     @Published var notice: PaletteNotice?
     @Published private(set) var isSpeaking = false
+    @Published private(set) var desktopAgentHUD = DesktopAgentHUDState()
     @Published var isExpanded = false
     @Published var isOrbVisible = true
     @Published var orbPresentationVisible = true
@@ -367,6 +500,15 @@ struct PaletteNotice: Identifiable, Equatable {
 
     var liveEnabled: Bool { controller.pairing != nil }
 
+    var canStopActiveTask: Bool {
+        controller.busy
+            || isSpeaking
+            || controller.talk.speaking
+            || controller.macSpeech.isSpeaking
+            || desktopAgentHUD.isRunning
+            || controller.activeDesktopCancelToken != nil
+    }
+
     init(_ controller: Controller, defaults: UserDefaults? = nil) {
         self.controller = controller
         let store = defaults ?? controller.defaultsStore
@@ -383,9 +525,18 @@ struct PaletteNotice: Identifiable, Equatable {
         speech.onSpeakingChanged = { [weak self] speaking in
             self?.isSpeaking = speaking
         }
+        overlay.onHUDStateChanged = { [weak self] next in
+            self?.desktopAgentHUD = next
+        }
+        overlay.onEscapeTakeoverRequested = { [weak self] in
+            self?.handleDesktopAgentTakeover()
+        }
         controller.onFeedback = { [weak self] in self?.receive($0) }
         controller.onClick = { [weak self] point in
             self?.overlay.showClickRipple(at: point)
+        }
+        controller.onDesktopAgentVisualEvent = { [weak self] event in
+            self?.overlay.handleDesktopAgentVisualEvent(event)
         }
     }
 
@@ -397,10 +548,22 @@ struct PaletteNotice: Identifiable, Equatable {
         Task { await controller.steer(text) }
     }
 
+    func handleDesktopAgentTakeover() {
+        speech.stop()
+        controller.macSpeech.stop()
+        controller.cancelActiveDesktopAgent()
+    }
+
     func stopCurrentTask() {
         speech.stop()
-        overlay.hideAll()
-        controller.interrupt()
+        controller.macSpeech.stop()
+        if desktopAgentHUD.isRunning || controller.activeDesktopCancelToken != nil {
+            _ = overlay.triggerEscapeTakeover(notifyCallback: false)
+            controller.cancelActiveDesktopAgent()
+        } else {
+            overlay.hideAll()
+            controller.interrupt()
+        }
     }
 
     func toggleTTS() {
@@ -607,12 +770,25 @@ final class PalettePanel: NSPanel {
         hotkeys.onToggleFloatingBar = { [weak self] in self?.toggle() }
         hotkeys.onEscapePressed = { [weak self] double in
             guard let self else { return }
+            if self.vm.desktopAgentHUD.isRunning || self.vm.controller.activeDesktopCancelToken != nil {
+                if self.transitionState.isExpanded {
+                    self.collapseInput()
+                }
+                if !self.vm.overlay.triggerEscapeTakeover(notifyCallback: true) {
+                    self.vm.handleDesktopAgentTakeover()
+                }
+                return
+            }
+            if self.vm.controller.desktopCanvas.isVisible && self.vm.controller.desktopCanvas.state.displayMode == .transparentOverlay {
+                self.vm.controller.closeDesktopCanvas()
+                return
+            }
             if self.transitionState.isExpanded {
                 self.collapseInput()
                 if double || self.vm.controller.busy { self.vm.stopCurrentTask() }
                 return
             }
-            if double || self.vm.controller.busy || self.vm.controller.pending != nil || self.vm.isSpeaking || self.vm.controller.talk.speaking {
+            if double || self.vm.canStopActiveTask || self.vm.controller.pending != nil {
                 self.vm.stopCurrentTask()
             } else {
                 self.vm.overlay.hideAll()
@@ -1001,7 +1177,15 @@ final class PalettePanel: NSPanel {
             openSettings: { [weak self] in self?.vm.controller.openSettings() },
             switchPolicy: { [weak self] policy in self?.switchDataPolicyFromDock(policy) },
             resetPosition: { [weak self] in self?.resetDockOrigin() },
-            unpin: { [weak self] in self?.setPinned(false) }
+            unpin: { [weak self] in self?.setPinned(false) },
+            onStop: { [weak self] in self?.vm.stopCurrentTask() },
+            openCanvas: { [weak self] mode in
+                guard let self else { return }
+                if let mode {
+                    self.vm.controller.desktopCanvas.setDisplayMode(mode, persist: false)
+                }
+                self.vm.controller.desktopCanvas.openBlankSketchpad()
+            }
         )
         let pillHost = NSHostingView(rootView: dockView)
         pillHost.frame = NSRect(origin: .zero, size: dockRect.size)
@@ -1049,6 +1233,12 @@ private struct QuickCommandBarView: View {
 
     private var status: (label: String, color: Color, busy: Bool) {
         if vm.controller.pending != nil { return ("待确认", .orange, true) }
+        if vm.desktopAgentHUD.isRunning || vm.controller.activeDesktopCancelToken != nil {
+            return ("操控中", .cyan, true)
+        }
+        if vm.isSpeaking || vm.controller.talk.speaking || vm.controller.macSpeech.isSpeaking {
+            return ("播报中", .orange, true)
+        }
         if vm.controller.realtimePhoneTurn { return ("实时语音", .cyan, true) }
         if vm.controller.busy { return ("执行中", .blue, true) }
         return vm.liveEnabled ? ("在线", .green, false) : ("本机", .secondary, false)
@@ -1171,9 +1361,11 @@ private struct QuickCommandBarView: View {
     }
 }
 
-/// Compact icon-only smart floating orb (36x36 pt core inside a 68x68 pt pure-transparent canvas).
-/// Pure vector gradients with zero `.ultraThinMaterial` or unclipped blur/shadow so the NSPanel never shows a faint square dark border.
-/// Uses GPU CoreAnimation for ultra-low-power standby motion and pauses all animations when hidden or when Reduce Motion is enabled.
+/// Compact floating Living Nebula AI Orb (36x36 pt core inside a 68x68 pt pure-transparent canvas).
+/// Pure native SwiftUI `TimelineView` + `Canvas` sharing the same 5-state volumetric cosmic nebula language as iPhone:
+/// - Zero `.ultraThinMaterial` or unclipped window shadow so the 68x68 NSPanel never shows a faint square border;
+/// - Strictly bounded radial extents (<= 26.5 pt inside 34 pt half-canvas) guaranteeing 100% transparent outer edge pixels;
+/// - Low-power standby cadence (12 fps) and silky active vortex cadence (36 fps), pausing completely when hidden or Reduce Motion is enabled.
 struct MiniDockOrbView: View {
     @ObservedObject var vm: QuickPaletteModel
     var currentOrigin: () -> CGPoint
@@ -1185,28 +1377,50 @@ struct MiniDockOrbView: View {
     var switchPolicy: (DataPolicy) -> Void
     var resetPosition: () -> Void
     var unpin: () -> Void
+    var onStop: (() -> Void)? = nil
+    var openCanvas: ((MacCanvasDisplayMode?) -> Void)? = nil
+    var stateOverride: MacNebulaOrbState? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
     @State private var pressing = false
-    @State private var ambientRunning = false
-    @State private var idleOrbitDegrees: Double = 0
-    @State private var idleBreathPhase: Double = 0
     @State private var dragStartMouse: CGPoint?
     @State private var dragStartOrigin: CGPoint?
     @State private var didDrag = false
 
     private var visualState: MiniDockVisualState {
-        let lastActivity = vm.controller.history.turns.last?.activity
-        let executingTool = vm.controller.busy && (lastActivity == .acting || lastActivity == .looking)
+        let lastTurn = vm.controller.history.turns.last
+        let lastActivity = lastTurn?.activity
+        let hasActiveStage = !(lastTurn?.stage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let desktopActive = vm.desktopAgentHUD.isRunning || vm.controller.activeDesktopCancelToken != nil
+        let executingTool = desktopActive || ((vm.controller.busy || hasActiveStage) && (lastActivity == .acting || lastActivity == .looking))
         return MiniDockVisualState.resolve(
-            isListening: vm.controller.microphone.recording || vm.controller.talk.listening || vm.controller.realtimePhoneTurn,
-            isThinking: vm.controller.busy,
-            isSpeaking: vm.isSpeaking || vm.controller.talk.speaking,
+            isListening: vm.controller.microphone.recording || vm.controller.talk.listening,
+            isThinking: vm.controller.busy || hasActiveStage,
+            isSpeaking: vm.isSpeaking || vm.controller.talk.speaking || vm.controller.macSpeech.isSpeaking,
             hasPendingConfirmation: vm.controller.pending != nil,
             hasServiceIssue: vm.controller.servicesSnapshot?.hasIssue == true,
             isOnline: vm.liveEnabled || vm.controller.compatibleBrain != nil || vm.controller.brain != nil,
-            isExecutingTool: executingTool
+            isExecutingTool: executingTool,
+            isDesktopAgentActive: desktopActive
+        )
+    }
+
+    private var nebulaState: MacNebulaOrbState {
+        if let stateOverride { return stateOverride }
+        let lastTurn = vm.controller.history.turns.last
+        let desktopActive = vm.desktopAgentHUD.isRunning || vm.controller.activeDesktopCancelToken != nil
+        return MacNebulaOrbState.resolve(
+            isListening: vm.controller.microphone.recording || vm.controller.talk.listening,
+            isSpeaking: vm.isSpeaking || vm.controller.talk.speaking || vm.controller.macSpeech.isSpeaking,
+            isBusy: vm.controller.busy,
+            isDesktopAgentActive: desktopActive,
+            isRealtimePhoneActive: vm.controller.realtimePhoneTurn,
+            activeStage: lastTurn?.stage,
+            activeActivity: lastTurn?.activity,
+            hasPendingConfirmation: vm.controller.pending != nil,
+            hasServiceIssue: vm.controller.servicesSnapshot?.hasIssue == true,
+            isOnline: vm.liveEnabled || vm.controller.compatibleBrain != nil || vm.controller.brain != nil
         )
     }
 
@@ -1219,165 +1433,79 @@ struct MiniDockOrbView: View {
     }
 
     var body: some View {
-        let state = visualState
-        let accent = state.accentColor
-        let diameter = MiniDockVisualState.iconDiameter
+        let state = nebulaState
         let policy = motionPolicy
         let presented = vm.orbPresentationVisible
+        let listeningBoost: CGFloat = (state == .listening) ? 1.05 : 1.0
         let interactiveScale: CGFloat = {
             if !presented { return reduceMotion ? 1.0 : 0.72 }
-            if pressing { return 0.94 }
-            return hovering ? 1.07 : 1.0
+            if pressing { return 0.93 * listeningBoost }
+            return (hovering ? 1.06 : 1.0) * listeningBoost
         }()
+        let canStop = vm.canStopActiveTask
 
         ZStack {
-            TimelineView(.animation(minimumInterval: 1 / 24, paused: !policy.runActiveTimeline)) { frame in
-                let t = policy.runActiveTimeline ? frame.date.timeIntervalSinceReferenceDate : 0.0
-                ZStack {
-                    // 1. Bounded soft circular drop shadow (hits exact alpha 0 at r = 24 pt inside 34 pt half-canvas)
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                stops: [
-                                    .init(color: Color.black.opacity(hovering ? 0.34 : 0.24), location: 0.0),
-                                    .init(color: Color.black.opacity(hovering ? 0.14 : 0.08), location: 0.66),
-                                    .init(color: .clear, location: 1.0)
-                                ],
-                                center: .center,
-                                startRadius: diameter * 0.34,
-                                endRadius: 24
-                            )
-                        )
-                        .frame(width: 48, height: 48)
-                        .offset(y: 1.5)
+            TimelineView(.animation(minimumInterval: policy.nebulaMinimumInterval, paused: policy.nebulaTimelinePaused)) { frame in
+                let t = policy.nebulaTimelinePaused ? 0.0 : frame.date.timeIntervalSinceReferenceDate
+                Canvas(rendersAsynchronously: false) { context, size in
+                    Self.renderLivingNebula(
+                        context: &context,
+                        size: size,
+                        state: state,
+                        time: t,
+                        hovering: hovering,
+                        pressing: pressing
+                    )
+                }
+            }
+            .frame(width: MiniDockVisualState.panelSize.width, height: MiniDockVisualState.panelSize.height)
+            .scaleEffect(interactiveScale)
+            .opacity(presented ? (hovering || state != .idle ? 0.99 : 0.95) : 0.0)
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.74),
+                value: hovering
+            )
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.16, dampingFraction: 0.80),
+                value: pressing
+            )
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.80),
+                value: presented
+            )
 
-                    // 2. Bounded ambient sci-fi aura & state pulse rings (strictly <= 58 pt inside 68 pt canvas)
-                    outerEnergyLayer(state: state, accent: accent, diameter: diameter, time: t, policy: policy)
-
-                    // 3. Pure vector dark-glass sci-fi orb core (36x36 pt; zero .ultraThinMaterial backdrop box)
+            // Compact hover stop button when Jarvis is actively controlling the Mac or speaking
+            if presented && hovering && canStop {
+                Button {
+                    if let onStop {
+                        onStop()
+                    } else {
+                        vm.stopCurrentTask()
+                    }
+                } label: {
                     ZStack {
                         Circle()
-                            .fill(
-                                RadialGradient(
-                                    colors: [
-                                        Color(red: 0.15, green: 0.20, blue: 0.30).opacity(0.94),
-                                        Color(red: 0.07, green: 0.10, blue: 0.17).opacity(0.96),
-                                        Color(red: 0.03, green: 0.05, blue: 0.10).opacity(0.98)
-                                    ],
-                                    center: UnitPoint(x: 0.34, y: 0.28),
-                                    startRadius: 2,
-                                    endRadius: diameter * 0.64
-                                )
+                            .fill(Color(red: 0.92, green: 0.24, blue: 0.24))
+                            .frame(width: 16, height: 16)
+                            .overlay(
+                                Circle()
+                                    .stroke(Color.black.opacity(0.65), lineWidth: 1.0)
                             )
-
-                        // Inner color-temperature core radiance
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    colors: [
-                                        accent.opacity(hovering ? 0.28 : (state == .ready ? 0.14 + 0.06 * idleBreathPhase : 0.24)),
-                                        accent.opacity(0.03),
-                                        .clear
-                                    ],
-                                    center: .center,
-                                    startRadius: 1,
-                                    endRadius: diameter * 0.48
-                                )
-                            )
-
-                        // Specular glass edge highlight & color-temperature bezel
-                        Circle()
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(hovering ? 0.58 : 0.36),
-                                        accent.opacity(hovering ? 0.76 : 0.44),
-                                        Color.white.opacity(0.10)
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: hovering ? 1.15 : 0.9
-                            )
-
-                        // Fine inner precision ring
-                        Circle()
-                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
-                            .padding(2.6)
-
-                        // Active state orbital sweeps inside the orb bezel
-                        if state == .thinking {
-                            Circle()
-                                .trim(from: 0.04, to: 0.44)
-                                .stroke(
-                                    AngularGradient(
-                                        colors: [.clear, accent.opacity(0.95), Color.white.opacity(0.88)],
-                                        center: .center
-                                    ),
-                                    style: StrokeStyle(lineWidth: 1.7, lineCap: .round)
-                                )
-                                .padding(2.2)
-                                .rotationEffect(.radians(t * 3.0))
-                        } else if state == .acting {
-                            Circle()
-                                .trim(from: 0.05, to: 0.36)
-                                .stroke(
-                                    AngularGradient(
-                                        colors: [.clear, accent.opacity(0.95), Color(red: 0.36, green: 0.92, blue: 1.0)],
-                                        center: .center
-                                    ),
-                                    style: StrokeStyle(lineWidth: 1.7, lineCap: .round)
-                                )
-                                .padding(2.0)
-                                .rotationEffect(.radians(t * 3.6))
-                            Circle()
-                                .trim(from: 0.55, to: 0.78)
-                                .stroke(
-                                    Color.white.opacity(0.72),
-                                    style: StrokeStyle(lineWidth: 1.1, lineCap: .round)
-                                )
-                                .padding(4.4)
-                                .rotationEffect(.radians(-t * 2.4))
-                        }
-
-                        // Central AI harmonic glyph (pure vector icon, zero text)
-                        glyphView(state: state, accent: accent, time: t)
-                    }
-                    .frame(width: diameter, height: diameter)
-
-                    // Subtle corner indicator badge only for pending confirmation / service issue
-                    if case .attention(let reason) = state {
-                        Circle()
-                            .fill(reason == .pendingConfirmation ? Color.orange : Color(red: 0.95, green: 0.36, blue: 0.32))
-                            .frame(width: 7.5, height: 7.5)
-                            .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1.1))
-                            .offset(x: diameter * 0.34, y: -diameter * 0.34)
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .foregroundStyle(.white)
                     }
                 }
-                .scaleEffect(interactiveScale)
-                .opacity(presented ? (hovering || state != .ready ? 0.99 : 0.92) : 0.0)
-                .animation(
-                    reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.72),
-                    value: hovering
-                )
-                .animation(
-                    reduceMotion ? nil : .spring(response: 0.16, dampingFraction: 0.80),
-                    value: pressing
-                )
-                .animation(
-                    reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.80),
-                    value: presented
-                )
+                .buttonStyle(.plain)
+                .offset(x: 13, y: 13)
+                .help("停止当前任务（Esc）")
+                .accessibilityLabel("停止当前任务")
             }
         }
         .frame(width: MiniDockVisualState.panelSize.width, height: MiniDockVisualState.panelSize.height)
         .contentShape(Circle().inset(by: max(4, MiniDockVisualState.haloPadding - 4)))
         .onHover { hovering = $0 }
-        .onAppear { syncAmbientAnimations(active: policy.runAmbientIdleAnimations) }
-        .onChange(of: policy.runAmbientIdleAnimations) { _, active in
-            syncAmbientAnimations(active: active)
-        }
-        .help(state.tooltip)
+        .help("\(state.statusTitle)\n点击展开 · 右键菜单 · 拖拽停靠\(canStop ? " · 悬停右下角一键停止" : "")")
         .accessibilityLabel(state.statusTitle)
         .accessibilityHint("点击展开快捷指令，右键打开菜单，拖拽可停靠屏幕边缘")
         .gesture(
@@ -1415,7 +1543,21 @@ struct MiniDockOrbView: View {
                 }
         )
         .contextMenu {
+            if canStop {
+                Button("停止当前任务    Esc", role: .destructive) {
+                    if let onStop {
+                        onStop()
+                    } else {
+                        vm.stopCurrentTask()
+                    }
+                }
+                Divider()
+            }
             Button("展开对话指令    ⌥ 空格", action: expand)
+            if let openCanvas {
+                Button("打开悬浮涂鸦画板") { openCanvas(nil) }
+                Button("全局透明屏幕批注") { openCanvas(.transparentOverlay) }
+            }
             Button("打开主控制台", action: openConsole)
             Button("打开设置", action: openSettings)
             Divider()
@@ -1442,209 +1584,360 @@ struct MiniDockOrbView: View {
         }
     }
 
-    @ViewBuilder
-    private func outerEnergyLayer(
-        state: MiniDockVisualState,
-        accent: Color,
-        diameter: CGFloat,
-        time t: TimeInterval,
-        policy: MiniDockMotionPolicy
-    ) -> some View {
+    // MARK: - Unified 5-State Cosmic Nebula Palette & Bounded 68x68 Canvas Renderer
+
+    private struct NebulaTheme {
+        let primary: Color
+        let secondary: Color
+        let accent: Color
+        let core: Color
+        let baseDark: Color
+        let swirlSpeed: Double
+        let driftAmp: Double
+        let glowStrength: Double
+        let showRipples: Bool
+        let showStardust: Bool
+        let showWarningDot: Bool
+        let warningDotColor: Color
+    }
+
+    private static func theme(for state: MacNebulaOrbState) -> NebulaTheme {
         switch state {
-        case .ready:
-            // Restrained low-power breathing halo + slow-rotating translucent sci-fi energy arc
-            let haloOpacity = hovering ? 0.28 : (policy.runAmbientIdleAnimations ? 0.11 + 0.09 * idleBreathPhase : 0.14)
-            let haloScale = hovering ? 1.04 : (policy.runAmbientIdleAnimations ? 0.96 + 0.06 * idleBreathPhase : 1.0)
-            Circle()
-                .fill(
-                    RadialGradient(
-                        stops: [
-                            .init(color: accent.opacity(haloOpacity), location: 0.0),
-                            .init(color: accent.opacity(haloOpacity * 0.35), location: 0.62),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        center: .center,
-                        startRadius: diameter * 0.44,
-                        endRadius: 27
-                    )
-                )
-                .frame(width: 54, height: 54)
-                .scaleEffect(haloScale)
-
-            ZStack {
-                Circle()
-                    .trim(from: 0.02, to: 0.26)
-                    .stroke(
-                        AngularGradient(
-                            colors: [.clear, accent.opacity(hovering ? 0.66 : 0.42), Color.white.opacity(hovering ? 0.48 : 0.26), .clear],
-                            center: .center
-                        ),
-                        style: StrokeStyle(lineWidth: 1.15, lineCap: .round)
-                    )
-                Circle()
-                    .trim(from: 0.52, to: 0.64)
-                    .stroke(
-                        accent.opacity(hovering ? 0.40 : 0.22),
-                        style: StrokeStyle(lineWidth: 0.95, lineCap: .round)
-                    )
-            }
-            .frame(width: diameter + 6, height: diameter + 6)
-            .rotationEffect(.degrees(policy.runAmbientIdleAnimations ? idleOrbitDegrees : 28))
-            .id(ambientRunning)
-
+        case .idle:
+            return NebulaTheme(
+                primary: Color(red: 0.14, green: 0.66, blue: 0.90),
+                secondary: Color(red: 0.12, green: 0.34, blue: 0.72),
+                accent: Color(red: 0.30, green: 0.92, blue: 0.92),
+                core: Color(red: 0.74, green: 0.97, blue: 1.0),
+                baseDark: Color(red: 0.04, green: 0.10, blue: 0.20),
+                swirlSpeed: 0.48,
+                driftAmp: 0.11,
+                glowStrength: 0.74,
+                showRipples: false,
+                showStardust: true,
+                showWarningDot: false,
+                warningDotColor: .clear
+            )
         case .listening:
-            let p1 = t.truncatingRemainder(dividingBy: 1.45) / 1.45
-            let p2 = (t + 0.72).truncatingRemainder(dividingBy: 1.45) / 1.45
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [accent.opacity(0.24), accent.opacity(0.06), .clear],
-                        center: .center,
-                        startRadius: diameter * 0.45,
-                        endRadius: 27
-                    )
+            return NebulaTheme(
+                primary: Color(red: 0.16, green: 0.95, blue: 0.78),
+                secondary: Color(red: 0.14, green: 0.76, blue: 0.98),
+                accent: Color(red: 0.56, green: 1.0, blue: 0.92),
+                core: Color.white,
+                baseDark: Color(red: 0.03, green: 0.14, blue: 0.18),
+                swirlSpeed: 1.45,
+                driftAmp: 0.14,
+                glowStrength: 0.95,
+                showRipples: true,
+                showStardust: true,
+                showWarningDot: false,
+                warningDotColor: .clear
+            )
+        case .working(let kind):
+            switch kind {
+            case .thinking:
+                return NebulaTheme(
+                    primary: Color(red: 0.48, green: 0.38, blue: 1.0),
+                    secondary: Color(red: 0.18, green: 0.78, blue: 0.98),
+                    accent: Color(red: 0.74, green: 0.46, blue: 1.0),
+                    core: Color(red: 0.86, green: 0.94, blue: 1.0),
+                    baseDark: Color(red: 0.08, green: 0.07, blue: 0.22),
+                    swirlSpeed: 2.15,
+                    driftAmp: 0.16,
+                    glowStrength: 0.94,
+                    showRipples: false,
+                    showStardust: true,
+                    showWarningDot: false,
+                    warningDotColor: .clear
                 )
-                .frame(width: 54, height: 54)
-            Circle()
-                .stroke(accent.opacity((1 - p1) * 0.56), lineWidth: 1.4)
-                .frame(width: diameter + 2 + p1 * 18, height: diameter + 2 + p1 * 18)
-            Circle()
-                .stroke(accent.opacity((1 - p2) * 0.38), lineWidth: 1.0)
-                .frame(width: diameter + 2 + p2 * 18, height: diameter + 2 + p2 * 18)
-
-        case .thinking, .acting:
-            let pulse = 0.5 + 0.5 * sin(t * (state == .acting ? 4.4 : 3.2))
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [accent.opacity(0.18 + 0.12 * pulse), accent.opacity(0.05), .clear],
-                        center: .center,
-                        startRadius: diameter * 0.45,
-                        endRadius: 27
-                    )
+            case .looking:
+                return NebulaTheme(
+                    primary: Color(red: 0.10, green: 0.86, blue: 0.94),
+                    secondary: Color(red: 0.26, green: 0.88, blue: 0.68),
+                    accent: Color(red: 0.46, green: 0.48, blue: 1.0),
+                    core: Color(red: 0.86, green: 1.0, blue: 0.98),
+                    baseDark: Color(red: 0.04, green: 0.14, blue: 0.20),
+                    swirlSpeed: 2.25,
+                    driftAmp: 0.16,
+                    glowStrength: 0.94,
+                    showRipples: true,
+                    showStardust: true,
+                    showWarningDot: false,
+                    warningDotColor: .clear
                 )
-                .frame(width: 54, height: 54)
-            Circle()
-                .trim(from: 0.0, to: state == .acting ? 0.34 : 0.24)
-                .stroke(
-                    accent.opacity(0.55),
-                    style: StrokeStyle(lineWidth: 1.15, lineCap: .round)
+            case .acting:
+                return NebulaTheme(
+                    primary: Color(red: 0.56, green: 0.36, blue: 1.0),
+                    secondary: Color(red: 0.18, green: 0.90, blue: 0.92),
+                    accent: Color(red: 0.34, green: 0.66, blue: 1.0),
+                    core: Color(red: 0.90, green: 0.98, blue: 1.0),
+                    baseDark: Color(red: 0.08, green: 0.08, blue: 0.24),
+                    swirlSpeed: 2.65,
+                    driftAmp: 0.18,
+                    glowStrength: 0.98,
+                    showRipples: false,
+                    showStardust: true,
+                    showWarningDot: false,
+                    warningDotColor: .clear
                 )
-                .frame(width: diameter + 7, height: diameter + 7)
-                .rotationEffect(.radians(t * (state == .acting ? -2.2 : 1.7)))
-
+            case .drawing:
+                return NebulaTheme(
+                    primary: Color(red: 0.92, green: 0.36, blue: 0.80),
+                    secondary: Color(red: 0.46, green: 0.42, blue: 1.0),
+                    accent: Color(red: 0.28, green: 0.88, blue: 0.98),
+                    core: Color(red: 1.0, green: 0.95, blue: 0.88),
+                    baseDark: Color(red: 0.14, green: 0.06, blue: 0.20),
+                    swirlSpeed: 2.40,
+                    driftAmp: 0.18,
+                    glowStrength: 0.96,
+                    showRipples: false,
+                    showStardust: true,
+                    showWarningDot: false,
+                    warningDotColor: .clear
+                )
+            }
         case .speaking:
-            let wave = 0.5 + 0.5 * sin(t * 5.2)
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [accent.opacity(0.18 + 0.14 * wave), accent.opacity(0.05), .clear],
-                        center: .center,
-                        startRadius: diameter * 0.45,
-                        endRadius: 27
-                    )
-                )
-                .frame(width: 54, height: 54)
-            Circle()
-                .stroke(accent.opacity(0.28 + 0.24 * wave), lineWidth: 1.2)
-                .frame(width: diameter + 5 + wave * 6, height: diameter + 5 + wave * 6)
-
-        case .attention:
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [accent.opacity(hovering ? 0.26 : 0.18), accent.opacity(0.04), .clear],
-                        center: .center,
-                        startRadius: diameter * 0.45,
-                        endRadius: 26
-                    )
-                )
-                .frame(width: 52, height: 52)
+            return NebulaTheme(
+                primary: Color(red: 1.0, green: 0.78, blue: 0.36),
+                secondary: Color(red: 0.36, green: 0.86, blue: 0.98),
+                accent: Color(red: 1.0, green: 0.62, blue: 0.30),
+                core: Color(red: 1.0, green: 0.97, blue: 0.88),
+                baseDark: Color(red: 0.16, green: 0.12, blue: 0.08),
+                swirlSpeed: 1.65,
+                driftAmp: 0.15,
+                glowStrength: 0.94,
+                showRipples: true,
+                showStardust: true,
+                showWarningDot: false,
+                warningDotColor: .clear
+            )
+        case .warning(let reason):
+            let dot = reason == .pendingConfirmation
+                ? Color(red: 0.98, green: 0.72, blue: 0.24)
+                : Color(red: 0.95, green: 0.42, blue: 0.34)
+            return NebulaTheme(
+                primary: Color(red: 0.92, green: 0.60, blue: 0.22),
+                secondary: Color(red: 0.46, green: 0.34, blue: 0.24),
+                accent: Color(red: 0.98, green: 0.78, blue: 0.36),
+                core: Color(red: 1.0, green: 0.90, blue: 0.72),
+                baseDark: Color(red: 0.15, green: 0.10, blue: 0.06),
+                swirlSpeed: 0.42,
+                driftAmp: 0.07,
+                glowStrength: 0.68,
+                showRipples: false,
+                showStardust: false,
+                showWarningDot: true,
+                warningDotColor: dot
+            )
         }
     }
 
-    private func syncAmbientAnimations(active: Bool) {
-        if active {
-            guard !ambientRunning else { return }
-            ambientRunning = true
-            idleOrbitDegrees = 0
-            idleBreathPhase = 0
-            withAnimation(.linear(duration: 14).repeatForever(autoreverses: false)) {
-                idleOrbitDegrees = 360
+    /// Renders the Living Nebula Orb strictly inside a safe circular envelope (max radius <= 26.5 pt on a 68x68 canvas)
+    /// so all 4 outer borders remain 100% transparent (`alpha == 0`) with zero square box clipping.
+    static func renderLivingNebula(
+        context: inout GraphicsContext,
+        size: CGSize,
+        state: MacNebulaOrbState,
+        time t: Double,
+        hovering: Bool,
+        pressing: Bool
+    ) {
+        let th = theme(for: state)
+        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        let maxSafeR = min(size.width, size.height) * 0.5 - 7.5 // 26.5 pt on 68x68 -> >= 7.5 pt pure alpha=0 border
+        let baseR: CGFloat = min(14.5, maxSafeR * 0.56)
+        let phase = t * th.swirlSpeed
+        let breath = 1.0 + 0.055 * sin(t * (th.swirlSpeed * 0.85 + 0.75))
+        let energy: Double = {
+            switch state {
+            case .listening: return 0.52 + 0.16 * sin(t * 3.8)
+            case .speaking: return 0.48 + 0.20 * sin(t * 4.6)
+            case .working: return 0.62 + 0.18 * sin(t * 2.8)
+            case .idle: return hovering ? 0.24 : 0.12
+            case .warning: return 0.14 + 0.10 * (0.5 + 0.5 * sin(t * 2.2))
             }
-            withAnimation(.easeInOut(duration: 3.4).repeatForever(autoreverses: true)) {
-                idleBreathPhase = 1
-            }
-        } else {
-            guard ambientRunning || idleOrbitDegrees != 0 || idleBreathPhase != 0 else { return }
-            ambientRunning = false
-            var tx = Transaction(animation: nil)
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                idleOrbitDegrees = 0
-                idleBreathPhase = 0
+        }()
+
+        // 1. Bounded soft cosmic outer halo (hits exact alpha 0 at <= 25 pt)
+        let haloR = min(maxSafeR - 1.5, baseR * CGFloat(1.52 + 0.12 * energy) * CGFloat(breath))
+        let haloRect = CGRect(x: center.x - haloR, y: center.y - haloR, width: haloR * 2, height: haloR * 2)
+        context.fill(
+            Path(ellipseIn: haloRect),
+            with: .radialGradient(
+                Gradient(stops: [
+                    .init(color: th.primary.opacity(0.32 * th.glowStrength), location: 0.0),
+                    .init(color: th.secondary.opacity(0.16 * th.glowStrength), location: 0.55),
+                    .init(color: .clear, location: 1.0)
+                ]),
+                center: center,
+                startRadius: baseR * 0.2,
+                endRadius: haloR
+            )
+        )
+
+        // 2. Deep-space translucent orb core disc (ensures rich contrast on light/dark macOS wallpapers & centerAlpha > 0.90)
+        let baseDiscR = baseR * CGFloat(1.12 * breath)
+        let baseDiscRect = CGRect(
+            x: center.x - baseDiscR,
+            y: center.y - baseDiscR,
+            width: baseDiscR * 2,
+            height: baseDiscR * 2
+        )
+        context.fill(
+            Path(ellipseIn: baseDiscRect),
+            with: .radialGradient(
+                Gradient(stops: [
+                    .init(color: th.baseDark.opacity(0.95), location: 0.0),
+                    .init(color: th.baseDark.opacity(0.84), location: 0.62),
+                    .init(color: th.secondary.opacity(0.32), location: 0.84),
+                    .init(color: .clear, location: 1.0)
+                ]),
+                center: center,
+                startRadius: 0,
+                endRadius: baseDiscR
+            )
+        )
+
+        // 3. Acoustic expanding wave ripples (Listening / Speaking / Looking), strictly clamped <= maxSafeR
+        if th.showRipples {
+            let rippleCount = 2
+            for idx in 0..<rippleCount {
+                let progress = (t * (0.65 + energy * 0.32) + Double(idx) / Double(rippleCount))
+                    .truncatingRemainder(dividingBy: 1.0)
+                let radius = min(maxSafeR, baseR * CGFloat(0.95 + progress * 0.78))
+                let alpha = (1.0 - progress) * (1.0 - progress) * (0.42 + energy * 0.30)
+                let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+                context.stroke(
+                    Path(ellipseIn: rect),
+                    with: .color(th.accent.opacity(alpha)),
+                    lineWidth: 1.1 + (1.0 - progress) * 0.8
+                )
             }
         }
-    }
 
-    @ViewBuilder
-    private func glyphView(state: MiniDockVisualState, accent: Color, time t: TimeInterval) -> some View {
-        switch state {
-        case .ready:
-            HStack(spacing: 2.6) {
-                Capsule().fill(accent.opacity(0.90)).frame(width: 2.3, height: 7.5)
-                Capsule().fill(Color.white.opacity(0.96)).frame(width: 2.5, height: 13.5)
-                Capsule().fill(accent.opacity(0.90)).frame(width: 2.3, height: 7.5)
+        // 4. Additive volumetric nebula lobes, swirling fluid ribbons, luminous core, and micro-stardust
+        context.drawLayer { layer in
+            layer.blendMode = .plusLighter
+
+            let lobeColors: [Color] = [th.primary, th.secondary, th.accent, th.primary, th.accent, th.secondary, th.core]
+            let lobeCount = lobeColors.count
+            for i in 0..<lobeCount {
+                let fi = Double(i)
+                let dir: Double = i.isMultiple(of: 2) ? 0.90 : -0.72
+                let angle = phase * dir + fi * (2.0 * .pi / Double(lobeCount))
+                let orbit = min(maxSafeR * 0.18, baseR * CGFloat(th.driftAmp + 0.11 * sin(phase * 0.65 + fi * 1.7) + 0.05 * energy))
+                let cx = center.x + CGFloat(cos(angle)) * orbit
+                let cy = center.y + CGFloat(sin(angle * 1.15 + fi * 0.5)) * orbit * 0.92
+                let stretch = 1.0 + 0.16 * sin(phase * 0.9 + fi * 2.1)
+                let maxLobeR = maxSafeR - orbit - 2.0
+                let rx = min(maxLobeR, baseR * CGFloat((0.64 + 0.10 * energy) * stretch * breath))
+                let ry = min(maxLobeR, baseR * CGFloat((0.60 + 0.08 * energy) / sqrt(stretch) * breath))
+                let lobeCenter = CGPoint(x: cx, y: cy)
+                let lobeRect = CGRect(x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2)
+                let baseAlpha: Double = (i == lobeCount - 1) ? 0.42 : 0.48
+                let alpha = baseAlpha * th.glowStrength
+                let color = lobeColors[i]
+                layer.fill(
+                    Path(ellipseIn: lobeRect),
+                    with: .radialGradient(
+                        Gradient(colors: [
+                            color.opacity(alpha),
+                            color.opacity(alpha * 0.36),
+                            .clear
+                        ]),
+                        center: lobeCenter,
+                        startRadius: 0,
+                        endRadius: max(rx, ry)
+                    )
+                )
             }
-        case .listening:
-            HStack(spacing: 2.6) {
-                ForEach(0..<3, id: \.self) { idx in
-                    let phase = Double(idx) * 1.1
-                    let h = 7.0 + abs(sin(t * 6.5 + phase)) * (idx == 1 ? 10.5 : 6.5)
-                    Capsule()
-                        .fill(idx == 1 ? Color.white : accent)
-                        .frame(width: 2.5, height: h)
+
+            // Swirling harmonic fluid ribbons
+            let ribbonCount = state.isBusy ? 3 : 2
+            let segments = 56
+            for rIdx in 0..<ribbonCount {
+                let v = Double(rIdx) / Double(max(1, ribbonCount - 1))
+                let ribbonRadius = Double(baseR) * (0.66 + 0.16 * v + 0.08 * energy) * breath
+                var path = Path()
+                for s in 0...segments {
+                    let a = Double(s) * 2.0 * .pi / Double(segments)
+                    let h1 = sin(a * 3.0 + phase * 1.3 + v * 2.4)
+                    let h2 = 0.50 * cos(a * 5.0 - phase * 1.6 + v * 3.1)
+                    let h3 = 0.25 * sin(a * 2.0 + phase * 0.8 - v * 1.9)
+                    let wobble = (h1 + h2 + h3) * Double(baseR) * (0.07 + 0.07 * energy)
+                    let rad = min(Double(maxSafeR - 2.0), ribbonRadius + wobble)
+                    let pt = CGPoint(x: center.x + CGFloat(rad * cos(a)), y: center.y + CGFloat(rad * sin(a)))
+                    if s == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+                }
+                path.closeSubpath()
+                let strokeColor: Color = rIdx == 0 ? th.accent : (rIdx == 1 ? th.primary : th.secondary)
+                layer.stroke(path, with: .color(strokeColor.opacity(0.24 * th.glowStrength)), lineWidth: 2.8)
+                layer.stroke(path, with: .color(strokeColor.opacity(0.62 * th.glowStrength)), lineWidth: 0.9)
+            }
+
+            // Luminous inner nebula heart
+            let pressBoost = pressing ? 0.08 : 0.0
+            let coreR = baseR * CGFloat((0.50 + 0.12 * energy + pressBoost) * breath)
+            let coreRect = CGRect(x: center.x - coreR, y: center.y - coreR, width: coreR * 2, height: coreR * 2)
+            layer.fill(
+                Path(ellipseIn: coreRect),
+                with: .radialGradient(
+                    Gradient(colors: [
+                        th.core.opacity(0.92 * th.glowStrength),
+                        th.accent.opacity(0.48 * th.glowStrength),
+                        .clear
+                    ]),
+                    center: center,
+                    startRadius: 0,
+                    endRadius: coreR
+                )
+            )
+
+            // Orbiting stardust micro-particles (strictly bounded inside maxSafeR - 2)
+            if th.showStardust {
+                let moteCount = state.isBusy ? 10 : 6
+                for m in 0..<moteCount {
+                    let fm = Double(m)
+                    let speedMod = 0.65 + 0.16 * fm.truncatingRemainder(dividingBy: 3.0)
+                    let orbitAngle = phase * speedMod + fm * 1.13
+                    let radialFactor = 0.45 + 0.48 * (0.5 + 0.5 * sin(phase * 0.75 + fm * 2.3))
+                    let dist = min(Double(maxSafeR - 2.5), Double(baseR) * radialFactor * (1.0 + 0.18 * energy))
+                    let mx = center.x + CGFloat(cos(orbitAngle) * dist)
+                    let my = center.y + CGFloat(sin(orbitAngle) * dist)
+                    let pulse = 0.38 + 0.62 * (0.5 + 0.5 * sin(t * 2.8 + fm * 1.9))
+                    let moteSize = CGFloat(1.2 + 1.1 * pulse)
+                    let moteRect = CGRect(
+                        x: mx - moteSize * 0.5,
+                        y: my - moteSize * 0.5,
+                        width: moteSize,
+                        height: moteSize
+                    )
+                    layer.fill(
+                        Path(ellipseIn: moteRect),
+                        with: .color(th.core.opacity(0.72 * pulse * th.glowStrength))
+                    )
                 }
             }
-        case .thinking:
-            let pulse = 0.75 + 0.25 * sin(t * 4.2)
-            ZStack {
-                Circle()
-                    .fill(accent.opacity(0.28 * pulse))
-                    .frame(width: 14, height: 14)
-                Image(systemName: "sparkle")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.95))
-                    .scaleEffect(0.92 + 0.12 * pulse)
-            }
-        case .acting:
-            let pulse = 0.72 + 0.28 * sin(t * 5.6)
-            ZStack {
-                Circle()
-                    .stroke(accent.opacity(0.55 * pulse), lineWidth: 1.1)
-                    .frame(width: 12, height: 12)
-                Image(systemName: "bolt.fill")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(Color.white.opacity(0.96))
-                    .scaleEffect(0.92 + 0.10 * pulse)
-            }
-        case .speaking:
-            HStack(spacing: 2.1) {
-                ForEach(0..<5, id: \.self) { idx in
-                    let weight: [Double] = [0.55, 0.85, 1.0, 0.85, 0.55]
-                    let wave = 0.35 + 0.65 * abs(sin(t * 7.2 + Double(idx) * 0.9))
-                    let h = 4.5 + wave * 12.0 * weight[idx]
-                    Capsule()
-                        .fill(idx.isMultiple(of: 2) ? Color.white.opacity(0.95) : accent)
-                        .frame(width: 2.0, height: h)
-                }
-            }
-        case .attention:
-            HStack(spacing: 2.6) {
-                Capsule().fill(Color.white.opacity(0.55)).frame(width: 2.3, height: 6.5)
-                Capsule().fill(Color.white.opacity(0.75)).frame(width: 2.5, height: 11.5)
-                Capsule().fill(Color.white.opacity(0.55)).frame(width: 2.3, height: 6.5)
-            }
+        }
+
+        // 5. Subtle glass specular rim on hover for crisp tactile feedback (well inside maxSafeR)
+        if hovering {
+            let rimR = baseR * 1.14
+            let rimRect = CGRect(x: center.x - rimR, y: center.y - rimR, width: rimR * 2, height: rimR * 2)
+            context.stroke(
+                Path(ellipseIn: rimRect),
+                with: .color(Color.white.opacity(0.32)),
+                lineWidth: 0.9
+            )
+        }
+
+        // 6. Subtle amber warning badge for pending confirmation / service issue
+        if th.showWarningDot {
+            let dotR: CGFloat = 3.6
+            let dotCenter = CGPoint(x: center.x + baseR * 0.85, y: center.y - baseR * 0.85)
+            let dotRect = CGRect(x: dotCenter.x - dotR, y: dotCenter.y - dotR, width: dotR * 2, height: dotR * 2)
+            context.fill(Path(ellipseIn: dotRect), with: .color(th.warningDotColor))
+            context.stroke(Path(ellipseIn: dotRect), with: .color(Color.black.opacity(0.65)), lineWidth: 1.0)
         }
     }
 }

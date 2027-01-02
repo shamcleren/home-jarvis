@@ -121,6 +121,7 @@ public enum AssistantConfigAction: String, CaseIterable, Codable, Sendable {
     case manageCamera = "manage_camera"
     case setAnnouncementSpeaker = "set_announcement_speaker"
     case setImageConfig = "set_image_config"
+    case setCanvasMode = "set_canvas_mode"
 
     public var label: String {
         switch self {
@@ -134,6 +135,7 @@ public enum AssistantConfigAction: String, CaseIterable, Codable, Sendable {
         case .manageCamera: "管理摄像头隐私区"
         case .setAnnouncementSpeaker: "切换默认播报音箱"
         case .setImageConfig: "调整图像生成配置"
+        case .setCanvasMode: "切换 Mac 画板默认模式"
         }
     }
 
@@ -208,6 +210,9 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
     public let imageSize: String?
     public let imageQuality: String?
 
+    // set_canvas_mode
+    public let canvasMode: String?
+
     public init(
         action: AssistantConfigAction,
         userTitle: String? = nil,
@@ -238,7 +243,8 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         speakerName: String? = nil,
         imageModel: String? = nil,
         imageSize: String? = nil,
-        imageQuality: String? = nil
+        imageQuality: String? = nil,
+        canvasMode: String? = nil
     ) {
         self.action = action
         self.userTitle = userTitle
@@ -270,6 +276,7 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         self.imageModel = imageModel
         self.imageSize = imageSize
         self.imageQuality = imageQuality
+        self.canvasMode = canvasMode
     }
 
     public func encodedText() throws -> String {
@@ -473,6 +480,7 @@ public struct AssistantConfigSummary: Equatable, Sendable {
     public let cameraCount: Int
     public let defaultSpeakerName: String?
     public let imageGenerationLabel: String?
+    public let canvasDisplayMode: MacCanvasDisplayMode?
 
     public init(
         dataPolicy: DataPolicy,
@@ -490,7 +498,8 @@ public struct AssistantConfigSummary: Equatable, Sendable {
         memberLabel: String,
         cameraCount: Int = 0,
         defaultSpeakerName: String? = nil,
-        imageGenerationLabel: String? = nil
+        imageGenerationLabel: String? = nil,
+        canvasDisplayMode: MacCanvasDisplayMode? = nil
     ) {
         self.dataPolicy = dataPolicy
         self.allowLAN = allowLAN
@@ -510,6 +519,7 @@ public struct AssistantConfigSummary: Equatable, Sendable {
         self.defaultSpeakerName = (cleanSpeaker?.isEmpty == false) ? cleanSpeaker : nil
         let cleanImage = imageGenerationLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.imageGenerationLabel = (cleanImage?.isEmpty == false) ? cleanImage : nil
+        self.canvasDisplayMode = canvasDisplayMode
     }
 
     public func formattedSummary() -> String {
@@ -559,6 +569,9 @@ public struct AssistantConfigSummary: Equatable, Sendable {
         }
         if let imageGenerationLabel {
             parts.append("图像生成：\(Self.redactSensitive(imageGenerationLabel))")
+        }
+        if let canvasDisplayMode {
+            parts.append("Mac 画板默认模式：\(canvasDisplayMode.label)")
         }
         parts = parts.map { Self.redactSensitive($0) }
         return parts.joined(separator: "；") + "。"
@@ -618,6 +631,30 @@ public enum ConversationalConfigParser {
         let lowerCompact = compact.lowercased()
         if summaryPhrases.contains(where: lowerCompact.contains) {
             return AssistantConfigPayload(action: .getSummary)
+        }
+
+        // 1.1. Mac floating canvas default display mode ("以后画板默认用全局透明模式" / "切回卡片画板")
+        let mentionsCanvas = compact.contains("画板") || compact.contains("涂鸦板") || compact.contains("屏幕批注")
+        if mentionsCanvas && !compact.contains("不要") && !compact.contains("别切") && !compact.contains("别换") {
+            let canvasSwitchVerbs = ["切", "改", "换", "设", "用", "默认", "恢复", "开启", "打开"]
+            if canvasSwitchVerbs.contains(where: { compact.contains($0) }) {
+                if compact.contains("全局透明") || compact.contains("透明叠加") || compact.contains("透明模式")
+                    || compact.contains("透明画板") || compact.contains("屏幕批注") || compact.contains("全局置顶透明")
+                    || lowerCompact.contains("transparent") || lowerCompact.contains("overlay") {
+                    return AssistantConfigPayload(
+                        action: .setCanvasMode,
+                        canvasMode: MacCanvasDisplayMode.transparentOverlay.rawValue
+                    )
+                }
+                if compact.contains("卡片画板") || compact.contains("卡片模式") || compact.contains("浮动卡片")
+                    || compact.contains("普通画板") || compact.contains("窗口画板")
+                    || lowerCompact.contains("card") {
+                    return AssistantConfigPayload(
+                        action: .setCanvasMode,
+                        canvasMode: MacCanvasDisplayMode.card.rawValue
+                    )
+                }
+            }
         }
 
         // 1.2. Image generation model, quality & default size configuration

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 import ImageIO
 import JarvisCore
@@ -42,7 +43,8 @@ struct MacCanvasColorPreset: Equatable, Sendable {
         MacCanvasColorPreset(name: "青", hex: "#63F5E3", red: 0.39, green: 0.96, blue: 0.89),
         MacCanvasColorPreset(name: "黄", hex: "#FFD60A", red: 1.0, green: 0.84, blue: 0.04),
         MacCanvasColorPreset(name: "绿", hex: "#30D158", red: 0.19, green: 0.82, blue: 0.35),
-        MacCanvasColorPreset(name: "白", hex: "#FFFFFF", red: 1.0, green: 1.0, blue: 1.0)
+        MacCanvasColorPreset(name: "白", hex: "#FFFFFF", red: 1.0, green: 1.0, blue: 1.0),
+        MacCanvasColorPreset(name: "蓝", hex: "#38BDF8", red: 0.22, green: 0.74, blue: 0.97)
     ]
 
     static func resolve(hex: String) -> MacCanvasColorPreset {
@@ -50,11 +52,14 @@ struct MacCanvasColorPreset: Equatable, Sendable {
     }
 }
 
-/// Interactive, non-activating macOS floating canvas panel supporting:
-/// - Displaying AI artwork, local CoreGraphics sketches/reminder cards, and iPhone PencilKit annotations in RAM;
-/// - Native AppKit freehand mouse/trackpad drawing with 5 colors, 3 brush widths, Undo, Clear Strokes, Clear All;
-/// - Copy / Save and one-click "发给 Jarvis 看" / "同步到 iPhone" (pure in-memory compositing, zero plaintext temp files);
-/// - `.floating` level + `[.canJoinAllSpaces, .fullScreenAuxiliary]` so it floats cleanly above fullscreen players (e.g. Youku).
+/// Interactive, non-activating macOS floating canvas supporting seamless switching between:
+/// 1. **Card Mode (`card`)**: floating frosted card ideal for AI artwork, 0ms vector cards, and iPhone projections;
+/// 2. **Global Transparent Overlay Mode (`transparentOverlay`)**: full-screen borderless transparent topmost canvas
+///    for direct freehand annotation over any window, paired with a pinned top-center floating mini control capsule
+///    and a live Mouse Click-Through toggle (`ignoresMouseEvents`) so strokes remain visible while clicking underlying apps.
+///
+/// Strictly gated by `JarvisStorage.allowsLiveGUISideEffects()` so automated unit tests never open real NSPanels
+/// or register host event monitors, and uses an isolated `UserDefaults` store in tests.
 @MainActor
 final class DesktopCanvasPanel {
     @MainActor @Observable
@@ -64,6 +69,8 @@ final class DesktopCanvasPanel {
         var subtitle: String?
         var zoomScale: CGFloat = 1.0
         var isVisible: Bool = false
+        var displayMode: MacCanvasDisplayMode = .card
+        var clickThrough: Bool = false
         var strokes: [MacCanvasStroke] = []
         var selectedColorIndex: Int = 0
         var brushWidth: CGFloat = 5.5
@@ -148,6 +155,8 @@ final class DesktopCanvasPanel {
 
             if let baseCGImage {
                 ctx.draw(baseCGImage, in: CGRect(x: 0, y: 0, width: wf, height: hf))
+            } else if displayMode == .transparentOverlay {
+                ctx.clear(CGRect(x: 0, y: 0, width: wf, height: hf))
             } else {
                 let bg = darkPaper
                     ? CGColor(colorSpace: colorSpace, components: [0.05, 0.09, 0.14, 1.0])!
@@ -214,13 +223,56 @@ final class DesktopCanvasPanel {
     }
 
     let state = StateModel()
-    private var panel: NSPanel?
+    private let defaults: UserDefaults
+    private let ownedIsolatedSuiteName: String?
+
+    private var cardPanel: NSPanel?
+    private var overlayCanvasPanel: NSPanel?
+    private var overlayToolbarPanel: NSPanel?
+    nonisolated(unsafe) private var localEscMonitor: Any?
+    nonisolated(unsafe) private var globalEscMonitor: Any?
 
     var onSendToJarvis: (@MainActor (Data, String) -> Void)?
     var onSyncToPhone: (@MainActor (Data, String) -> Void)?
+    var onDisplayModeChanged: (@MainActor (MacCanvasDisplayMode) -> Void)?
 
     var isVisible: Bool { state.isVisible }
     var currentImageData: Data? { state.imageData }
+    var displayMode: MacCanvasDisplayMode { state.displayMode }
+    var isClickThrough: Bool { state.clickThrough }
+
+    var isEscapeMonitorInstalled: Bool {
+        localEscMonitor != nil || globalEscMonitor != nil
+    }
+
+    var hasVisiblePanels: Bool {
+        cardPanel?.isVisible == true
+            || overlayCanvasPanel?.isVisible == true
+            || overlayToolbarPanel?.isVisible == true
+    }
+
+    init(defaults: UserDefaults? = nil) {
+        if let defaults {
+            self.defaults = defaults
+            self.ownedIsolatedSuiteName = nil
+        } else if JarvisStorage.isRunningUnitTests {
+            let suite = "jarvis.test.canvas.\(UUID().uuidString)"
+            self.defaults = UserDefaults(suiteName: suite) ?? .standard
+            self.ownedIsolatedSuiteName = suite
+        } else {
+            self.defaults = .standard
+            self.ownedIsolatedSuiteName = nil
+        }
+        state.displayMode = MacCanvasDisplayMode.load(from: self.defaults)
+    }
+
+    deinit {
+        if let mon = localEscMonitor { NSEvent.removeMonitor(mon) }
+        if let mon = globalEscMonitor { NSEvent.removeMonitor(mon) }
+        if let suite = ownedIsolatedSuiteName {
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+    }
 
     func show(imageData: Data, title: String, subtitle: String? = nil) {
         guard !imageData.isEmpty else { return }
@@ -230,20 +282,76 @@ final class DesktopCanvasPanel {
         state.subtitle = subtitle
         state.zoomScale = 1.0
         state.statusMessage = nil
+        state.clickThrough = false
         state.isVisible = true
-        presentPanelIfAvailable()
+        presentActiveModePanelsIfAvailable()
     }
 
-    /// Opens an interactive blank drawing canvas ready for mouse/trackpad sketching.
-    func openBlankSketchpad(title: String = "Jarvis 手绘涂鸦板") {
+    /// Opens an interactive blank drawing canvas ready for mouse/trackpad sketching
+    /// using the user's configured default display mode (`card` or `transparentOverlay`).
+    func openBlankSketchpad(title: String = "Jarvis 手绘涂鸦板", mode: MacCanvasDisplayMode? = nil) {
+        if let mode {
+            state.displayMode = mode
+        }
         state.imageData = nil
         state.strokes.removeAll()
         state.title = title
-        state.subtitle = "鼠标/触控板直接涂鸦 · 支持发给 Jarvis 或同步到 iPhone"
+        state.subtitle = state.displayMode == .transparentOverlay
+            ? "全局透明屏幕批注 · Esc 退出"
+            : "鼠标/触控板直接涂鸦 · 支持发给 Jarvis 或同步到 iPhone"
         state.zoomScale = 1.0
         state.statusMessage = nil
+        state.clickThrough = false
         state.isVisible = true
-        presentPanelIfAvailable()
+        presentActiveModePanelsIfAvailable()
+    }
+
+    /// Switches seamlessly between Card Mode and Global Transparent Overlay Mode,
+    /// preserving all drawn strokes and image data in memory and optionally persisting the user's default preference.
+    func setDisplayMode(_ mode: MacCanvasDisplayMode, persist: Bool = true) {
+        state.displayMode = mode
+        if mode == .card {
+            state.clickThrough = false
+        }
+        if persist {
+            mode.save(to: defaults)
+        }
+        onDisplayModeChanged?(mode)
+        if state.isVisible {
+            presentActiveModePanelsIfAvailable()
+        } else {
+            teardownEscapeMonitors()
+        }
+    }
+
+    func toggleDisplayMode(persist: Bool = true) {
+        let next: MacCanvasDisplayMode = (state.displayMode == .card) ? .transparentOverlay : .card
+        setDisplayMode(next, persist: persist)
+    }
+
+    /// Toggles mouse click-through in Global Transparent Overlay Mode.
+    /// When enabled, drawn strokes remain visible on screen while mouse clicks pass directly through to underlying apps.
+    func setClickThrough(_ enabled: Bool) {
+        let effective = (state.displayMode == .transparentOverlay) ? enabled : false
+        state.clickThrough = effective
+        overlayCanvasPanel?.ignoresMouseEvents = effective
+        if effective {
+            state.statusMessage = "鼠标穿透已开启 · 可直接点击底层应用"
+        } else if state.displayMode == .transparentOverlay {
+            state.statusMessage = "手绘批注已恢复"
+        }
+    }
+
+    func toggleClickThrough() {
+        setClickThrough(!state.clickThrough)
+    }
+
+    /// Handles `Esc` press to exit Global Transparent Overlay Mode cleanly.
+    @discardableResult
+    func handleEscapeKey() -> Bool {
+        guard state.isVisible, state.displayMode == .transparentOverlay else { return false }
+        close()
+        return true
     }
 
     func clear() {
@@ -251,26 +359,68 @@ final class DesktopCanvasPanel {
     }
 
     func close() {
+        teardownEscapeMonitors()
         state.clearAll()
+        state.clickThrough = false
         state.isVisible = false
-        panel?.orderOut(nil)
+        cardPanel?.orderOut(nil)
+        overlayCanvasPanel?.orderOut(nil)
+        overlayToolbarPanel?.orderOut(nil)
     }
 
-    private func presentPanelIfAvailable() {
-        // Skip instantiating real AppKit windows when running under automated unit tests.
+    // MARK: - Window Lifecycle & Chrome (Strictly Guarded in Tests)
+
+    private func presentActiveModePanelsIfAvailable() {
         guard NSApp != nil, JarvisStorage.allowsLiveGUISideEffects() else {
+            teardownEscapeMonitors()
             return
         }
 
-        let panel = ensurePanel()
-        positionIfNeeded(panel)
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.orderFrontRegardless()
+        switch state.displayMode {
+        case .card:
+            teardownEscapeMonitors()
+            overlayCanvasPanel?.orderOut(nil)
+            overlayToolbarPanel?.orderOut(nil)
+
+            let panel = ensureCardPanel()
+            positionCardIfNeeded(panel)
+            panel.level = .floating
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            panel.orderFrontRegardless()
+
+        case .transparentOverlay:
+            cardPanel?.orderOut(nil)
+
+            let screen = activeScreen()
+            let fullFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let visibleFrame = screen?.visibleFrame ?? fullFrame
+
+            let canvas = ensureOverlayCanvasPanel(frame: fullFrame)
+            canvas.setFrame(fullFrame, display: true)
+            canvas.ignoresMouseEvents = state.clickThrough
+            canvas.isOpaque = false
+            canvas.backgroundColor = .clear
+            canvas.hasShadow = false
+            canvas.level = .floating
+            canvas.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            canvas.orderFrontRegardless()
+
+            let toolbarSize = NSSize(width: 560, height: 44)
+            let toolbarOrigin = Self.transparentToolbarOrigin(size: toolbarSize, in: visibleFrame)
+            let toolbarFrame = NSRect(origin: toolbarOrigin, size: toolbarSize)
+            let toolbar = ensureOverlayToolbarPanel(frame: toolbarFrame)
+            toolbar.setFrame(toolbarFrame, display: true)
+            toolbar.ignoresMouseEvents = false
+            toolbar.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+            toolbar.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            toolbar.orderFrontRegardless()
+
+            installEscapeMonitorsIfAllowed()
+        }
     }
 
-    private func ensurePanel() -> NSPanel {
-        if let existing = panel {
+    private func ensureCardPanel() -> NSPanel {
+        if let existing = cardPanel {
             return existing
         }
         let initialRect = NSRect(x: 0, y: 0, width: 700, height: 560)
@@ -291,12 +441,13 @@ final class DesktopCanvasPanel {
         created.hidesOnDeactivate = false
         created.isReleasedWhenClosed = false
         created.acceptsMouseMovedEvents = true
-        created.minSize = NSSize(width: 420, height: 340)
+        created.minSize = NSSize(width: 440, height: 340)
         created.maxSize = NSSize(width: 1480, height: 1080)
         created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let rootView = DesktopCanvasContentView(
             model: state,
+            onToggleMode: { [weak self] in self?.toggleDisplayMode(persist: true) },
             onClear: { [weak self] in self?.clear() },
             onClose: { [weak self] in self?.close() },
             onSendToJarvis: { [weak self] data, title in
@@ -307,20 +458,129 @@ final class DesktopCanvasPanel {
             }
         )
         created.contentView = NSHostingView(rootView: rootView)
-        panel = created
+        cardPanel = created
         return created
     }
 
-    private func positionIfNeeded(_ panel: NSPanel) {
+    private func ensureOverlayCanvasPanel(frame: NSRect) -> NSPanel {
+        if let existing = overlayCanvasPanel {
+            return existing
+        }
+        let created = NSPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        created.isOpaque = false
+        created.backgroundColor = .clear
+        created.hasShadow = false
+        created.isMovableByWindowBackground = false
+        created.level = .floating
+        created.hidesOnDeactivate = false
+        created.isReleasedWhenClosed = false
+        created.acceptsMouseMovedEvents = true
+        created.ignoresMouseEvents = state.clickThrough
+        created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+
+        let rootView = TransparentOverlayCanvasView(model: state)
+        let host = NSHostingView(rootView: rootView)
+        host.wantsLayer = true
+        host.layer?.isOpaque = false
+        host.layer?.backgroundColor = NSColor.clear.cgColor
+        created.contentView = host
+        overlayCanvasPanel = created
+        return created
+    }
+
+    private func ensureOverlayToolbarPanel(frame: NSRect) -> NSPanel {
+        if let existing = overlayToolbarPanel {
+            return existing
+        }
+        let created = NSPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        created.isOpaque = false
+        created.backgroundColor = .clear
+        created.hasShadow = true
+        created.isMovableByWindowBackground = true
+        created.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        created.hidesOnDeactivate = false
+        created.isReleasedWhenClosed = false
+        created.ignoresMouseEvents = false
+        created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+
+        let toolbarView = TransparentOverlayToolbarView(
+            model: state,
+            onToggleMode: { [weak self] in self?.toggleDisplayMode(persist: true) },
+            onToggleClickThrough: { [weak self] in self?.toggleClickThrough() },
+            onClose: { [weak self] in self?.close() }
+        )
+        let host = NSHostingView(rootView: toolbarView)
+        host.wantsLayer = true
+        host.layer?.isOpaque = false
+        host.layer?.backgroundColor = NSColor.clear.cgColor
+        created.contentView = host
+        overlayToolbarPanel = created
+        return created
+    }
+
+    private func installEscapeMonitorsIfAllowed() {
+        guard JarvisStorage.allowsLiveGUISideEffects() else { return }
+        if localEscMonitor == nil {
+            localEscMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.keyCode == UInt16(kVK_Escape), !event.isARepeat else { return event }
+                Task { @MainActor [weak self] in
+                    _ = self?.handleEscapeKey()
+                }
+                return event
+            }
+        }
+        if globalEscMonitor == nil {
+            globalEscMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard event.keyCode == UInt16(kVK_Escape), !event.isARepeat else { return }
+                Task { @MainActor [weak self] in
+                    _ = self?.handleEscapeKey()
+                }
+            }
+        }
+    }
+
+    private func teardownEscapeMonitors() {
+        if let mon = localEscMonitor {
+            NSEvent.removeMonitor(mon)
+            localEscMonitor = nil
+        }
+        if let mon = globalEscMonitor {
+            NSEvent.removeMonitor(mon)
+            globalEscMonitor = nil
+        }
+    }
+
+    private func activeScreen() -> NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func positionCardIfNeeded(_ panel: NSPanel) {
         guard !panel.isVisible else { return }
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = activeScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let size = panel.frame.size
         let origin = NSPoint(
             x: visible.maxX - size.width - 36,
             y: visible.midY - size.height / 2
         )
         panel.setFrameOrigin(origin)
+    }
+
+    static func transparentToolbarOrigin(size: CGSize, in visibleFrame: CGRect, topInset: CGFloat = 12) -> CGPoint {
+        CGPoint(
+            x: max(visibleFrame.minX + 12, visibleFrame.midX - size.width / 2),
+            y: max(visibleFrame.minY + 12, visibleFrame.maxY - size.height - topInset)
+        )
     }
 }
 
@@ -337,6 +597,7 @@ final class CanvasDrawingView: NSView {
     private var inProgressPoints: [CGPoint] = []
 
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -452,8 +713,142 @@ private struct CanvasDrawingRepresentable: NSViewRepresentable {
     }
 }
 
+// MARK: - Global Transparent Screen Annotation Views
+
+private struct TransparentOverlayCanvasView: View {
+    let model: DesktopCanvasPanel.StateModel
+
+    var body: some View {
+        ZStack {
+            if let data = model.imageData, let nsImage = NSImage(data: data) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 640, maxHeight: 460)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
+                    .opacity(0.92)
+                    .allowsHitTesting(false)
+            }
+
+            CanvasDrawingRepresentable(
+                strokes: model.strokes,
+                activeColorHex: model.selectedColorPreset.hex,
+                activeLineWidth: model.brushWidth,
+                onStrokeFinished: { model.appendStroke($0) }
+            )
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.clear)
+    }
+}
+
+private struct TransparentOverlayToolbarView: View {
+    let model: DesktopCanvasPanel.StateModel
+    let onToggleMode: () -> Void
+    let onToggleClickThrough: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onToggleMode) {
+                Label("卡片", systemImage: "rectangle.on.rectangle")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderless)
+            .help("切换到卡片画板模式（记住偏好）")
+
+            Divider().frame(height: 16)
+
+            Button(action: onToggleClickThrough) {
+                HStack(spacing: 4) {
+                    Image(systemName: model.clickThrough ? "cursorarrow.click.badge.clock" : "scribble.variable")
+                        .font(.caption)
+                    Text(model.clickThrough ? "穿透中" : "鼠标穿透")
+                        .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule().fill(model.clickThrough ? Color.cyan.opacity(0.28) : Color.white.opacity(0.08))
+                )
+                .overlay(
+                    Capsule().strokeBorder(model.clickThrough ? Color.cyan : Color.white.opacity(0.18), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .help(model.clickThrough ? "点击关闭鼠标穿透，恢复手绘涂鸦" : "开启后笔迹保留，鼠标点击直接穿透到底层应用")
+
+            Divider().frame(height: 16)
+
+            HStack(spacing: 6) {
+                ForEach(MacCanvasColorPreset.presets.indices, id: \.self) { idx in
+                    let preset = MacCanvasColorPreset.presets[idx]
+                    Button {
+                        model.selectedColorIndex = idx
+                    } label: {
+                        Circle()
+                            .fill(preset.swiftUIColor)
+                            .frame(width: 15, height: 15)
+                            .overlay(
+                                Circle()
+                                    .stroke(
+                                        model.selectedColorIndex == idx ? Color.white : Color.black.opacity(0.35),
+                                        lineWidth: model.selectedColorIndex == idx ? 2.2 : 0.8
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("荧光色：\(preset.name)")
+                }
+            }
+
+            Divider().frame(height: 16)
+
+            Button {
+                _ = model.undoLastStroke()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.callout)
+            }
+            .buttonStyle(.borderless)
+            .disabled(model.strokes.isEmpty)
+            .help("撤销上一笔")
+
+            Button {
+                model.clearStrokes()
+            } label: {
+                Image(systemName: "trash")
+                    .font(.callout)
+            }
+            .buttonStyle(.borderless)
+            .disabled(model.strokes.isEmpty)
+            .help("清空屏幕笔迹")
+
+            Button(action: onClose) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("退出透明批注（Esc）")
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+        )
+        .padding(.vertical, 2)
+    }
+}
+
+// MARK: - Floating Card Canvas View
+
 private struct DesktopCanvasContentView: View {
     let model: DesktopCanvasPanel.StateModel
+    let onToggleMode: () -> Void
     let onClear: () -> Void
     let onClose: () -> Void
     let onSendToJarvis: (Data, String) -> Void
@@ -503,6 +898,17 @@ private struct DesktopCanvasContentView: View {
                 }
             }
             Spacer(minLength: 8)
+
+            Button(action: onToggleMode) {
+                Label("全局透明", systemImage: "rectangle.dashed")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("切换到全屏置顶透明屏幕批注模式（记住偏好）")
+
+            Divider().frame(height: 14)
+
             Button {
                 model.zoomScale = max(0.5, model.zoomScale - 0.25)
             } label: {

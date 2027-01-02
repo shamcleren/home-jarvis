@@ -353,6 +353,7 @@ struct BrainPanel: View {
     @State private var imageLocalAddress: String
     @State private var imageLocalModel: String
     @State private var imagePreferLocal: Bool
+    @State private var canvasDefaultMode: MacCanvasDisplayMode
 
     init(
         controller: Controller,
@@ -458,6 +459,9 @@ struct BrainPanel: View {
         let savedImageGen = defaults === UserDefaults.standard
             ? controller.imageGenerationSettings
             : ImageGenerationSettings.load(from: defaults)
+        let savedCanvasMode = defaults === UserDefaults.standard
+            ? controller.canvasDefaultMode
+            : MacCanvasDisplayMode.load(from: defaults)
         _cameraGatewayAddress = State(initialValue: savedCamAddr)
         _cameraBindings = State(initialValue: savedCamBindings)
         _defaultAnnouncementSpeakerID = State(initialValue: savedSpeakerID)
@@ -469,6 +473,7 @@ struct BrainPanel: View {
         _imageLocalAddress = State(initialValue: savedImageGen.localAddress)
         _imageLocalModel = State(initialValue: savedImageGen.localModel)
         _imagePreferLocal = State(initialValue: savedImageGen.preferLocal)
+        _canvasDefaultMode = State(initialValue: savedCanvasMode)
     }
 
     // MARK: - Computed Helpers & Synchronization
@@ -559,6 +564,7 @@ struct BrainPanel: View {
         imageLocalAddress = controller.imageGenerationSettings.localAddress
         imageLocalModel = controller.imageGenerationSettings.localModel
         imagePreferLocal = controller.imageGenerationSettings.preferLocal
+        canvasDefaultMode = controller.canvasDefaultMode
         asrDraft = LocalSpeechSettings.ASRDraft(from: LocalSpeechSettings.savedASR(in: defaults))
         ttsDraft = LocalSpeechSettings.TTSDraft(from: LocalSpeechSettings.savedTTS(in: defaults))
         Task {
@@ -1305,6 +1311,28 @@ struct BrainPanel: View {
                     Toggle("混合模式下优先使用本地画图端点", isOn: $imagePreferLocal)
                         .controlSize(.small)
                         .onChange(of: imagePreferLocal) { saveImageGenerationSettingsOnly(silent: true) }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text("Mac 画板默认模式").font(.caption.weight(.semibold))
+                        Picker("Mac 画板默认模式", selection: $canvasDefaultMode) {
+                            Text("卡片画板").tag(MacCanvasDisplayMode.card)
+                            Text("全局透明叠加").tag(MacCanvasDisplayMode.transparentOverlay)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .onChange(of: canvasDefaultMode) { _, nextMode in
+                            controller.updateCanvasDefaultMode(nextMode, defaults: defaults)
+                            summary = "已将 Mac 画板默认模式设为「\(nextMode.label)」"
+                        }
+                    }
+                    Text("卡片模式适合展示 AI 生图与投屏；全局透明模式可直接在任意窗口上方涂鸦批注，支持一键鼠标穿透与 Esc 退出。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
             .padding(.top, 8)

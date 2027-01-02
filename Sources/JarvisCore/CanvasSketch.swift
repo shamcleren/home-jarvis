@@ -5,6 +5,66 @@ import ImageIO
 import JarvisLink
 import UniformTypeIdentifiers
 
+// MARK: - Mac Floating Canvas Display Mode & Persistence
+
+/// Display mode for the native macOS floating canvas panel:
+/// - `card`: floating frosted card ideal for AI artwork, 0ms vector cards, and iPhone projections;
+/// - `transparentOverlay`: full-screen borderless transparent screen annotation layer with click-through toggle.
+public enum MacCanvasDisplayMode: String, CaseIterable, Codable, Sendable {
+    case card
+    case transparentOverlay
+
+    public static let preferenceKey = "jarvis.canvas.defaultMode"
+
+    public var label: String {
+        switch self {
+        case .card: "卡片画板"
+        case .transparentOverlay: "全局透明叠加"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .card: "卡片"
+        case .transparentOverlay: "全局透明"
+        }
+    }
+
+    public static func load(from defaults: UserDefaults = .standard) -> MacCanvasDisplayMode {
+        guard let raw = defaults.string(forKey: preferenceKey),
+              let mode = MacCanvasDisplayMode(rawValue: raw) else {
+            return .card
+        }
+        return mode
+    }
+
+    public func save(to defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.preferenceKey)
+    }
+
+    public static func parse(_ raw: String?) -> MacCanvasDisplayMode? {
+        guard let raw else { return nil }
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return nil }
+        switch clean {
+        case "transparentoverlay", "transparent_overlay", "transparent", "overlay",
+             "全局透明", "全局透明模式", "全局透明叠加", "全局置顶透明", "透明叠加", "透明模式", "透明画板", "屏幕批注", "透明批注":
+            return .transparentOverlay
+        case "card", "floating", "floating_card", "window",
+             "卡片", "卡片模式", "卡片画板", "浮动卡片", "普通画板", "窗口画板":
+            return .card
+        default:
+            if clean.contains("透明") || clean.contains("overlay") || clean.contains("屏幕批注") || clean.contains("全屏批注") {
+                return .transparentOverlay
+            }
+            if clean.contains("卡片") || clean.contains("card") || clean.contains("普通画板") || clean.contains("窗口画板") {
+                return .card
+            }
+            return nil
+        }
+    }
+}
+
 // MARK: - Declarative Native Mac Canvas Sketch Model
 
 public enum CanvasSketch {
