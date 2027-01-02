@@ -1110,6 +1110,8 @@ private enum SpeechHTTP {
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
         config.connectionProxyDictionary = [:]
+        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 30
         return URLSession(configuration: config, delegate: NoCloudRedirect(), delegateQueue: nil)
     }()
 

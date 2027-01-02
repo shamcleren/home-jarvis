@@ -1420,9 +1420,66 @@ final class LocalVoicePipeline {
         return (tts, cacheNamespace(for: tts))
     }
 
+    /// Splits a multi-clause announcement text into balanced short clauses (max 4 segments)
+    /// so local Kokoro TTS can synthesize clauses concurrently and stitch them into one continuous PCM buffer.
+    static func splitAnnouncementClauses(_ text: String, maxSegments: Int = 4) -> [String] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        guard trimmed.count > 18 else { return [trimmed] }
+
+        // First split on strong sentence punctuation (。！？!?；;\n)
+        let strongSet = CharacterSet(charactersIn: "。！？!?；;\n")
+        var pieces = [String]()
+        var current = ""
+        for ch in trimmed {
+            current.append(ch)
+            if ch.unicodeScalars.allSatisfy({ strongSet.contains($0) }) {
+                let clean = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { pieces.append(clean) }
+                current = ""
+            }
+        }
+        let remainder = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remainder.isEmpty { pieces.append(remainder) }
+
+        // If still a single long clause (> 24 chars), split gently on Chinese/English commas
+        if pieces.count == 1 && trimmed.count > 24 {
+            let commaSet = CharacterSet(charactersIn: "，,")
+            pieces.removeAll()
+            var buf = ""
+            for ch in trimmed {
+                buf.append(ch)
+                if ch.unicodeScalars.allSatisfy({ commaSet.contains($0) }) && buf.count >= 10 {
+                    let clean = buf.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { pieces.append(clean) }
+                    buf = ""
+                }
+            }
+            let tail = buf.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                if let last = pieces.last, tail.count < 6 {
+                    pieces[pieces.count - 1] = last + tail
+                } else {
+                    pieces.append(tail)
+                }
+            }
+        }
+
+        // Merge tiny trailing pieces and bound to maxSegments to avoid overhead
+        var merged = [String]()
+        for piece in pieces {
+            if let last = merged.last, (last.count < 8 || merged.count >= maxSegments) {
+                merged[merged.count - 1] = last + piece
+            } else {
+                merged.append(piece)
+            }
+        }
+        return merged.isEmpty ? [trimmed] : merged
+    }
+
     /// Synthesizes a complete 24 kHz mono Int16 PCM buffer for Home Assistant `media_player` announcements,
-    /// reusing Kokoro / configured local TTS (under live `DataPolicy`) with LRU cache reuse and automatic
-    /// offline fallback to Apple system TTS if the local TTS daemon is unreachable.
+    /// reusing Kokoro / configured local TTS (under live `DataPolicy`) with LRU cache reuse, concurrent
+    /// clause synthesis + seamless stitching for multi-sentence broadcasts, and automatic offline fallback to Apple TTS.
     func synthesizeAnnouncementPCM24k(_ text: String, controller: Controller) async throws -> Data {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -1435,9 +1492,9 @@ final class LocalVoicePipeline {
             return cached
         }
 
-        func collect(from provider: any LocalTTSProvider) async throws -> Data {
+        @Sendable func collectSingle(_ segment: String, from provider: any LocalTTSProvider) async throws -> Data {
             var pcm = Data()
-            for try await chunk in provider.synthesize(trimmed) {
+            for try await chunk in provider.synthesize(segment) {
                 try Task.checkCancellation()
                 guard !chunk.isEmpty else { continue }
                 guard pcm.count + chunk.count <= maxBytes else {
@@ -1448,11 +1505,65 @@ final class LocalVoicePipeline {
             guard pcm.count >= 2 else {
                 throw Problem.message("未能合成有效的播报语音")
             }
+            // Guarantee even byte alignment (Int16 mono samples) so seamless stitching never corrupts PCM framing.
+            if !pcm.count.isMultiple(of: 2) {
+                pcm.removeLast()
+            }
             return pcm
         }
 
+        func synthesizeConcurrentIfMultiClause(from provider: any LocalTTSProvider) async throws -> Data {
+            let clauses = Self.splitAnnouncementClauses(trimmed)
+            guard clauses.count > 1, ttsMode == .externalOpenAICompatible else {
+                return try await collectSingle(trimmed, from: provider)
+            }
+
+            // Synthesize all clauses concurrently (keep-alive URLSession), preserving exact order.
+            var results = [Int: Data]()
+            let cacheRef = ttsCache
+            try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+                for (index, clause) in clauses.enumerated() {
+                    if let cachedClause = cacheRef.get(namespace: namespace, text: clause) {
+                        results[index] = cachedClause
+                        continue
+                    }
+                    group.addTask {
+                        let pcm = try await collectSingle(clause, from: provider)
+                        if cacheRef.canCache(text: clause) {
+                            cacheRef.set(namespace: namespace, text: clause, pcm24k: pcm)
+                        }
+                        return (index, pcm)
+                    }
+                }
+                for try await (index, pcm) in group {
+                    results[index] = pcm
+                }
+            }
+
+            // Stitch seamlessly in original sentence order with a subtle 50 ms silence gap (2400 bytes @ 24kHz Int16)
+            // between clauses so HomePod plays one continuous, pop-free WAV stream.
+            let interClauseSilence = Data(repeating: 0, count: 2_400)
+            var combined = Data()
+            for idx in 0..<clauses.count {
+                guard let seg = results[idx], !seg.isEmpty else {
+                    throw Problem.message("分段合成播报音频缺失")
+                }
+                if idx > 0 {
+                    combined.append(interClauseSilence)
+                }
+                guard combined.count + seg.count <= maxBytes else {
+                    throw Problem.message("播报音频过长，已中止合成")
+                }
+                combined.append(seg)
+            }
+            guard combined.count >= 2 else {
+                throw Problem.message("未能合成有效的播报语音")
+            }
+            return combined
+        }
+
         do {
-            let pcm = try await collect(from: primary)
+            let pcm = try await synthesizeConcurrentIfMultiClause(from: primary)
             if ttsCache.canCache(text: trimmed) {
                 ttsCache.set(namespace: namespace, text: trimmed, pcm24k: pcm)
             }
@@ -1462,7 +1573,7 @@ final class LocalVoicePipeline {
         } catch {
             // If external local TTS daemon is down (after passing DataPolicy), gracefully fall back to offline Apple TTS.
             if ttsMode == .externalOpenAICompatible {
-                return try await collect(from: appleTTS)
+                return try await collectSingle(trimmed, from: appleTTS)
             }
             throw error
         }
@@ -1495,9 +1606,9 @@ final class LocalVoicePipeline {
         let prefix = "简体中文："
         let maxTotalChars = 200
         let builtInRooms = ["卧室", "小房间", "衣帽间", "客厅", "厨房", "过道"]
-        let controlVerbs = ["全关了", "都关掉", "打开", "调亮", "调暗", "暂停"]
-        let visionAndAnnounceWords = ["摄像头", "茶几", "播报", "默认音箱"]
-        let appAndScreenWords = ["浏览器", "Chrome", "Safari", "Orca", "腾讯视频", "Infuse", "屏幕"]
+        let controlVerbs = ["全关了", "都关掉", "打开", "调亮", "调暗", "暂停播放"]
+        let visionAndAnnounceWords = ["客厅摄像头", "茶几", "播报", "默认音箱", "家庭影院"]
+        let appAndScreenWords = ["浏览器", "Chrome", "Safari", "Orca", "优酷", "腾讯视频", "Infuse", "屏幕", "全屏", "生图", "画图", "涂鸦", "画板"]
 
         var fixedTerms = [String]()
         var seenFixed = Set<String>()

@@ -373,8 +373,10 @@ private enum CompatibleHTTP {
                 data = response.0
                 status = (response.1 as? HTTPURLResponse)?.statusCode ?? 0
             }
-        } catch is URLError {
-            try Task.checkCancellation()
+        } catch let urlErr as URLError {
+            if urlErr.code == .cancelled || Task.isCancelled {
+                throw CancellationError()
+            }
             throw Problem.message("无法连接兼容服务，请检查地址、服务状态及超时设置")
         }
         try Task.checkCancellation()
@@ -418,8 +420,10 @@ private enum CompatibleHTTP {
             }
         } catch is CancellationError {
             throw CancellationError()
-        } catch is URLError {
-            try Task.checkCancellation()
+        } catch let urlErr as URLError {
+            if urlErr.code == .cancelled || Task.isCancelled {
+                throw CancellationError()
+            }
             throw Problem.message("无法连接兼容服务，请检查地址、服务状态及超时设置")
         }
         try Task.checkCancellation()

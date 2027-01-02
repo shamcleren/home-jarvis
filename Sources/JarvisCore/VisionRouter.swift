@@ -91,6 +91,8 @@ public struct VisionResult: Equatable, Sendable {
     public let provider: String
     public let warning: Bool
     public let latencyMs: Int
+    public let captureLatencyMs: Int?
+    public let visionLatencyMs: Int?
     public let snapshotJPEG: Data?
     public let snapshotWidth: Int?
     public let snapshotHeight: Int?
@@ -102,6 +104,8 @@ public struct VisionResult: Equatable, Sendable {
         provider: String,
         warning: Bool = false,
         latencyMs: Int = 0,
+        captureLatencyMs: Int? = nil,
+        visionLatencyMs: Int? = nil,
         snapshotJPEG: Data? = nil,
         snapshotWidth: Int? = nil,
         snapshotHeight: Int? = nil
@@ -112,6 +116,8 @@ public struct VisionResult: Equatable, Sendable {
         self.provider = provider
         self.warning = warning
         self.latencyMs = max(0, latencyMs)
+        self.captureLatencyMs = captureLatencyMs
+        self.visionLatencyMs = visionLatencyMs
         self.snapshotJPEG = snapshotJPEG
         self.snapshotWidth = snapshotWidth
         self.snapshotHeight = snapshotHeight
@@ -459,11 +465,12 @@ public struct VisionRouter: Sendable {
         auditSource: AuditSource? = nil,
         auditQuestion: String? = nil,
         auditStore: AuditLogStore? = nil,
+        captureLatencyMs: Int? = nil,
         maxImageBytes: Int = VisionRouter.maxImageBytes
     ) async throws -> VisionResult {
         let started = ContinuousClock.now
         let cleanQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveQuestion = cleanQuestion.isEmpty ? "请帮我看看这张图里有什么关键信息。" : String(cleanQuestion.prefix(240))
+        let effectiveQuestion = cleanQuestion.isEmpty ? "请帮我看看这张图里有什么关键信息。" : String(cleanQuestion.prefix(400))
         let loggedQuestion = (auditQuestion ?? cleanQuestion).trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveAuditQuestion = loggedQuestion.isEmpty ? effectiveQuestion : String(loggedQuestion.prefix(240))
         let effectiveSource = auditSource ?? scene.auditSource
@@ -484,19 +491,23 @@ public struct VisionRouter: Sendable {
             warning: Bool = false,
             actionsExecuted: [String]? = nil
         ) async -> VisionResult {
-            let elapsed = Self.elapsedMs(since: started)
+            let visionElapsed = Self.elapsedMs(since: started)
+            let totalElapsed = (captureLatencyMs ?? 0) + visionElapsed
             let result = VisionResult(
                 answer: answer,
                 route: route,
                 outbound: outbound,
                 provider: provider,
                 warning: warning,
-                latencyMs: elapsed
+                latencyMs: totalElapsed,
+                captureLatencyMs: captureLatencyMs,
+                visionLatencyMs: visionElapsed
             )
             if let auditStore {
                 let recordedActions = actionsExecuted ?? [scene.label]
-                // Strictly log scene label + original question + answer text; NEVER log raw image bytes or base64 data.
-                let safeSummary = "[\(scene.label)] \(effectiveAuditQuestion) → \(answer)"
+                let timingTag = captureLatencyMs.map { "（抓帧 \($0)ms + 识图 \(visionElapsed)ms）" } ?? ""
+                // Strictly log scene label + original question + answer text + timing; NEVER log raw image bytes or base64 data.
+                let safeSummary = "[\(scene.label)]\(timingTag) \(effectiveAuditQuestion) → \(answer)"
                 await auditStore.record(AuditLogEntry(
                     memberName: memberName.isEmpty ? "默认成员" : memberName,
                     source: effectiveSource,
@@ -505,7 +516,7 @@ public struct VisionRouter: Sendable {
                     summary: safeSummary,
                     actionsExecuted: recordedActions,
                     verified: !warning && !recordedActions.isEmpty,
-                    latencyMs: elapsed,
+                    latencyMs: totalElapsed,
                     canceled: false
                 ))
             }
@@ -881,9 +892,15 @@ public struct VisionRouter: Sendable {
         }
 
         // 4. Analyze via unified DataPolicy-gated VisionRouter (zero base64 in audit log).
+        // Explicitly frame the prompt so the vision model NEVER contradicts the already-sent original photo
+        // with refusals like "我无法拍照或发送图片".
         let normalizedQuestion = SpokenChineseNormalizer.normalize(approved.question)
-        let analyzed = try await analyze(
+        let visionPrompt = Self.buildCameraVisionPrompt(
             question: normalizedQuestion,
+            sendPhoto: approved.sendPhoto
+        )
+        let analyzed = try await analyze(
+            question: visionPrompt,
             jpeg: snapshot.jpegData,
             scene: scene,
             policy: policy,
@@ -894,7 +911,8 @@ public struct VisionRouter: Sendable {
             memberName: memberName,
             auditSource: auditSource,
             auditQuestion: summaryQuestion,
-            auditStore: auditStore
+            auditStore: auditStore,
+            captureLatencyMs: snapshot.latencyMs
         )
         return VisionResult(
             answer: analyzed.answer,
@@ -903,10 +921,23 @@ public struct VisionRouter: Sendable {
             provider: analyzed.provider,
             warning: analyzed.warning,
             latencyMs: analyzed.latencyMs,
+            captureLatencyMs: snapshot.latencyMs,
+            visionLatencyMs: analyzed.visionLatencyMs,
             snapshotJPEG: approved.sendPhoto ? snapshot.jpegData : nil,
             snapshotWidth: approved.sendPhoto ? snapshot.width : nil,
             snapshotHeight: approved.sendPhoto ? snapshot.height : nil
         )
+    }
+
+    /// Frames camera snapshot prompts so the multimodal model knows the camera frame was already captured
+    /// (and original photo already delivered when `sendPhoto == true`) and never claims it cannot take/send photos.
+    public static func buildCameraVisionPrompt(question: String, sendPhoto: Bool) -> String {
+        let clean = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let core = clean.isEmpty ? "请描述画面中的关键情况。" : clean
+        if sendPhoto {
+            return "【系统已自动拍摄摄像头画面并将原图发送给用户。请直接客观描述画面里的真实情况，严禁回复「我无法拍照」「我无法发送图片」或类似拒绝语句】\(core)"
+        }
+        return "【以下是家庭摄像头刚拍摄的实时画面。请直接客观描述画面内容，切勿说无法拍照或无法查看画面】\(core)"
     }
 
     // MARK: - Default Read-Only Mac Display Screenshot

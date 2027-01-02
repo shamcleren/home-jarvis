@@ -347,8 +347,9 @@ final class RealtimeHub {
             mediaCaps.append("AI 画画生成图片调 \(CompatibleBrain.generateImageToolName)")
         }
         if !mediaCaps.isEmpty {
-            parts.append("富媒体下行（图/文件直发手机）：\(mediaCaps.joined(separator: "、"))；工具返回已发送后简短自然告知即可。")
+            parts.append("富媒体与内置画板分工：\(mediaCaps.joined(separator: "、"))。简单几何图形/示意图/大字提醒直接调内置 \(CompatibleBrain.macCanvasToolName)（0ms 秒画）；写实画作或按家里摄像头画面艺术涂鸦重绘（如「在 Mac 上涂鸦画一下家里现在的情况」）走「先 \(CompatibleBrain.cameraLookToolName) 看实景 → 再 \(CompatibleBrain.generateImageToolName)(show_on_mac: true)」（生图不可用时再降级到 \(CompatibleBrain.macCanvasToolName) 并诚实说明）；严禁绕道调用 mac_control / desktop_task 打开第三方画图软件。工具返回已发送后简短自然告知即可。")
         }
+        parts.append("常用词汇准确识别提醒：生图（非深图）、画图、涂鸦、画板、优酷、腾讯视频、全屏、暂停播放、客厅摄像头、家庭影院。")
         let speakerAliases = controller.effectiveAnnouncementSpeakerAliases
         if !speakerAliases.isEmpty {
             let defaultName = controller.resolvedDefaultAnnouncementSpeakerName
@@ -712,7 +713,9 @@ final class RealtimeHub {
                     "description": ["type": "string", "description": "情景动作描述"],
                     "camera_name": ["type": "string", "description": "摄像头别名"],
                     "privacy_zone": ["type": "boolean", "description": "是否设为隐私区"],
-                    "speaker_name": ["type": "string", "description": "默认播报音箱别名"]
+                    "speaker_name": ["type": "string", "description": "默认播报音箱别名"],
+                    "image_model": ["type": "string", "description": "生图模型（gpt-image-1/gpt-image-1-mini/gpt-image-1.5/dall-e-3）"],
+                    "image_size": ["type": "string", "description": "默认生图尺寸（1024x1024/1536x1024/1024x1536/auto）"]
                 ] as [String: Any],
                 "required": ["action"]
             ]
@@ -788,7 +791,7 @@ final class RealtimeHub {
         if let controller, controller.effectiveRichMediaCapabilities.canGenerateImage,
            let genImageTool = try? RealtimeTool(
             name: CompatibleBrain.generateImageToolName,
-            description: "根据用户描述用 AI 画画生成图片并发送到手机对话气泡（严格遵循本地/混合数据策略）。",
+            description: "根据用户描述用 AI 生图生成写实/艺术画作并发送到手机对话气泡（如需同步展示在 Mac 悬浮画板上请传 show_on_mac=true；严格遵循本地/混合数据策略）。",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -800,6 +803,10 @@ final class RealtimeHub {
                         "type": "string",
                         "enum": ImageGenerationSettings.supportedSizes,
                         "description": "可选画幅尺寸，默认 1024x1024"
+                    ],
+                    "show_on_mac": [
+                        "type": "boolean",
+                        "description": "用户要求在 Mac 屏幕/画板上展示生成图片时填 true"
                     ]
                 ] as [String: Any],
                 "required": ["prompt"]
@@ -811,7 +818,7 @@ final class RealtimeHub {
         if let controller, !controller.activeMemberRole.isRestricted,
            let canvasTool = try? RealtimeTool(
             name: CompatibleBrain.macCanvasToolName,
-            description: "在 Mac 桌面轻量悬浮画板本地秒画矢量图形（star/heart/circle/rect/arrow/polyline/text）或中文大字提醒卡片（同时同步图片气泡给手机）、投屏最近图片（show_last）或关闭画板（close）。",
+            description: "在 Mac 桌面轻量悬浮画板本地秒画简单几何矢量图形（star/heart/circle/rect/arrow/line/polyline/text）或中文大字提醒卡片（同时同步图片气泡给手机）、投屏最近图片（show_last）或关闭画板（close）。注意：写实画作或按摄像头实景重绘请用 generate_image(show_on_mac=true)，切勿打开第三方画图软件。",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -835,9 +842,25 @@ final class RealtimeHub {
                     ],
                     "shapes": [
                         "type": "array",
-                        "description": "可选图形数组，每项包含 kind(star/heart/circle/rect/arrow/polyline/line/text)、归一化坐标 x/y(0..1)、radius/color/fill 等",
-                        "items": ["type": "object"]
-                    ]
+                        "description": "可选图形数组（支持逐条容错）。示例：[{\"kind\":\"star\",\"x\":0.5,\"y\":0.45,\"radius\":0.2,\"color\":\"gold\",\"fill\":true}]",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "kind": ["type": "string", "enum": CanvasSketch.Shape.Kind.allCases.map(\.rawValue)],
+                                "x": ["type": "number"],
+                                "y": ["type": "number"],
+                                "width": ["type": "number"],
+                                "height": ["type": "number"],
+                                "radius": ["type": "number"],
+                                "toX": ["type": "number"],
+                                "toY": ["type": "number"],
+                                "text": ["type": "string"],
+                                "color": ["type": "string"],
+                                "fill": ["type": "boolean"],
+                                "lineWidth": ["type": "number"]
+                            ] as [String: Any]
+                        ] as [String: Any]
+                    ] as [String: Any]
                 ] as [String: Any],
                 "required": ["action"]
             ]
@@ -855,7 +878,7 @@ final class RealtimeHub {
             }
             if let announceTool = try? RealtimeTool(
                 name: CompatibleBrain.speakerAnnounceToolName,
-                description: "通过家庭 Home Assistant 音箱（如 HomePod / 通用 HA 音箱）播报语音或全屋广播（单次最多 80 字）。说「默认音箱」或未指定具体音箱时 target 留空。可用音箱：" + annotatedSpeakers.joined(separator: "、"),
+                description: "通过家庭 Home Assistant 音箱（如 HomePod / 通用 HA 音箱）播报简短口语语音或全屋广播（建议 1-2 句、列举不超过 3 项，最多 80 字，避免长清单拖慢合成）。说「默认音箱」或未指定具体音箱时 target 留空。可用音箱：" + annotatedSpeakers.joined(separator: "、"),
                 parameters: [
                     "type": "object",
                     "properties": [
@@ -1238,6 +1261,14 @@ final class RealtimeHub {
             }
             activeTurnID = turnID
             activeTurnSourceLink = link.id
+            // Immediate server receipt acknowledgement so iPhone knows the sketch/image arrived cleanly.
+            link.send(.toolStatus(
+                turnID: turnID,
+                label: "已收到图片/涂鸦，正在处理…",
+                activity: .looking,
+                completed: false,
+                observing: nil
+            ))
             let reply = await controller.handle(
                 .imageQuestion(question: question, jpeg: jpeg),
                 turnID: turnID,
@@ -1801,7 +1832,9 @@ final class RealtimeHub {
             description: args["description"] as? String,
             cameraName: args["camera_name"] as? String,
             privacyZone: args["privacy_zone"] as? Bool,
-            speakerName: args["speaker_name"] as? String
+            speakerName: args["speaker_name"] as? String,
+            imageModel: args["image_model"] as? String,
+            imageSize: args["image_size"] as? String
         )
         let utterance = turnUserTranscript[turnID] ?? action.label
         do {
@@ -1904,6 +1937,7 @@ final class RealtimeHub {
         guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
         let prompt = (args["prompt"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let size = args["size"] as? String
+        let showOnMac = (args["show_on_mac"] as? Bool) ?? false
         let utterance = turnUserTranscript[turnID] ?? prompt
         emitToolStatus(turnID: turnID, label: "正在为你画图…", activity: .acting, completed: false)
         do {
@@ -1911,6 +1945,7 @@ final class RealtimeHub {
             let result = try await controller.performGenerateImage(
                 prompt: prompt,
                 size: size,
+                showOnMac: showOnMac,
                 utterance: utterance,
                 source: .iphone
             )
@@ -1921,11 +1956,13 @@ final class RealtimeHub {
             return Self.json([
                 "ok": !result.warning,
                 "photo_sent": result.attachment != nil,
+                "shown_on_mac": showOnMac && result.attachment != nil,
                 "spoken": result.answer
             ])
         } catch {
-            emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .acting, completed: true)
-            return Self.json(["ok": false, "error": error.localizedDescription])
+            let safeError = AuditRedactor.redact(error.localizedDescription, maxLength: 160)
+            emitToolStatus(turnID: turnID, label: safeError, activity: .acting, completed: true)
+            return Self.json(["ok": false, "photo_sent": false, "error": safeError])
         }
     }
 
@@ -1937,18 +1974,17 @@ final class RealtimeHub {
         }
         let utterance = turnUserTranscript[turnID] ?? action.label
         let spec: CanvasSketch.Spec?
+        var renderedShapeCount = 0
+        var droppedShapeCount = 0
         if action == .draw {
-            var shapes: [CanvasSketch.Shape] = []
-            if let rawShapes = args["shapes"],
-               let shapeBytes = try? JSONSerialization.data(withJSONObject: rawShapes),
-               let decoded = try? JSONDecoder().decode([CanvasSketch.Shape].self, from: shapeBytes) {
-                shapes = decoded
-            }
+            let lossy = CanvasSketch.Shape.decodeLossy(from: args["shapes"])
+            renderedShapeCount = lossy.shapes.count
+            droppedShapeCount = lossy.droppedCount
             spec = CanvasSketch.Spec(
                 title: args["title"] as? String,
                 body: args["body"] as? String,
                 theme: CanvasSketch.Theme.parse(args["theme"] as? String),
-                shapes: shapes
+                shapes: lossy.shapes
             )
         } else {
             spec = nil
@@ -1968,8 +2004,27 @@ final class RealtimeHub {
         return Self.json([
             "ok": !result.warning,
             "photo_sent": result.attachment != nil,
+            "shapes_rendered": renderedShapeCount,
+            "shapes_dropped": droppedShapeCount,
             "spoken": result.answer
         ])
+    }
+
+    /// Pushes a Mac-side hand-drawn canvas image to all connected iPhone clients as a rich-media bubble.
+    func broadcastCanvasImage(_ imageData: Data, caption: String) {
+        guard !imageData.isEmpty, !links.isEmpty else { return }
+        let isPNG = imageData.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47])
+        guard let attachment = try? MediaAttachment.validated(
+            kind: .image,
+            filename: isPNG ? "mac-sketch.png" : "mac-sketch.jpg",
+            mimeType: isPNG ? "image/png" : "image/jpeg",
+            data: imageData,
+            caption: caption
+        ) else { return }
+        let pushTurnID = UUID()
+        let fb = Feedback("已从 Mac 悬浮画板同步涂鸦到手机。", answer: "已从 Mac 悬浮画板同步涂鸦到手机。", actions: [caption])
+        broadcast(.mediaAttachment(turnID: pushTurnID, attachment: attachment))
+        broadcast(.turnDone(turnID: pushTurnID, feedback: fb))
     }
 
     private func emitAttachment(turnID: UUID, attachment: MediaAttachment) {
@@ -2447,12 +2502,28 @@ final class RealtimeHub {
             return Self.json(["ok": false, "error": "不支持的媒体动作：\(action)"])
         }
         emitToolStatus(turnID: turnID, label: "处理媒体控制…", activity: .acting, completed: false)
+        let utterance = turnUserTranscript[turnID] ?? ""
         do {
-            let output = try await controller.performMediaTool(call)
+            let output = try await controller.performMediaTool(call, utterance: utterance)
+            let isUnverifiedFallback = output.contains("未检测到活跃的视频播放窗口")
             emitToolStatus(turnID: turnID, label: output, activity: .acting, completed: true)
-            return Self.json(["ok": true, "detail": output])
+            return Self.json([
+                "ok": true,
+                "verified": !isUnverifiedFallback,
+                "detail": output,
+                "instruction": isUnverifiedFallback
+                    ? "未定位到具体活跃播放器，请如实向用户说明已尝试发送媒体键但未确认命中播放源，切勿声称已暂停。"
+                    : "请根据 detail 如实简短回复用户。"
+            ])
         } catch {
-            return Self.json(["ok": false, "error": error.localizedDescription])
+            let err = error.localizedDescription
+            emitToolStatus(turnID: turnID, label: err, activity: .acting, completed: true)
+            return Self.json([
+                "ok": false,
+                "verified": false,
+                "error": err,
+                "instruction": "媒体控制失败，请如实告知用户错误原因，严禁声称已暂停或已执行。"
+            ])
         }
     }
 

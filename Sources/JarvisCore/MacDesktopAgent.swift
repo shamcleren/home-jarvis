@@ -1043,6 +1043,13 @@ public struct MacDesktopAgent: Sendable {
             Task.isCancelled || (config.cancellationToken?.isCancelled ?? false)
         }
 
+        func isCancellationError(_ error: Error) -> Bool {
+            if error is CancellationError || isCancelledNow() { return true }
+            if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+            let nsErr = error as NSError
+            return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+        }
+
         for stepNum in 1...config.maxSteps {
             if isCancelledNow() {
                 let msg = executedSteps.isEmpty ? "已按要求停止桌面操作。" : "已停止后续桌面操作（已完成 \(executedSteps.count) 步）。"
@@ -1065,17 +1072,18 @@ public struct MacDesktopAgent: Sendable {
                 } else {
                     observation = try await NativeDesktopObserver.capture()
                 }
-            } catch is CancellationError {
-                let msg = "已按要求停止桌面操作。"
-                return await finish(
-                    status: .cancelled,
-                    summary: msg,
-                    steps: executedSteps,
-                    route: lastRoute,
-                    outbound: lastOutbound,
-                    provider: lastProvider
-                )
             } catch {
+                if isCancellationError(error) {
+                    let msg = executedSteps.isEmpty ? "已按要求停止桌面操作。" : "已停止后续桌面操作（已完成 \(executedSteps.count) 步）。"
+                    return await finish(
+                        status: .cancelled,
+                        summary: msg,
+                        steps: executedSteps,
+                        route: lastRoute,
+                        outbound: lastOutbound,
+                        provider: lastProvider
+                    )
+                }
                 let msg = error.localizedDescription
                 return await finish(
                     status: .failed(reason: msg),
@@ -1135,17 +1143,18 @@ public struct MacDesktopAgent: Sendable {
                 } else {
                     planResult = try await planWithVisionRouter(context: planContext, config: config)
                 }
-            } catch is CancellationError {
-                let msg = "已按要求停止桌面操作。"
-                return await finish(
-                    status: .cancelled,
-                    summary: msg,
-                    steps: executedSteps,
-                    route: lastRoute,
-                    outbound: lastOutbound,
-                    provider: lastProvider
-                )
             } catch {
+                if isCancellationError(error) {
+                    let msg = executedSteps.isEmpty ? "已按要求停止桌面操作。" : "已停止后续桌面操作（已完成 \(executedSteps.count) 步）。"
+                    return await finish(
+                        status: .cancelled,
+                        summary: msg,
+                        steps: executedSteps,
+                        route: lastRoute,
+                        outbound: lastOutbound,
+                        provider: lastProvider
+                    )
+                }
                 let msg = error.localizedDescription
                 return await finish(
                     status: .failed(reason: msg),
@@ -1290,17 +1299,18 @@ public struct MacDesktopAgent: Sendable {
                     succeeded: true
                 ))
                 progress?(stepSummary, true)
-            } catch is CancellationError {
-                let msg = "已按要求停止桌面操作。"
-                return await finish(
-                    status: .cancelled,
-                    summary: msg,
-                    steps: executedSteps,
-                    route: lastRoute,
-                    outbound: lastOutbound,
-                    provider: lastProvider
-                )
             } catch {
+                if isCancellationError(error) {
+                    let msg = executedSteps.isEmpty ? "已按要求停止桌面操作。" : "已停止后续桌面操作（已完成 \(executedSteps.count) 步）。"
+                    return await finish(
+                        status: .cancelled,
+                        summary: msg,
+                        steps: executedSteps,
+                        route: lastRoute,
+                        outbound: lastOutbound,
+                        provider: lastProvider
+                    )
+                }
                 guardNote = "上一步执行失败（\(error.localizedDescription)），请重新观察画面调整策略或客观回报受阻原因。"
                 executedSteps.append(DesktopAgentStepRecord(
                     stepNumber: stepNum,

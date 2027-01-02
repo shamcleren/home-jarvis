@@ -22,6 +22,8 @@ import VisionKit
     private var activeTurnID: UUID? { turn.activeTurnID }
     private var timeout: Task<Void, Never>?
     private var commitTimeout: Task<Void, Never>?
+    private var imageDeliveryTimeout: Task<Void, Never>?
+    private var pendingImageDelivery: (turnID: UUID, callback: (SketchDeliveryState) -> Void)?
     private var wasConnected = false
 
     var pairing: Pairing?
@@ -112,6 +114,7 @@ import VisionKit
                 } else if previouslyConnected && self.sending {
                     self.commitTimeout?.cancel()
                     self.commitTimeout = nil
+                    self.failPendingImageDelivery(message)
                     self.sending = false
                     if let id = self.activeTurnID {
                         self.history.finishTurn(id: id, feedback: Feedback(message, warning: true))
@@ -460,24 +463,108 @@ import VisionKit
         }
     }
 
-    func sendImageQuestion(_ question: String, jpeg: Data) {
-        guard pairing != nil, !sending, !stopping, !jpeg.isEmpty else { return }
+    func sendImageQuestion(
+        _ question: String,
+        jpeg: Data,
+        onDeliveryChange: ((SketchDeliveryState) -> Void)? = nil
+    ) {
+        guard pairing != nil else {
+            onDeliveryChange?(.failed("尚未配对 Mac，请先扫码配对后再发送。"))
+            return
+        }
+        guard !jpeg.isEmpty else {
+            onDeliveryChange?(.failed("图片合成结果为空，请重试。"))
+            return
+        }
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let prompt = trimmed.isEmpty ? "请帮我看看这张图里有什么关键信息。" : String(trimmed.prefix(240))
         errorHint = nil
+        // Cleanly release any stopping/recording voice state so the sketch frame is NEVER silently swallowed.
+        if recording { cancelRecording() }
+        if stopping { stopping = false }
+        voice.interruptPlayback()
+        scene = nil
+        pending = nil
+        feedback = nil
+
+        onDeliveryChange?(.sending)
+
         if connectionState == .connected {
-            voice.interruptPlayback()
-            scene = nil
-            pending = nil
-            feedback = nil
             let turnID = UUID()
             turn.begin(turnID, recording: false)
             sending = true
-            history.beginTurn(id: turnID, request: "[图片] " + prompt, stage: "我来看看这张图…", activity: .looking)
+            history.beginTurn(id: turnID, request: "[图片] " + prompt, stage: "正在发送涂鸦/图片到 Mac…", activity: .looking)
+            if let onDeliveryChange {
+                imageDeliveryTimeout?.cancel()
+                pendingImageDelivery = (turnID: turnID, callback: onDeliveryChange)
+                imageDeliveryTimeout = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                    guard let self, self.pendingImageDelivery?.turnID == turnID else { return }
+                    self.failPendingImageDelivery("发送超时，未收到 Mac 回执，请点重试发送。")
+                }
+            }
             persistent.sendControl(.imageTurn(turnID: turnID, question: prompt, jpeg: jpeg))
-            status = "我来看看这张图…"
+            status = "正在发送涂鸦/图片到 Mac…"
         } else {
-            sendLegacy(.imageQuestion(question: prompt, jpeg: jpeg))
+            sendLegacyImageQuestion(prompt: prompt, jpeg: jpeg, onDeliveryChange: onDeliveryChange)
+        }
+    }
+
+    private func acknowledgePendingImageDelivery(for turnID: UUID) {
+        guard let pending = pendingImageDelivery, pending.turnID == turnID else { return }
+        imageDeliveryTimeout?.cancel()
+        imageDeliveryTimeout = nil
+        pendingImageDelivery = nil
+        pending.callback(.delivered)
+    }
+
+    private func failPendingImageDelivery(_ reason: String) {
+        guard let pending = pendingImageDelivery else { return }
+        imageDeliveryTimeout?.cancel()
+        imageDeliveryTimeout = nil
+        pendingImageDelivery = nil
+        pending.callback(.failed(reason))
+    }
+
+    private func sendLegacyImageQuestion(
+        prompt: String,
+        jpeg: Data,
+        onDeliveryChange: ((SketchDeliveryState) -> Void)?
+    ) {
+        guard let pairing else {
+            onDeliveryChange?(.failed("尚未配对 Mac。"))
+            return
+        }
+        scene = nil
+        sending = true
+        feedback = nil
+        pending = nil
+        history.begin("[图片] " + prompt)
+        status = "正在连接 Mac 发送涂鸦…"
+        client.send(.imageQuestion(question: prompt, jpeg: jpeg), to: pairing) { [weak self] update in
+            self?.history.update(update)
+            self?.feedback = update
+            self?.status = update.answer ?? update.message
+        } done: { [weak self] reply in
+            guard let self else { return }
+            self.sending = false
+            self.feedback = reply
+            if let reply {
+                self.status = reply.answer ?? reply.message
+                self.history.update(reply)
+                self.pending = reply.pending
+                self.scene = reply.phoneScene
+                if reply.warning == true {
+                    onDeliveryChange?(.failed(reply.answer ?? reply.message))
+                } else {
+                    onDeliveryChange?(.delivered)
+                }
+            } else {
+                let err = self.client.failure ?? "未收到 Mac 答复，请检查连接后重试。"
+                self.status = err
+                self.history.update(Feedback(err, warning: true))
+                onDeliveryChange?(.failed(err))
+            }
         }
     }
 
@@ -541,6 +628,7 @@ import VisionKit
         case .toolStatus(let turnID, let label, let activity, let completed, let observing):
             guard activeTurnID == nil || activeTurnID == turnID else { return }
             turn.acknowledge(turnID)
+            acknowledgePendingImageDelivery(for: turnID)
             if history.turns.firstIndex(where: { $0.id == turnID }) == nil {
                 history.beginTurn(id: turnID, request: "后台任务", stage: label, activity: activity)
             }
@@ -554,6 +642,11 @@ import VisionKit
 
         case .turnDone(let turnID, let reply):
             guard activeTurnID == nil || activeTurnID == turnID else { return }
+            if reply.warning == true {
+                failPendingImageDelivery(reply.answer ?? reply.message)
+            } else {
+                acknowledgePendingImageDelivery(for: turnID)
+            }
             if recording { voice.stopCapture(flush: false) }
             commitTimeout?.cancel()
             commitTimeout = nil
@@ -621,6 +714,7 @@ import VisionKit
             guard !recording else { return }
             commitTimeout?.cancel()
             commitTimeout = nil
+            failPendingImageDelivery(message)
             sending = false
             errorHint = message
             status = message
@@ -896,8 +990,8 @@ private struct RemoteScreen: View {
                 if phone.history.turns.isEmpty {
                     suggestions
                 } else {
-                    RemoteThread(history: phone.history) { question, jpeg in
-                        phone.sendImageQuestion(question, jpeg: jpeg)
+                    RemoteThread(history: phone.history) { question, jpeg, onDelivery in
+                        phone.sendImageQuestion(question, jpeg: jpeg, onDeliveryChange: onDelivery)
                     }
                 }
                 controls.padding(.top, 12)
@@ -980,11 +1074,18 @@ private struct RemoteScreen: View {
             SketchAnnotationSheet(
                 baseImage: nil,
                 onCancel: { showBlankSketch = false },
-                onSend: { question, jpeg in
-                    showBlankSketch = false
+                onSend: { question, jpeg, onDelivery in
                     writing = false
                     keyboard = false
-                    phone.sendImageQuestion(question, jpeg: jpeg)
+                    phone.sendImageQuestion(question, jpeg: jpeg) { state in
+                        onDelivery(state)
+                        if case .delivered = state {
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(350))
+                                showBlankSketch = false
+                            }
+                        }
+                    }
                 }
             )
         }
@@ -1188,7 +1289,7 @@ private struct RemoteScreen: View {
                             showBlankSketch = true
                         } label: {
                             icon("scribble.variable")
-                        }.accessibilityLabel("打开随手画板").disabled(locked)
+                        }.accessibilityLabel("打开涂鸦画板").disabled(phone.pairing == nil || phone.recording)
                         holdButton
                         Button { Task { await phone.toggleTalk() } } label: {
                             icon(phone.talk.enabled ? "waveform.circle.fill" : "waveform", active: phone.talk.enabled)
@@ -1198,7 +1299,7 @@ private struct RemoteScreen: View {
                     HStack(spacing: 10) {
                         Text("键盘").frame(width: 44)
                         Text("拍图").frame(width: 44)
-                        Text("画板").frame(width: 44)
+                        Text("涂鸦").frame(width: 44)
                         Spacer()
                         Text(phone.talk.enabled ? "免按键中" : "免按键").frame(width: 50)
                     }.font(.caption).foregroundStyle(Palette.subtle)

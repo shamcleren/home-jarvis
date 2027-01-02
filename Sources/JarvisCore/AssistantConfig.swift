@@ -120,6 +120,7 @@ public enum AssistantConfigAction: String, CaseIterable, Codable, Sendable {
     case saveRoutine = "save_routine"
     case manageCamera = "manage_camera"
     case setAnnouncementSpeaker = "set_announcement_speaker"
+    case setImageConfig = "set_image_config"
 
     public var label: String {
         switch self {
@@ -132,6 +133,7 @@ public enum AssistantConfigAction: String, CaseIterable, Codable, Sendable {
         case .saveRoutine: "保存复合情景"
         case .manageCamera: "管理摄像头隐私区"
         case .setAnnouncementSpeaker: "切换默认播报音箱"
+        case .setImageConfig: "调整图像生成配置"
         }
     }
 
@@ -201,6 +203,10 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
     public let privacyZone: Bool?
     public let speakerName: String?
 
+    // set_image_config
+    public let imageModel: String?
+    public let imageSize: String?
+
     public init(
         action: AssistantConfigAction,
         userTitle: String? = nil,
@@ -228,7 +234,9 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         description: String? = nil,
         cameraName: String? = nil,
         privacyZone: Bool? = nil,
-        speakerName: String? = nil
+        speakerName: String? = nil,
+        imageModel: String? = nil,
+        imageSize: String? = nil
     ) {
         self.action = action
         self.userTitle = userTitle
@@ -257,6 +265,8 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         self.cameraName = cameraName
         self.privacyZone = privacyZone
         self.speakerName = speakerName
+        self.imageModel = imageModel
+        self.imageSize = imageSize
     }
 
     public func encodedText() throws -> String {
@@ -598,11 +608,52 @@ public enum ConversationalConfigParser {
             "查看当前设置", "当前设置", "查看设置", "看看设置", "我的设置",
             "现在是什么模式", "现在什么模式", "现在什么设置", "当前什么模式",
             "现在是什么配置", "现在用的什么模型", "当前状态摘要",
+            "查看生图模型", "生图用的什么模型", "画图用的什么模型", "现在生图模型",
             "远程连接状态", "tailscale开了吗", "tailscale远程开了吗", "离家远程开了吗"
         ]
         let lowerCompact = compact.lowercased()
         if summaryPhrases.contains(where: lowerCompact.contains) {
             return AssistantConfigPayload(action: .getSummary)
+        }
+
+        // 1.2. Image generation model & default size configuration ("把生图模型改成 gpt-image-1-mini" / "生图尺寸设为 1536x1024")
+        let imageConfigMarkers = ["生图模型", "画图模型", "图像模型", "生图尺寸", "画图尺寸", "图像尺寸", "出图尺寸", "生图大小"]
+        if imageConfigMarkers.contains(where: { lowerCompact.contains($0) }) {
+            var matchedModel: String?
+            for candidate in ["gpt-image-1-mini", "gpt-image-1.5", "gpt-image-1", "dall-e-3"] {
+                if lowerCompact.contains(candidate) {
+                    matchedModel = candidate
+                    break
+                }
+            }
+            if matchedModel == nil, lowerCompact.contains("dalle3") || lowerCompact.contains("dalle-3") {
+                matchedModel = "dall-e-3"
+            }
+            var matchedSize: String?
+            for size in ["1024x1536", "1536x1024", "1024x1024", "auto"] {
+                if lowerCompact.contains(size) {
+                    matchedSize = size
+                    break
+                }
+            }
+            if matchedSize == nil {
+                if lowerCompact.contains("横屏") || lowerCompact.contains("横图") || lowerCompact.contains("宽屏") {
+                    matchedSize = "1536x1024"
+                } else if lowerCompact.contains("竖屏") || lowerCompact.contains("竖图") {
+                    matchedSize = "1024x1536"
+                } else if lowerCompact.contains("方图") || lowerCompact.contains("正方形") {
+                    matchedSize = "1024x1024"
+                } else if lowerCompact.contains("自动尺寸") || lowerCompact.contains("默认自动") {
+                    matchedSize = "auto"
+                }
+            }
+            if matchedModel != nil || matchedSize != nil {
+                return AssistantConfigPayload(
+                    action: .setImageConfig,
+                    imageModel: matchedModel,
+                    imageSize: matchedSize
+                )
+            }
         }
 
         // 1.5. Tailscale / remote-to-home connection toggles (zero cloud AI egress)

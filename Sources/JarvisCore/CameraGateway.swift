@@ -543,6 +543,7 @@ public struct CameraGatewayClient: Sendable {
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
         config.connectionProxyDictionary = [:]
+        config.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: config, delegate: NoCloudRedirect(), delegateQueue: nil)
     }()
 

@@ -41,30 +41,207 @@ extension Command {
         return event
     }
 
-    public static func perform(_ call: ToolCall, target: NSRunningApplication?) async throws -> String {
-        guard call.valid, call.action.media else { throw Problem.message("无效的媒体操作") }
-        guard AXIsProcessTrusted() else { throw Problem.message("请在控制台授权辅助功能，以便发送媒体键") }
-        if call.action == .seek { return try await seek(call.value, target:target) }
-        // QQLive's standalone player does not consistently subscribe to macOS media keys.
-        // Space is scoped to that process and only used with the playback window itself focused.
-        if call.action == .play || call.action == .pause,
-           let front = NSWorkspace.shared.frontmostApplication {
-            let app = front.processIdentifier == getpid() ? target : front
-            if let app, app.bundleIdentifier == "com.tencent.tenvideo" {
-                try await Desktop.activate(app)
-                if videoFocused(app) {
-                    try key(49,in:app)
-                    return "已向腾讯视频播放窗口发送播放 / 暂停快捷键"
-                }
+    /// Normalized metadata for an active/running macOS app used by deterministic player selection (100% unit-testable).
+    public struct RunningAppInfo: Equatable, Sendable {
+        public let bundleID: String
+        public let localizedName: String
+        public let isActive: Bool
+        public let isHidden: Bool
+        public let isTerminated: Bool
+
+        public init(
+            bundleID: String,
+            localizedName: String,
+            isActive: Bool = false,
+            isHidden: Bool = false,
+            isTerminated: Bool = false
+        ) {
+            self.bundleID = bundleID
+            self.localizedName = localizedName
+            self.isActive = isActive
+            self.isHidden = isHidden
+            self.isTerminated = isTerminated
+        }
+    }
+
+    public static let dedicatedVideoBundles: Set<String> = [
+        "com.youku.mac", "com.youku.Youku", "com.alibaba.youku",
+        "com.iqiyi.player", "com.qiyi.video",
+        "com.tencent.tenvideo",
+        "tv.danmaku.bili", "com.bilibili.bilibili",
+        "com.colliderli.iina",
+        "org.videolan.vlc",
+        "com.firecore.infuse", "com.firecore.infuse-mac",
+        "com.apple.TV"
+    ]
+
+    public static let browserPlayerBundles: Set<String> = [
+        "com.apple.Safari", "com.google.Chrome", "org.mozilla.firefox", "com.microsoft.edgemac"
+    ]
+
+    public static let quickTimeBundleID = "com.apple.QuickTimePlayerX"
+
+    public static func isDedicatedVideoPlayer(_ bundleID: String) -> Bool {
+        let lower = bundleID.lowercased()
+        if dedicatedVideoBundles.contains(where: { $0.lowercased() == lower }) { return true }
+        return lower.contains("youku") || lower.contains("iqiyi") || lower.contains("tenvideo") || lower.contains("bilibili")
+    }
+
+    public static func isRecognizedVideoOrBrowser(_ bundleID: String) -> Bool {
+        isDedicatedVideoPlayer(bundleID)
+            || browserPlayerBundles.contains(bundleID)
+            || bundleID == quickTimeBundleID
+    }
+
+    /// Deterministically selects the right video player for targeted pause/play/fullscreen:
+    /// 1) Frontmost recognized video/browser app;
+    /// 2) Most recently Jarvis-controlled app (`recentTarget`) if still running;
+    /// 3) Running visible dedicated video client (Youku/iQIYI/Tencent/Bilibili/IINA/VLC/Infuse/TV);
+    /// 4) Running visible browser (Safari/Chrome).
+    /// NEVER silently picks an inactive/background QuickTime Player!
+    public static func selectTargetVideoPlayer(
+        frontmost: RunningAppInfo?,
+        recentTarget: RunningAppInfo?,
+        runningApps: [RunningAppInfo]
+    ) -> RunningAppInfo? {
+        if let frontmost, !frontmost.isTerminated, isRecognizedVideoOrBrowser(frontmost.bundleID) {
+            return frontmost
+        }
+        if let recentTarget, !recentTarget.isTerminated, isRecognizedVideoOrBrowser(recentTarget.bundleID) {
+            if recentTarget.bundleID != quickTimeBundleID || !recentTarget.isHidden {
+                return recentTarget
             }
         }
-        let pair = try [true,false].map { pressed -> CGEvent in
-            guard let key = try event(call.action,down:pressed).cgEvent else { throw Problem.message("无法创建媒体键") }
+        if let dedicated = runningApps.first(where: {
+            !$0.isTerminated && !$0.isHidden && isDedicatedVideoPlayer($0.bundleID)
+        }) {
+            return dedicated
+        }
+        if let browser = runningApps.first(where: {
+            !$0.isTerminated && !$0.isHidden && browserPlayerBundles.contains($0.bundleID)
+        }) {
+            return browser
+        }
+        return nil
+    }
+
+    public static func perform(_ call: ToolCall, target: NSRunningApplication?) async throws -> String {
+        try await perform(call, target: target, exitFullScreenOnPause: false)
+    }
+
+    public static func perform(
+        _ call: ToolCall,
+        target: NSRunningApplication?,
+        exitFullScreenOnPause: Bool
+    ) async throws -> String {
+        guard call.valid, call.action.media else { throw Problem.message("无效的媒体操作") }
+        guard AXIsProcessTrusted() else { throw Problem.message("请在控制台授权辅助功能，以便发送媒体键") }
+        if call.action == .seek { return try await seek(call.value, target: target) }
+
+        if call.action == .play || call.action == .pause {
+            let workspace = NSWorkspace.shared
+            let ownPID = getpid()
+            let frontApp = workspace.frontmostApplication.flatMap { $0.processIdentifier == ownPID ? nil : $0 }
+            let runningRegular = workspace.runningApplications.filter {
+                $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != ownPID
+            }
+
+            func toInfo(_ app: NSRunningApplication) -> RunningAppInfo {
+                RunningAppInfo(
+                    bundleID: app.bundleIdentifier ?? "",
+                    localizedName: app.localizedName ?? "",
+                    isActive: app.isActive,
+                    isHidden: app.isHidden,
+                    isTerminated: app.isTerminated
+                )
+            }
+
+            let chosenInfo = selectTargetVideoPlayer(
+                frontmost: frontApp.map(toInfo),
+                recentTarget: target.flatMap { $0.isTerminated ? nil : toInfo($0) },
+                runningApps: runningRegular.map(toInfo)
+            )
+            if let chosenInfo,
+               let chosenApp = runningRegular.first(where: { ($0.bundleIdentifier ?? "") == chosenInfo.bundleID }) ?? target {
+                let appName = chosenApp.localizedName ?? chosenInfo.localizedName
+                try await Desktop.activate(chosenApp)
+                let verb = call.action == .pause ? "暂停" : "播放"
+                if triggerAXPlayPauseButton(in: chosenApp, preferPause: call.action == .pause) {
+                    var note = "已在「\(appName)」执行\(verb)控制"
+                    if exitFullScreenOnPause, call.action == .pause, fullScreen(chosenApp) == true {
+                        _ = try? await MacAction.exitFullScreen.perform(target: chosenApp, foreground: chosenApp, automatic: true)
+                        note += "并退出全屏"
+                    }
+                    return note
+                }
+                if !isTextInputFocused(in: chosenApp) {
+                    try key(49, in: chosenApp)
+                    var note = "已向「\(appName)」播放窗口发送\(verb)控制（空格键）"
+                    if exitFullScreenOnPause, call.action == .pause, fullScreen(chosenApp) == true {
+                        _ = try? await MacAction.exitFullScreen.perform(target: chosenApp, foreground: chosenApp, automatic: true)
+                        note += "并退出全屏"
+                    }
+                    return note
+                }
+                throw Problem.message("「\(appName)」当前焦点在输入框内，未能直接\(verb)，请先切回视频播放画面。")
+            }
+        }
+
+        let pair = try [true, false].map { pressed -> CGEvent in
+            guard let key = try event(call.action, down: pressed).cgEvent else { throw Problem.message("无法创建媒体键") }
             return key
         }
-        for event in pair { event.post(tap:.cghidEventTap) }
+        for event in pair { event.post(tap: .cghidEventTap) }
         let name = call.action == .nextTrack ? "下一曲" : call.action == .previousTrack ? "上一曲" : "播放 / 暂停"
+        if call.action == .pause || call.action == .play {
+            return "未检测到活跃的视频播放窗口，已尝试发送系统全局媒体键（\(name)），若未生效请确认播放器窗口可见。"
+        }
         return "已发送全局媒体键 · " + name + "，由当前播放器响应"
+    }
+
+    private static func isTextInputFocused(in app: NSRunningApplication) -> Bool {
+        let owner = AXUIElementCreateApplication(app.processIdentifier)
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(owner, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
+        var role: CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(raw as! AXUIElement, kAXRoleAttribute as CFString, &role)
+        return ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role as? String ?? "")
+    }
+
+    private static func triggerAXPlayPauseButton(in app: NSRunningApplication, preferPause: Bool) -> Bool {
+        guard let window = focusedWindow(app) else { return false }
+        let targetWords = preferPause
+            ? ["暂停", "pause", "停止播放"]
+            : ["播放", "继续播放", "play"]
+        var queue: [AXUIElement] = [window]
+        var idx = 0
+        while idx < queue.count && idx < 180 {
+            let node = queue[idx]
+            idx += 1
+            var roleRaw: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleRaw)
+            let role = roleRaw as? String ?? ""
+            if role == "AXButton" || role == "AXMenuItem" {
+                var titleRaw: CFTypeRef?
+                var descRaw: CFTypeRef?
+                _ = AXUIElementCopyAttributeValue(node, kAXTitleAttribute as CFString, &titleRaw)
+                _ = AXUIElementCopyAttributeValue(node, kAXDescriptionAttribute as CFString, &descRaw)
+                let combined = ((titleRaw as? String ?? "") + " " + (descRaw as? String ?? "")).lowercased()
+                if targetWords.contains(where: { combined.contains($0) }) {
+                    if AXUIElementPerformAction(node, kAXPressAction as CFString) == .success {
+                        return true
+                    }
+                }
+            }
+            var childrenRaw: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRaw) == .success,
+               let children = childrenRaw as? [AXUIElement] {
+                let remaining = 180 - queue.count
+                if remaining > 0 { queue.append(contentsOf: children.prefix(remaining)) }
+            }
+        }
+        return false
     }
 
     /// Verify the focused player, not an animated poster on the search page.
@@ -86,13 +263,60 @@ extension Command {
     public static func isMovieWindow(_ app:NSRunningApplication) -> Bool {
         guard app.isActive, AXIsProcessTrusted(), let bundle = app.bundleIdentifier else { return false }
         if bundle == "com.tencent.tenvideo" { return videoFocused(app) }
+        if isDedicatedVideoPlayer(bundle) {
+            return focusedWindow(app) != nil
+        }
+        if browserPlayerBundles.contains(bundle) {
+            return focusedWindow(app) != nil
+        }
         // A visible player name alone cannot distinguish its library, settings or an audio file.
-        guard ["com.apple.QuickTimePlayerX","com.colliderli.iina","org.videolan.vlc","com.firecore.infuse","com.firecore.infuse-mac"].contains(bundle),
+        guard bundle == quickTimeBundleID,
               let window = focusedWindow(app) else { return false }
         var raw:CFTypeRef?
         guard AXUIElementCopyAttributeValue(window,kAXDocumentAttribute as CFString,&raw) == .success,
               let document = raw as? String, let url = URL(string:document), url.isFileURL else { return false }
         return ["mp4","m4v","mov","mkv","avi","webm","mpg","mpeg","m2ts"].contains(url.pathExtension.lowercased())
+    }
+
+    /// Expands the active or preferred video player window into fullscreen without ever switching to an unrelated app.
+    public static func expandActiveVideoPlayer(
+        preferredAppName: String? = nil,
+        fallbackTarget: NSRunningApplication? = nil
+    ) async throws -> String? {
+        try Task.checkCancellation()
+        guard AXIsProcessTrusted() else { return nil }
+        let workspace = NSWorkspace.shared
+        let ownPID = getpid()
+        let running = workspace.runningApplications.filter {
+            $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != ownPID
+        }
+        let targetApp: NSRunningApplication?
+        if let preferred = preferredAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !preferred.isEmpty {
+            let key = preferred.lowercased().filter { !$0.isWhitespace }
+            targetApp = running.first(where: {
+                let n = ($0.localizedName ?? "").lowercased().filter { !$0.isWhitespace }
+                let b = ($0.bundleIdentifier ?? "").lowercased()
+                return n.contains(key) || key.contains(n) && !n.isEmpty || b.contains(key)
+            }) ?? workspace.frontmostApplication.flatMap { $0.processIdentifier == ownPID ? nil : $0 }
+        } else {
+            let front = workspace.frontmostApplication.flatMap { $0.processIdentifier == ownPID ? nil : $0 }
+            if let front, isRecognizedVideoOrBrowser(front.bundleIdentifier ?? "") {
+                targetApp = front
+            } else if let fallbackTarget, !fallbackTarget.isTerminated, isRecognizedVideoOrBrowser(fallbackTarget.bundleIdentifier ?? "") {
+                targetApp = fallbackTarget
+            } else {
+                targetApp = nil
+            }
+        }
+        guard let app = targetApp, isRecognizedVideoOrBrowser(app.bundleIdentifier ?? "") else {
+            return nil
+        }
+        try await Desktop.activate(app)
+        if fullScreen(app) == true {
+            return "已在全屏播放"
+        }
+        let (msg, _) = try await MacAction.fullScreen.perform(target: app, foreground: app, automatic: true)
+        return msg
     }
 
     private static func focusedWindow(_ app:NSRunningApplication) -> AXUIElement? {
@@ -196,10 +420,9 @@ extension Command {
     }
 
     static func player(_ id: String) -> Bool {
-        ["com.tencent.tenvideo","com.apple.QuickTimePlayerX","com.colliderli.iina","org.videolan.vlc",
-         "com.firecore.infuse","com.firecore.infuse-mac","com.apple.TV","com.apple.Music",
-         "com.tencent.QQMusicMac","com.netease.163music","com.apple.Safari","com.google.Chrome",
-         "org.mozilla.firefox","com.microsoft.edgemac"].contains(id)
+        isRecognizedVideoOrBrowser(id) || [
+            "com.apple.Music", "com.tencent.QQMusicMac", "com.netease.163music"
+        ].contains(id)
     }
 
     private static func seek(_ seconds: Int, target: NSRunningApplication?) async throws -> String {

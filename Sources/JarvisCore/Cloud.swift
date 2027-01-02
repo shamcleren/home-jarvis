@@ -152,7 +152,7 @@ public struct ToolCall: Codable, Equatable, Sendable {
             return value == 0 && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .generateImage:
             let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return value == 0 && !prompt.isEmpty
+            return (value == 0 || value == 1) && !prompt.isEmpty
         case .macCanvas:
             guard value == 0 else { return false }
             let actionKind = CanvasSketch.Action(rawValue: scope ?? "draw")
@@ -365,7 +365,16 @@ public struct CloudBrain: Sendable {
         do { (data, code) = try await transport(request) }
         catch {
             if metered { await UsageMeter.shared.record(selected,image:jpeg != nil,elapsed:start.duration(to:.now),report:nil) }
-            throw Problem.message("\(selected.label) 连接失败或超时，未获得模型决策") }
+            let nsErr = error as NSError
+            let isCancelled = error is CancellationError
+                || (error as? URLError)?.code == .cancelled
+                || (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
+                || Task.isCancelled
+            if isCancelled {
+                throw CancellationError()
+            }
+            throw Problem.message("\(selected.label) 连接失败或超时，未获得模型决策")
+        }
         if metered {
             let report = TokenUsage.report(data,model:selected)
             await UsageMeter.shared.record(selected,image:jpeg != nil,elapsed:start.duration(to:.now),report:report)

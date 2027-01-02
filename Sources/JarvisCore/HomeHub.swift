@@ -490,8 +490,8 @@ public struct HomeHub: Sendable {
                 return SpeakerAnnouncementResult(
                     verified: true,
                     usedAnnounceFlag: true,
-                    spokenReply: "已在\(label)播报完成。",
-                    detail: "已在\(label)播报完成",
+                    spokenReply: "已送达\(label)开始播报。",
+                    detail: "已送达\(label)开始播报",
                     backgroundInFlight: true
                 )
             }

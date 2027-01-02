@@ -871,10 +871,10 @@ extension CompatibleBrain: TextPlanner {
             mediaHints.append("发白名单文件调\(sendLibraryFileToolName)")
         }
         if richMedia.canGenerateImage {
-            mediaHints.append("画画生成图片调\(generateImageToolName)")
+            mediaHints.append("写实画画或按摄像头画面艺术重绘调\(generateImageToolName)（上Mac画板填show_on_mac=true）")
         }
         if richMedia.canUseMacCanvas {
-            mediaHints.append("在Mac悬浮画板画矢量/写大字提醒/投屏/关画板调\(macCanvasToolName)")
+            mediaHints.append("简单几何/示意图/大字提醒调内置\(macCanvasToolName)（0ms，禁绕道开第三方画图软件）")
         }
         if !mediaHints.isEmpty {
             sections.append("富媒体下行：\(mediaHints.joined(separator: "，"))；否定/转述句严禁发送。")
@@ -1024,6 +1024,7 @@ extension CompatibleBrain: TextPlanner {
         let activeConfigActions = AssistantConfigAction.allCases.compactMap { action -> String? in
             if action == .manageCamera && cleanCameras.isEmpty { return nil }
             if action == .setAnnouncementSpeaker && cleanSpeakers.isEmpty { return nil }
+            if action == .setImageConfig && !richMedia.canGenerateImage { return nil }
             return action.rawValue
         }
         let assistantConfigParameters: [String: Any] = [
@@ -1080,7 +1081,7 @@ extension CompatibleBrain: TextPlanner {
                 "type": "function",
                 "function": [
                     "name": Self.speakerAnnounceToolName,
-                    "description": "音箱语音播报（说默认音箱或未指定时target留空）",
+                    "description": "音箱语音播报（口语化1-2句，列举不超3项；说默认音箱或未指定时target留空）",
                     "parameters": speakerAnnounceParameters
                 ]
             ])
@@ -1128,14 +1129,15 @@ extension CompatibleBrain: TextPlanner {
                 "required": ["prompt"],
                 "properties": [
                     "prompt": ["type": "string"],
-                    "size": ["type": "string", "enum": ImageGenerationSettings.supportedSizes]
+                    "size": ["type": "string", "enum": ImageGenerationSettings.supportedSizes],
+                    "show_on_mac": ["type": "boolean", "description": "需要在Mac悬浮画板展示时填true"]
                 ]
             ]
             tools.append([
                 "type": "function",
                 "function": [
                     "name": Self.generateImageToolName,
-                    "description": "AI 画画生成图片并发送到手机对话气泡",
+                    "description": "AI 画画生成写实/艺术图片并发送到手机（需要展示在 Mac 画板时填 show_on_mac=true）",
                     "parameters": generateImageParameters
                 ]
             ])
@@ -1353,6 +1355,8 @@ extension CompatibleBrain: TextPlanner {
         let camera_name: String?
         let privacy_zone: Bool?
         let speaker_name: String?
+        let image_model: String?
+        let image_size: String?
     }
 
     private struct CameraLookArguments: Decodable {
@@ -1378,6 +1382,7 @@ extension CompatibleBrain: TextPlanner {
     private struct GenerateImageArguments: Decodable {
         let prompt: String
         let size: String?
+        let show_on_mac: Bool?
     }
 
     private struct MacCanvasArguments: Decodable {
@@ -1994,7 +1999,8 @@ extension CompatibleBrain: TextPlanner {
             "data_policy", "allow_lan", "allow_remote_in_local", "confirmation_mode", "wake_word_enabled", "wake_words",
             "voice_preset", "tts_enabled",
             "routine_name", "triggers", "routine_actions", "description",
-            "camera_name", "privacy_zone", "speaker_name"
+            "camera_name", "privacy_zone", "speaker_name",
+            "image_model", "image_size"
         ]
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
               rawObject["action"] is String,
@@ -2054,6 +2060,8 @@ extension CompatibleBrain: TextPlanner {
         let resolvedCameraName = decoded.camera_name ?? (action == .manageCamera ? decoded.name : nil)
         let resolvedPrivacyZone = decoded.privacy_zone ?? (action == .manageCamera ? decoded.enabled : nil)
         let resolvedSpeakerName = decoded.speaker_name ?? (action == .setAnnouncementSpeaker ? (decoded.name ?? decoded.value) : nil)
+        let resolvedImageModel = decoded.image_model ?? (action == .setImageConfig ? (decoded.name ?? decoded.value) : nil)
+        let resolvedImageSize = decoded.image_size
 
         let payload = AssistantConfigPayload(
             action: action,
@@ -2082,7 +2090,9 @@ extension CompatibleBrain: TextPlanner {
             description: try cleanOpt(resolvedDescription, maxLen: 120),
             cameraName: try cleanOpt(resolvedCameraName, maxLen: 32),
             privacyZone: resolvedPrivacyZone,
-            speakerName: try cleanOpt(resolvedSpeakerName, maxLen: 32)
+            speakerName: try cleanOpt(resolvedSpeakerName, maxLen: 32),
+            imageModel: try cleanOpt(resolvedImageModel, maxLen: 64),
+            imageSize: try cleanOpt(resolvedImageSize, maxLen: 24)
         )
 
         switch action {
@@ -2120,6 +2130,10 @@ extension CompatibleBrain: TextPlanner {
         case .setAnnouncementSpeaker:
             guard payload.speakerName != nil else {
                 throw Problem.message("请告诉我要把哪台音箱设为默认播报音箱。")
+            }
+        case .setImageConfig:
+            guard payload.imageModel != nil || payload.imageSize != nil else {
+                throw Problem.message("请告诉我要切换哪个生图模型或尺寸。")
             }
         }
 
@@ -2193,7 +2207,7 @@ extension CompatibleBrain: TextPlanner {
 
     private static func parseGenerateImageArguments(_ argumentsText: String) throws -> ToolCall {
         let argumentsData = Data(argumentsText.utf8)
-        let allowedKeys: Set<String> = ["prompt", "size"]
+        let allowedKeys: Set<String> = ["prompt", "size", "show_on_mac"]
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
               rawObject["prompt"] is String,
               Set(rawObject.keys).isSubset(of: allowedKeys),
@@ -2208,34 +2222,34 @@ extension CompatibleBrain: TextPlanner {
         let sizeScope: String?
         if let cleanSize, !cleanSize.isEmpty {
             guard ImageGenerationSettings.supportedSizes.contains(cleanSize) else {
-                throw Problem.message("画图尺寸支持 1024x1024、1024x1536 或 1536x1024。")
+                throw Problem.message("画图尺寸支持 1024x1024、1024x1536、1536x1024 或 auto。")
             }
             sizeScope = cleanSize
         } else {
             sizeScope = nil
         }
-        return ToolCall(.generateImage, value: 0, text: prompt, scope: sizeScope)
+        return ToolCall(.generateImage, value: decoded.show_on_mac == true ? 1 : 0, text: prompt, scope: sizeScope)
     }
 
     private static func parseMacCanvasArguments(_ argumentsText: String) throws -> ToolCall {
         let argumentsData = Data(argumentsText.utf8)
         let allowedKeys: Set<String> = ["action", "title", "body", "theme", "shapes"]
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
-              rawObject["action"] is String,
+              let rawAction = rawObject["action"] as? String,
               Set(rawObject.keys).isSubset(of: allowedKeys),
-              let decoded = try? JSONDecoder().decode(MacCanvasArguments.self, from: argumentsData),
-              let action = CanvasSketch.Action(rawValue: decoded.action) else {
+              let action = CanvasSketch.Action(rawValue: rawAction) else {
             throw Problem.message("没太听明白要在 Mac 画板上做什么，麻烦再说一遍。")
         }
         switch action {
         case .close, .showLast:
             return ToolCall(.macCanvas, value: 0, text: "", scope: action.rawValue)
         case .draw:
+            let lossy = CanvasSketch.Shape.decodeLossy(from: rawObject["shapes"])
             let spec = try CanvasSketch.Spec(
-                title: decoded.title,
-                body: decoded.body,
-                theme: CanvasSketch.Theme.parse(decoded.theme),
-                shapes: decoded.shapes ?? []
+                title: rawObject["title"] as? String,
+                body: rawObject["body"] as? String,
+                theme: CanvasSketch.Theme.parse(rawObject["theme"] as? String),
+                shapes: lossy.shapes
             ).validated()
             let json = try spec.encodedJSON()
             let step = ToolCall(.macCanvas, value: 0, text: json, scope: action.rawValue)

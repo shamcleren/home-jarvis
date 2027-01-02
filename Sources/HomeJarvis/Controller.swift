@@ -90,6 +90,7 @@ final class Controller {
     @ObservationIgnored let desktopCanvas = DesktopCanvasPanel()
     @ObservationIgnored var canvasDisplayHandler: (@MainActor (_ imageData: Data, _ title: String, _ subtitle: String?) -> Void)?
     @ObservationIgnored var canvasCloseHandler: (@MainActor () -> Void)?
+    @ObservationIgnored var videoFullScreenExpander: (@MainActor (_ preferredAppName: String?, _ fallbackTarget: NSRunningApplication?) async throws -> String?)?
     @ObservationIgnored var lastRichMediaImage: (data: Data, title: String)?
     @ObservationIgnored var macScreenCaptureOverride: (@Sendable () async throws -> Data)?
     @ObservationIgnored var cloudKeyLoader: (CloudModel) -> String? = BrainSettings.load
@@ -493,11 +494,12 @@ final class Controller {
     var lastPhoneContact: Date?
     typealias AudioHandler = @MainActor (ToolCall) throws -> String
     private let media: Media.Handler
+    private let usesDefaultMediaHandler: Bool
     private let audio: AudioHandler
 
     init(
         hub: HomeHub? = HomeSettings.load(),
-        media: @escaping Media.Handler = Media.perform,
+        media: Media.Handler? = nil,
         audio: @escaping AudioHandler = SystemAudio.perform,
         memoryStore: MemoryStore = MemoryStore(),
         persona: AssistantPersona? = nil,
@@ -525,7 +527,8 @@ final class Controller {
         dangerousMacHandler: (@MainActor (MacDangerousOperation, String?) async throws -> String)? = nil
     ) {
         self.hub = hub
-        self.media = media
+        self.media = media ?? Media.perform
+        self.usesDefaultMediaHandler = (media == nil)
         self.audio = audio
         self.memoryStore = memoryStore
         self.macControl = macControl
@@ -559,6 +562,17 @@ final class Controller {
         }
         if let persona {
             self.persona = persona.normalized()
+        }
+        self.desktopCanvas.onSendToJarvis = { [weak self] data, title in
+            guard let self else { return }
+            Task { @MainActor in
+                _ = await self.handle(.imageQuestion(question: "请帮我看看我在 Mac 画板上画的内容（\(title)）", jpeg: data), auditSource: .mac)
+            }
+        }
+        self.desktopCanvas.onSyncToPhone = { [weak self] data, title in
+            guard let self else { return }
+            self.lastRichMediaImage = (data: data, title: title)
+            self.realtimeHub.broadcastCanvasImage(data, caption: "Mac 手绘涂鸦 · \(title)")
         }
         Task { [weak self] in
             guard let self else { return }
@@ -2339,6 +2353,7 @@ final class Controller {
                 let outcome = try await performGenerateImage(
                     prompt: step.text,
                     size: step.scope,
+                    showOnMac: step.value == 1,
                     utterance: sentence,
                     source: auditSource
                 )
@@ -2450,15 +2465,21 @@ final class Controller {
             visionAuditRecordedThisTurn = true
             lastTurnRoute = outcome.route
             guard session == generation else { return Feedback("已停止", warning: true) }
-            let finalAnswer: String
             switch outcome.status {
             case .completed:
-                finalAnswer = outcome.summary
+                var finalAnswer = outcome.summary
+                if Self.isVideoPlaybackGoal(step.text) && automatic && Media.shouldExpand(sentence, enabled: movieFullScreen) {
+                    if let expanded = try? await expandVideoAfterPlayback(preferredAppName: requestedApp) {
+                        reportStep(expanded, true, activity: .acting)
+                        if !finalAnswer.contains("全屏") {
+                            finalAnswer += "，并已自动切到全屏。"
+                        }
+                    }
+                }
                 remember(sentence + " → " + finalAnswer, channel: channel)
                 return reply(finalAnswer, warning: false)
             case .needsConfirmation(let reason):
-                finalAnswer = "我先停下来了：\(reason)"
-                return reply(finalAnswer, warning: true)
+                return reply("我先停下来了：\(reason)", warning: true)
             case .denied(let reason), .failed(let reason):
                 return reply(reason, warning: true)
             case .cancelled:
@@ -4054,12 +4075,33 @@ final class Controller {
         onFeedback?(feedback)
     }
 
-    func performMediaTool(_ call: ToolCall) async throws -> String {
+    func performMediaTool(_ call: ToolCall, utterance: String = "") async throws -> String {
         try Task.checkCancellation()
         if call.action.media {
+            let wantsClose = utterance.contains("关掉") || utterance.contains("关闭") || utterance.contains("退出播放")
+            if call.action == .pause && wantsClose && usesDefaultMediaHandler {
+                return try await Media.perform(call, target: target, exitFullScreenOnPause: true)
+            }
             return try await media(call, target)
         }
         return try audio(call)
+    }
+
+    static func isVideoPlaybackGoal(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let playMarkers = ["播放", "重播", "续播", "看一集", "看正片", "点播", "打开播放", "继续看"]
+        let nonPlayMarkers = ["播放历史", "观看历史", "历史记录", "暂停", "别播", "不要播"]
+        if nonPlayMarkers.contains(where: { lower.contains($0) }) && !lower.contains("重播") && !lower.contains("播放《") && !lower.contains("播放「") {
+            return false
+        }
+        return playMarkers.contains(where: { lower.contains($0) })
+    }
+
+    func expandVideoAfterPlayback(preferredAppName: String?) async throws -> String? {
+        if let custom = videoFullScreenExpander {
+            return try await custom(preferredAppName, target)
+        }
+        return try await Media.expandActiveVideoPlayer(preferredAppName: preferredAppName, fallbackTarget: target)
     }
 
     func queryMacSystemStatusSummary() async -> String {
@@ -4397,7 +4439,20 @@ final class Controller {
             }
             switch outcome.status {
             case .completed:
-                return outcome.summary
+                var finalSummary = outcome.summary
+                let shouldAutoExpand = (task == "tencent_play" || Self.isVideoPlaybackGoal(resolvedGoal))
+                    && automatic
+                    && Media.shouldExpand(argument, enabled: movieFullScreen)
+                if shouldAutoExpand {
+                    progress("正在为你切到全屏播放…", .acting, false, resolvedApp)
+                    if let expanded = try? await expandVideoAfterPlayback(preferredAppName: resolvedApp) {
+                        progress(expanded, .acting, true, resolvedApp)
+                        if !finalSummary.contains("全屏") {
+                            finalSummary += "，并已自动切到全屏。"
+                        }
+                    }
+                }
+                return finalSummary
             case .needsConfirmation(let reason):
                 return "已停手等待主人确认：\(reason)"
             case .cancelled:
@@ -4806,13 +4861,17 @@ final class Controller {
     func performGenerateImage(
         prompt: String,
         size: String? = nil,
+        showOnMac: Bool = false,
         utterance: String,
         source: AuditSource
     ) async throws -> (answer: String, warning: Bool, route: AuditRoute, actionLabel: String, attachment: MediaAttachment?) {
         let actor = memberName.isEmpty ? "默认成员" : memberName
+        let effectiveSize = (size?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? size
+            : imageGenerationSettings.defaultSize
         let decision = ExecutionPolicy.evaluateGenerateImage(
             prompt: prompt,
-            size: size,
+            size: effectiveSize,
             utterance: utterance,
             memberRole: activeMemberRole
         )
@@ -4851,9 +4910,10 @@ final class Controller {
             var finalAnswer = result.answer
             if let att = result.attachment {
                 lastRichMediaImage = (data: att.data, title: att.caption ?? "AI 绘图")
-                if CanvasSketchParser.wantsDisplayOnMac(utterance) && !activeMemberRole.isRestricted {
+                if (showOnMac || CanvasSketchParser.wantsDisplayOnMac(utterance)) && !activeMemberRole.isRestricted {
                     presentOnDesktopCanvas(imageData: att.data, title: "AI 绘图", subtitle: att.caption)
-                    finalAnswer = "画好了，已经在 Mac 悬浮画板上展示并同步发给你。"
+                    finalAnswer = result.actualModel.map { "画好了（\($0)），已经在 Mac 悬浮画板上展示并同步发给你。" }
+                        ?? "画好了，已经在 Mac 悬浮画板上展示并同步发给你。"
                 }
             }
             return (finalAnswer, result.warning, result.route, label, result.attachment)
@@ -4948,23 +5008,28 @@ final class Controller {
                 }
                 do {
                     let rendered = try CanvasSketchRenderer.render(validSpec)
+                    let shapeCount = validSpec.shapes.count
+                    let shapeTag = shapeCount > 0 ? " · \(shapeCount) 个图形" : ""
                     lastRichMediaImage = (data: rendered.data, title: rendered.caption)
                     presentOnDesktopCanvas(
                         imageData: rendered.data,
                         title: rendered.caption,
-                        subtitle: "本地原生渲染 · \(rendered.width)×\(rendered.height) · \(rendered.renderMs) ms"
+                        subtitle: "本地原生渲染\(shapeTag) · \(rendered.width)×\(rendered.height) · \(rendered.renderMs) ms"
                     )
                     await auditLogStore.record(AuditLogEntry(
                         memberName: actor,
                         source: source,
                         route: .fastPath,
                         outbound: .none,
-                        summary: "[Mac 画板] 本地渲染 \(rendered.filename)（\(rendered.width)×\(rendered.height)，\(rendered.attachment.formattedByteCount)，\(rendered.renderMs) ms）",
-                        actionsExecuted: ["Mac 悬浮画板 · \(rendered.caption)"],
+                        summary: "[Mac 画板] 本地渲染 \(rendered.filename)（\(shapeCount) 图形，\(rendered.width)×\(rendered.height)，\(rendered.attachment.formattedByteCount)，\(rendered.renderMs) ms）",
+                        actionsExecuted: ["Mac 悬浮画板 · \(rendered.caption)\(shapeTag)"],
                         verified: true,
                         latencyMs: rendered.renderMs
                     ))
-                    return ("已经在 Mac 悬浮画板上画好了，也同步发了一份到手机。", false, "Mac 悬浮画板 · \(rendered.caption)", rendered.attachment)
+                    let replyText = shapeCount > 0
+                        ? "已经在 Mac 悬浮画板上画好了（共渲染 \(shapeCount) 个图形），也同步发了一份到手机。"
+                        : "已经在 Mac 悬浮画板上画好了，也同步发了一份到手机。"
+                    return (replyText, false, "Mac 悬浮画板 · \(rendered.caption)\(shapeTag)", rendered.attachment)
                 } catch {
                     let msg = error.localizedDescription
                     await auditLogStore.record(AuditLogEntry(
@@ -5545,6 +5610,38 @@ final class Controller {
                     }
                     updateDefaultAnnouncementSpeaker(chosen.entity, defaults: defaults)
                     return ("好的，已将「\(chosen.name)」设为默认播报音箱。", "set_announcement_speaker: \(chosen.name)")
+
+                case .setImageConfig:
+                    var updated = imageGenerationSettings
+                    var changes = [String]()
+                    if let rawModel = payload.imageModel?.trimmingCharacters(in: .whitespacesAndNewlines), !rawModel.isEmpty {
+                        let lower = rawModel.lowercased()
+                        let resolvedModel: String
+                        if lower == "dalle3" || lower == "dalle-3" {
+                            resolvedModel = "dall-e-3"
+                        } else {
+                            resolvedModel = rawModel
+                        }
+                        guard resolvedModel.count <= 64,
+                              !resolvedModel.contains(where: \.isWhitespace) else {
+                            throw Problem.message("生图模型名称格式无效，支持 gpt-image-1、gpt-image-1-mini、gpt-image-1.5 或 dall-e-3。")
+                        }
+                        updated.cloudModel = resolvedModel
+                        changes.append("生图模型改为「\(resolvedModel)」")
+                    }
+                    if let rawSize = payload.imageSize?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawSize.isEmpty {
+                        guard ImageGenerationSettings.supportedSizes.contains(rawSize) else {
+                            throw Problem.message("生图尺寸仅支持 1024x1024、1536x1024、1024x1536 或 auto。")
+                        }
+                        updated.defaultSize = rawSize
+                        changes.append("默认尺寸改为 \(rawSize)")
+                    }
+                    guard !changes.isEmpty else {
+                        throw Problem.message("请告诉我要修改哪个生图模型或默认尺寸。")
+                    }
+                    updateImageGenerationSettings(updated, defaults: defaults)
+                    let desc = changes.joined(separator: "，")
+                    return ("好的，已将\(desc)，下次生图即刻生效。", "set_image_config: \(desc)")
                 }
             }()
 

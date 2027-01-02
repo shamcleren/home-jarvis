@@ -7,26 +7,34 @@ import UniformTypeIdentifiers
 
 public struct ImageGenerationSettings: Codable, Equatable, Sendable {
     public static let defaultCloudModel = "gpt-image-1"
+    public static let defaultSizeValue = "1024x1024"
+    public static let modelPreferenceKey = "jarvis.image.model"
     public static let cloudModelKey = "jarvis.image.cloud.model"
+    public static let defaultSizeKey = "jarvis.image.defaultSize"
     public static let localAddressKey = "jarvis.image.local.address"
     public static let localModelKey = "jarvis.image.local.model"
     public static let preferLocalKey = "jarvis.image.preferLocal"
 
-    public static let supportedSizes: [String] = ["1024x1024", "1024x1536", "1536x1024"]
+    public static let supportedSizes: [String] = ["1024x1024", "1024x1536", "1536x1024", "auto"]
+    public static let supportedCloudModels: [String] = ["gpt-image-1", "gpt-image-1-mini", "gpt-image-1.5", "dall-e-3"]
 
     public var cloudModel: String
+    public var defaultSize: String
     public var localAddress: String
     public var localModel: String
     public var preferLocal: Bool
 
     public init(
         cloudModel: String = ImageGenerationSettings.defaultCloudModel,
+        defaultSize: String = ImageGenerationSettings.defaultSizeValue,
         localAddress: String = "",
         localModel: String = "",
         preferLocal: Bool = false
     ) {
         let cleanCloud = cloudModel.trimmingCharacters(in: .whitespacesAndNewlines)
         self.cloudModel = cleanCloud.isEmpty ? Self.defaultCloudModel : String(cleanCloud.prefix(64))
+        let cleanSize = defaultSize.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.defaultSize = Self.supportedSizes.contains(cleanSize) ? cleanSize : Self.defaultSizeValue
         self.localAddress = localAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         self.localModel = String(localModel.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
         self.preferLocal = preferLocal
@@ -37,12 +45,16 @@ public struct ImageGenerationSettings: Codable, Equatable, Sendable {
     }
 
     public static func load(from defaults: UserDefaults = .standard) -> ImageGenerationSettings {
-        let cloud = defaults.string(forKey: cloudModelKey) ?? defaultCloudModel
+        let cloud = defaults.string(forKey: modelPreferenceKey)
+            ?? defaults.string(forKey: cloudModelKey)
+            ?? defaultCloudModel
+        let size = defaults.string(forKey: defaultSizeKey) ?? defaultSizeValue
         let addr = defaults.string(forKey: localAddressKey) ?? ""
         let localModel = defaults.string(forKey: localModelKey) ?? ""
         let prefer = defaults.bool(forKey: preferLocalKey)
         return ImageGenerationSettings(
             cloudModel: cloud,
+            defaultSize: size,
             localAddress: addr,
             localModel: localModel,
             preferLocal: prefer
@@ -50,32 +62,50 @@ public struct ImageGenerationSettings: Codable, Equatable, Sendable {
     }
 
     public func save(to defaults: UserDefaults = .standard) {
+        defaults.set(cloudModel, forKey: Self.modelPreferenceKey)
         defaults.set(cloudModel, forKey: Self.cloudModelKey)
+        defaults.set(defaultSize, forKey: Self.defaultSizeKey)
         defaults.set(localAddress, forKey: Self.localAddressKey)
         defaults.set(localModel, forKey: Self.localModelKey)
         defaults.set(preferLocal, forKey: Self.preferLocalKey)
     }
 
+    /// Deduplicated ordered cloud fallback chain starting from `primary`.
+    public static func fallbackChain(startingWith primary: String) -> [String] {
+        let cleanPrimary = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidates = [cleanPrimary.isEmpty ? defaultCloudModel : cleanPrimary, "gpt-image-1", "gpt-image-1-mini", "dall-e-3"]
+        var seen = Set<String>()
+        var result = [String]()
+        for item in candidates {
+            let key = item.lowercased()
+            if seen.insert(key).inserted {
+                result.append(item)
+            }
+        }
+        return result
+    }
+
     /// Produces a sanitized, credential-free, IP-free summary label for `AssistantConfigSummary`.
     public func sanitizedSummary(policy: DataPolicy, hasOpenAIKey: Bool) -> String? {
+        let sizeSuffix = defaultSize == Self.defaultSizeValue ? "" : "（\(defaultSize)）"
         switch policy {
         case .local:
             if hasLocalEndpoint {
                 let m = localModel.isEmpty ? "兼容模型" : localModel
-                return "本地兼容端点（\(m)）"
+                return "本地兼容端点（\(m)）\(sizeSuffix)"
             }
             return nil
         case .hybrid, .realtime:
             if preferLocal && hasLocalEndpoint {
                 let m = localModel.isEmpty ? "兼容模型" : localModel
-                return "优先本地（\(m)）"
+                return "优先本地（\(m)）\(sizeSuffix)"
             }
             if hasOpenAIKey {
-                return "云端 \(cloudModel)"
+                return "云端 \(cloudModel)\(sizeSuffix)"
             }
             if hasLocalEndpoint {
                 let m = localModel.isEmpty ? "兼容模型" : localModel
-                return "本地兼容端点（\(m)）"
+                return "本地兼容端点（\(m)）\(sizeSuffix)"
             }
             return nil
         }
@@ -111,6 +141,8 @@ public struct ImageGenerationResult: Equatable, Sendable {
     public let provider: String
     public let warning: Bool
     public let latencyMs: Int
+    public let actualModel: String?
+    public let fallbackModelsTried: [String]
 
     public init(
         attachment: MediaAttachment?,
@@ -119,7 +151,9 @@ public struct ImageGenerationResult: Equatable, Sendable {
         outbound: AuditOutbound,
         provider: String,
         warning: Bool = false,
-        latencyMs: Int = 0
+        latencyMs: Int = 0,
+        actualModel: String? = nil,
+        fallbackModelsTried: [String] = []
     ) {
         self.attachment = attachment
         self.answer = answer
@@ -128,6 +162,8 @@ public struct ImageGenerationResult: Equatable, Sendable {
         self.provider = provider
         self.warning = warning
         self.latencyMs = max(0, latencyMs)
+        self.actualModel = actualModel
+        self.fallbackModelsTried = fallbackModelsTried
     }
 }
 
@@ -255,39 +291,74 @@ public struct ImageGenerator: Sendable {
             let url = endpoint.baseURL.appending(path: "images/generations")
             let modelName = settings.localModel.isEmpty ? settings.cloudModel : settings.localModel
             let cleanLocalKey = (localAPIKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawImage = try await invokeImagesAPI(
-                url: url,
-                model: modelName,
-                prompt: approved.prompt,
-                size: approved.size,
-                bearerKey: cleanLocalKey.isEmpty ? nil : cleanLocalKey,
-                includeResponseFormatB64: false
-            )
-            let attachment = try Self.makeBoundedAttachment(
-                rawImageData: rawImage,
-                caption: "AI 绘图 · 本地 \(modelName)"
-            )
+            let effectiveSize = approved.size.isEmpty ? settings.defaultSize : approved.size
             let isLocalNet = endpoint.isLoopback || endpoint.isLAN
             let outbound: AuditOutbound = isLocalNet ? .none : .cloud
             let route: AuditRoute = isLocalNet ? .localLLM : .cloud
-            let provider = isLocalNet ? "本地图像 · \(modelName)" : "兼容图像 · \(modelName)"
-            let answer = "画好了，已生成图片并发送给你。"
-            let ms = await recordAudit(
-                route: route,
-                outbound: outbound,
-                summary: "[AI 绘图] \(AuditRedactor.redact(approved.prompt, maxLength: 80)) → 已生成 \(attachment.filename)（\(attachment.formattedByteCount)）",
-                actions: ["AI 绘图（\(provider)）"],
-                verified: true
-            )
-            return ImageGenerationResult(
-                attachment: attachment,
-                answer: answer,
-                route: route,
-                outbound: outbound,
-                provider: provider,
-                warning: false,
-                latencyMs: ms
-            )
+            do {
+                let rawImage = try await invokeImagesAPI(
+                    url: url,
+                    model: modelName,
+                    prompt: approved.prompt,
+                    size: effectiveSize,
+                    bearerKey: cleanLocalKey.isEmpty ? nil : cleanLocalKey,
+                    policy: policy,
+                    allowLAN: allowLAN
+                )
+                let attachment = try Self.makeBoundedAttachment(
+                    rawImageData: rawImage,
+                    caption: "AI 绘图 · 本地 \(modelName)"
+                )
+                let provider = isLocalNet ? "本地图像 · \(modelName)" : "兼容图像 · \(modelName)"
+                let answer = "画好了，已生成图片并发送给你。"
+                let ms = await recordAudit(
+                    route: route,
+                    outbound: outbound,
+                    summary: "[AI 绘图 · \(modelName)] \(AuditRedactor.redact(approved.prompt, maxLength: 80)) → 已生成 \(attachment.filename)（\(attachment.formattedByteCount)）",
+                    actions: ["AI 绘图（\(provider)）"],
+                    verified: true
+                )
+                return ImageGenerationResult(
+                    attachment: attachment,
+                    answer: answer,
+                    route: route,
+                    outbound: outbound,
+                    provider: provider,
+                    warning: false,
+                    latencyMs: ms,
+                    actualModel: modelName,
+                    fallbackModelsTried: [modelName]
+                )
+            } catch let apiErr as UpstreamImageError {
+                let msg = apiErr.userFacingSummary(model: modelName)
+                _ = await recordAudit(
+                    route: route,
+                    outbound: outbound,
+                    summary: "[AI 绘图失败 · \(modelName)] \(AuditRedactor.redact(msg, maxLength: 140))",
+                    actions: [],
+                    verified: false
+                )
+                throw Problem.message(msg)
+            } catch is CancellationError {
+                _ = await recordAudit(
+                    route: route,
+                    outbound: outbound,
+                    summary: "[AI 绘图取消 · \(modelName)] 已取消",
+                    actions: [],
+                    verified: false
+                )
+                throw CancellationError()
+            } catch {
+                let msg = AuditRedactor.redact(error.localizedDescription, maxLength: 140)
+                _ = await recordAudit(
+                    route: route,
+                    outbound: outbound,
+                    summary: "[AI 绘图失败 · \(modelName)] \(msg)",
+                    actions: [],
+                    verified: false
+                )
+                throw error
+            }
         }
 
         func runCloudOpenAI() async throws -> ImageGenerationResult {
@@ -330,38 +401,106 @@ public struct ImageGenerator: Sendable {
                     latencyMs: ms
                 )
             }
-            let modelName = settings.cloudModel
-            let includeRespFmt = modelName.lowercased().hasPrefix("dall-e")
-            let rawImage = try await invokeImagesAPI(
-                url: Self.openAIImagesURL,
-                model: modelName,
-                prompt: approved.prompt,
-                size: approved.size,
-                bearerKey: cleanOpenAIKey,
-                includeResponseFormatB64: includeRespFmt
-            )
-            let attachment = try Self.makeBoundedAttachment(
-                rawImageData: rawImage,
-                caption: "AI 绘图 · \(modelName)"
-            )
-            let provider = "OpenAI 图像 · \(modelName)"
-            let answer = "画好了，已生成图片并发送给你。"
-            let ms = await recordAudit(
+
+            let chain = ImageGenerationSettings.fallbackChain(startingWith: settings.cloudModel)
+            let effectiveSize = approved.size.isEmpty ? settings.defaultSize : approved.size
+            var triedModels = [String]()
+            var failureSummaries = [String]()
+
+            for (idx, candidateModel) in chain.enumerated() {
+                try Task.checkCancellation()
+                triedModels.append(candidateModel)
+                do {
+                    let rawImage = try await invokeImagesAPI(
+                        url: Self.openAIImagesURL,
+                        model: candidateModel,
+                        prompt: approved.prompt,
+                        size: effectiveSize,
+                        bearerKey: cleanOpenAIKey,
+                        policy: policy,
+                        allowLAN: allowLAN
+                    )
+                    let attachment = try Self.makeBoundedAttachment(
+                        rawImageData: rawImage,
+                        caption: "AI 绘图 · \(candidateModel)"
+                    )
+                    let usedFallback = idx > 0
+                    let provider = "OpenAI 图像 · \(candidateModel)"
+                    let answer = usedFallback
+                        ? "画好了（主模型不可用，已自动回退到 \(candidateModel)），已生成图片并发送给你。"
+                        : "画好了，已生成图片并发送给你。"
+                    let fallbackNote = usedFallback
+                        ? "（回退链：\(triedModels.joined(separator: "→"))）"
+                        : ""
+                    let ms = await recordAudit(
+                        route: .cloud,
+                        outbound: .cloud,
+                        summary: "[AI 绘图 · \(candidateModel)\(fallbackNote)] \(AuditRedactor.redact(approved.prompt, maxLength: 70)) → 已生成 \(attachment.filename)（\(attachment.formattedByteCount)）",
+                        actions: ["AI 绘图（\(provider)）"],
+                        verified: true
+                    )
+                    return ImageGenerationResult(
+                        attachment: attachment,
+                        answer: answer,
+                        route: .cloud,
+                        outbound: .cloud,
+                        provider: provider,
+                        warning: false,
+                        latencyMs: ms,
+                        actualModel: candidateModel,
+                        fallbackModelsTried: triedModels
+                    )
+                } catch let apiErr as UpstreamImageError {
+                    failureSummaries.append("\(candidateModel): \(apiErr.compactTag)")
+                    let hasNext = idx + 1 < chain.count
+                    if hasNext && apiErr.shouldFallbackToNextModel {
+                        continue
+                    }
+                    let finalMsg: String
+                    if failureSummaries.count > 1 {
+                        finalMsg = "图像生成失败（已依次尝试 \(failureSummaries.joined(separator: "；"))）：\(apiErr.shortReason)"
+                    } else {
+                        finalMsg = apiErr.userFacingSummary(model: candidateModel)
+                    }
+                    _ = await recordAudit(
+                        route: .cloud,
+                        outbound: .cloud,
+                        summary: "[AI 绘图失败 · \(triedModels.joined(separator: "→"))] \(AuditRedactor.redact(finalMsg, maxLength: 140))",
+                        actions: [],
+                        verified: false
+                    )
+                    throw Problem.message(finalMsg)
+                } catch is CancellationError {
+                    _ = await recordAudit(
+                        route: .cloud,
+                        outbound: .cloud,
+                        summary: "[AI 绘图取消 · \(candidateModel)] 已取消",
+                        actions: [],
+                        verified: false
+                    )
+                    throw CancellationError()
+                } catch {
+                    let msg = AuditRedactor.redact(error.localizedDescription, maxLength: 140)
+                    _ = await recordAudit(
+                        route: .cloud,
+                        outbound: .cloud,
+                        summary: "[AI 绘图失败 · \(candidateModel)] \(msg)",
+                        actions: [],
+                        verified: false
+                    )
+                    throw error
+                }
+            }
+
+            let exhausted = "图像生成失败（已尝试 \(failureSummaries.joined(separator: "；"))）。"
+            _ = await recordAudit(
                 route: .cloud,
                 outbound: .cloud,
-                summary: "[AI 绘图] \(AuditRedactor.redact(approved.prompt, maxLength: 80)) → 已生成 \(attachment.filename)（\(attachment.formattedByteCount)）",
-                actions: ["AI 绘图（\(provider)）"],
-                verified: true
+                summary: "[AI 绘图失败] \(AuditRedactor.redact(exhausted, maxLength: 140))",
+                actions: [],
+                verified: false
             )
-            return ImageGenerationResult(
-                attachment: attachment,
-                answer: answer,
-                route: .cloud,
-                outbound: .cloud,
-                provider: provider,
-                warning: false,
-                latencyMs: ms
-            )
+            throw Problem.message(exhausted)
         }
 
         switch policy {
@@ -413,7 +552,179 @@ public struct ImageGenerator: Sendable {
         }
     }
 
-    // MARK: - HTTP & Image Bounding Helpers
+    // MARK: - Structured Upstream Error Parsing & Redaction
+
+    public struct UpstreamImageError: Error, Equatable, Sendable {
+        public let statusCode: Int
+        public let errorCode: String?
+        public let errorParam: String?
+        public let errorMessage: String?
+
+        public init(statusCode: Int, errorCode: String? = nil, errorParam: String? = nil, errorMessage: String? = nil) {
+            self.statusCode = statusCode
+            self.errorCode = errorCode
+            self.errorParam = errorParam
+            self.errorMessage = errorMessage
+        }
+
+        public static func parse(statusCode: Int, data: Data) -> UpstreamImageError {
+            if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let err = root["error"] as? [String: Any] {
+                let code = (err["code"] as? String ?? err["type"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let param = (err["param"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawMsg = (err["message"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanCode = (code?.isEmpty == false) ? AuditRedactor.redact(code!, maxLength: 48) : nil
+                let cleanParam = (param?.isEmpty == false) ? AuditRedactor.redact(param!, maxLength: 32) : nil
+                let cleanMsg = (rawMsg?.isEmpty == false) ? Self.scrubCredentials(rawMsg!) : nil
+                return UpstreamImageError(
+                    statusCode: statusCode,
+                    errorCode: cleanCode,
+                    errorParam: cleanParam,
+                    errorMessage: cleanMsg
+                )
+            }
+            let snippet = String(decoding: data.prefix(240), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return UpstreamImageError(
+                statusCode: statusCode,
+                errorCode: nil,
+                errorParam: nil,
+                errorMessage: snippet.isEmpty ? nil : Self.scrubCredentials(snippet)
+            )
+        }
+
+        private static func scrubCredentials(_ raw: String) -> String {
+            var text = AuditRedactor.redact(raw, maxLength: 140)
+            let extraPatterns = [
+                #"(?i)cookie\s*[:=]\s*[^\s,;]+"#,
+                #"(?i)set-cookie\s*[:=]\s*[^\s,;]+"#,
+                #"(?i)x-api-key\s*[:=]\s*[^\s,;]+"#
+            ]
+            for pattern in extraPatterns {
+                if let regex = try? NSRegularExpression(pattern: pattern) {
+                    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                    text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "[REDACTED]")
+                }
+            }
+            return text
+        }
+
+        /// True when the error indicates org verification / unsupported or unavailable model -> safe to try next model.
+        public var shouldFallbackToNextModel: Bool {
+            guard statusCode == 400 || statusCode == 403 || statusCode == 404 else {
+                return false
+            }
+            let code = (errorCode ?? "").lowercased()
+            let param = (errorParam ?? "").lowercased()
+            let msg = (errorMessage ?? "").lowercased()
+            if code.contains("invalid_api_key") || msg.contains("incorrect api key") {
+                return false
+            }
+            let markers = [
+                "must be verified",
+                "organization must be verified",
+                "verify organization",
+                "model_not_found",
+                "does not exist",
+                "do not have access",
+                "unsupported",
+                "not supported",
+                "unknown model",
+                "invalid model"
+            ]
+            if markers.contains(where: { code.contains($0) || msg.contains($0) }) {
+                return true
+            }
+            if param == "model" && (code.contains("invalid") || statusCode == 400 || statusCode == 404) {
+                return true
+            }
+            if statusCode == 403 || statusCode == 404 {
+                return true
+            }
+            return false
+        }
+
+        public var compactTag: String {
+            var pieces = ["HTTP \(statusCode)"]
+            if let errorCode, !errorCode.isEmpty { pieces.append("code=\(errorCode)") }
+            if let errorParam, !errorParam.isEmpty { pieces.append("param=\(errorParam)") }
+            return pieces.joined(separator: ",")
+        }
+
+        public var shortReason: String {
+            if let errorMessage, !errorMessage.isEmpty {
+                return errorMessage
+            }
+            switch statusCode {
+            case 401: return "API 密钥无效或无权限"
+            case 403: return "当前账号/组织暂无该生图模型访问权限"
+            case 404: return "所选生图模型不存在"
+            case 429: return "触发限流或额度不足"
+            default: return "请检查生图模型名称、参数与服务状态"
+            }
+        }
+
+        public func userFacingSummary(model: String) -> String {
+            if statusCode == 401 {
+                return "图像生成服务拒绝访问，请核对 API 密钥（\(model) · \(compactTag)）。"
+            }
+            if statusCode == 429 {
+                return "图像生成服务触发限流或额度不足，请稍后再试（\(model) · \(compactTag)）。"
+            }
+            return "图像生成失败（\(model) · \(compactTag)）：\(shortReason)"
+        }
+    }
+
+    // MARK: - Strict Per-Model Request Builder & HTTP Helpers
+
+    public static func isGPTImageModel(_ model: String) -> Bool {
+        model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("gpt-image")
+    }
+
+    public static func isDallE3Model(_ model: String) -> Bool {
+        model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("dall-e-3")
+    }
+
+    /// Normalizes requested image size strictly per model family so neither `gpt-image-*` nor `dall-e-3` ever gets an illegal size.
+    public static func normalizedSize(_ rawSize: String, for model: String) -> String {
+        let lower = rawSize.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if isDallE3Model(model) {
+            switch lower {
+            case "1024x1024", "1792x1024", "1024x1792":
+                return lower
+            case "1536x1024":
+                return "1792x1024"
+            case "1024x1536":
+                return "1024x1792"
+            default:
+                return "1024x1024"
+            }
+        }
+        if isGPTImageModel(model) {
+            let allowed = ["1024x1024", "1536x1024", "1024x1536", "auto"]
+            return allowed.contains(lower) ? lower : "1024x1024"
+        }
+        return ImageGenerationSettings.supportedSizes.contains(lower) ? lower : "1024x1024"
+    }
+
+    /// Builds a strictly validated JSON payload for `/v1/images/generations`.
+    /// `gpt-image-*` NEVER includes `response_format`; `dall-e-3` includes `response_format: "b64_json"` + legal size.
+    public static func buildRequestPayload(model: String, prompt: String, size: String) throws -> Data {
+        let resolvedSize = normalizedSize(size, for: model)
+        var payload: [String: Any] = [
+            "model": model,
+            "prompt": prompt,
+            "n": 1,
+            "size": resolvedSize
+        ]
+        if isDallE3Model(model) || (!isGPTImageModel(model) && model.lowercased().hasPrefix("dall-e")) {
+            payload["response_format"] = "b64_json"
+        }
+        return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    }
 
     private func invokeImagesAPI(
         url: URL,
@@ -421,7 +732,8 @@ public struct ImageGenerator: Sendable {
         prompt: String,
         size: String,
         bearerKey: String?,
-        includeResponseFormatB64: Bool
+        policy: DataPolicy,
+        allowLAN: Bool
     ) async throws -> Data {
         try Task.checkCancellation()
         var request = URLRequest(url: url, timeoutInterval: Self.requestTimeoutSeconds)
@@ -431,17 +743,7 @@ public struct ImageGenerator: Sendable {
         if let bearerKey, !bearerKey.isEmpty {
             request.setValue("Bearer \(bearerKey)", forHTTPHeaderField: "Authorization")
         }
-
-        var payload: [String: Any] = [
-            "model": model,
-            "prompt": prompt,
-            "n": 1,
-            "size": size
-        ]
-        if includeResponseFormatB64 {
-            payload["response_format"] = "b64_json"
-        }
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        request.httpBody = try Self.buildRequestPayload(model: model, prompt: prompt, size: size)
 
         let data: Data
         let status: Int
@@ -455,6 +757,8 @@ public struct ImageGenerator: Sendable {
             }
         } catch is CancellationError {
             throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            throw CancellationError()
         } catch {
             throw Problem.message("图像生成服务连接失败或超时，请检查网络或服务状态。")
         }
@@ -464,18 +768,91 @@ public struct ImageGenerator: Sendable {
             throw Problem.message("图像生成接口返回体积过大，已安全拦截。")
         }
 
-        switch status {
-        case 200:
-            break
-        case 401, 403:
-            throw Problem.message("图像生成服务拒绝访问，请核对 API 密钥与权限（HTTP \(status)）。")
-        case 429:
-            throw Problem.message("图像生成服务触发限流或额度不足，请稍后再试（HTTP 429）。")
-        default:
-            throw Problem.message("图像生成失败（HTTP \(status)），请检查模型名称与服务状态。")
+        guard (200..<300).contains(status) else {
+            throw UpstreamImageError.parse(statusCode: status, data: data)
         }
 
-        return try Self.extractImageBytes(from: data)
+        return try await extractOrFetchImageBytes(from: data, policy: policy, allowLAN: allowLAN)
+    }
+
+    private func extractOrFetchImageBytes(
+        from responseData: Data,
+        policy: DataPolicy,
+        allowLAN: Bool
+    ) async throws -> Data {
+        if let inline = try? Self.extractImageBytes(from: responseData) {
+            return inline
+        }
+        guard let url = Self.extractImageURL(from: responseData) else {
+            throw Problem.message("图像生成接口未返回可用的图片数据（无 b64_json 或合法图片 url）。")
+        }
+        try Self.validateImageDownloadURL(url, policy: policy, allowLAN: allowLAN)
+        var req = URLRequest(url: url, timeoutInterval: 30.0)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let imgData: Data
+        let code: Int
+        do {
+            if let transport {
+                (imgData, code) = try await transport(req)
+            } else {
+                let (bytes, response) = try await Self.session.data(for: req)
+                imgData = bytes
+                code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw Problem.message("拉取生成的图片链接失败，请稍后重试。")
+        }
+        guard (200..<300).contains(code), !imgData.isEmpty, imgData.count <= Self.maxResponseBytes else {
+            throw Problem.message("拉取生成的图片失败（HTTP \(code)）。")
+        }
+        return imgData
+    }
+
+    static func extractImageURL(from responseData: Data) -> URL? {
+        guard let root = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
+            return nil
+        }
+        let rawURL: String?
+        if let items = root["data"] as? [[String: Any]], let first = items.first, let u = first["url"] as? String {
+            rawURL = u
+        } else if let u = root["url"] as? String {
+            rawURL = u
+        } else {
+            rawURL = nil
+        }
+        guard let rawURL, let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return nil
+        }
+        return url
+    }
+
+    static func validateImageDownloadURL(_ url: URL, policy: DataPolicy, allowLAN: Bool) throws {
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty,
+              url.user == nil, url.password == nil else {
+            throw Problem.message("生成的图片下载地址不合法，已安全拦截。")
+        }
+        let isLoopback = DataPolicy.isLoopbackHost(host)
+        let isLAN = DataPolicy.isLANHost(host)
+        switch policy {
+        case .local:
+            guard scheme == "https" || (scheme == "http" && (isLoopback || (allowLAN && isLAN))) else {
+                throw Problem.message("当前为本地数据策略（Local），已拦截公网图片链接下载。")
+            }
+            if !isLoopback && !(allowLAN && isLAN) {
+                throw Problem.message("当前为本地数据策略（Local），已拦截公网图片链接下载。")
+            }
+        case .hybrid, .realtime:
+            guard scheme == "https" || (scheme == "http" && isLoopback) else {
+                throw Problem.message("仅允许通过 HTTPS 或本机回环地址下载生成图片。")
+            }
+        }
     }
 
     static func extractImageBytes(from responseData: Data) throws -> Data {
@@ -499,7 +876,7 @@ public struct ImageGenerator: Sendable {
            !decoded.isEmpty {
             return decoded
         }
-        throw Problem.message("图像生成接口未返回可用的图片数据（仅接受内联图像数据，不自动跳转外部链接）。")
+        throw Problem.message("图像生成接口未返回可用的内联图片数据。")
     }
 
     /// Validates image bytes and guarantees the returned attachment stays within `MediaAttachment.maxImageBytes` (4 MB).

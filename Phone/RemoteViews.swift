@@ -129,9 +129,18 @@ struct RemoteStatusBanner: View {
     }
 }
 
+enum SketchDeliveryState: Equatable {
+    case idle
+    case sending
+    case delivered
+    case failed(String)
+}
+
+typealias AnnotatedImageSender = (_ question: String, _ jpeg: Data, _ onDelivery: @escaping (SketchDeliveryState) -> Void) -> Void
+
 struct RemoteThread: View {
     let history: Timeline
-    var onSendAnnotatedImage: ((String, Data) -> Void)? = nil
+    var onSendAnnotatedImage: AnnotatedImageSender? = nil
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -149,7 +158,7 @@ struct RemoteThread: View {
 
 private struct TurnView: View {
     let turn: Timeline.Turn
-    var onSendAnnotatedImage: ((String, Data) -> Void)? = nil
+    var onSendAnnotatedImage: AnnotatedImageSender? = nil
     @State private var details = false
 
     @ViewBuilder private var observation: some View {
@@ -469,8 +478,9 @@ enum RichMediaPreviewCache {
 
 private struct RichMediaAttachmentStack: View {
     let attachments: [MediaAttachment]
-    var onSendAnnotatedImage: ((String, Data) -> Void)? = nil
+    var onSendAnnotatedImage: AnnotatedImageSender? = nil
     @State private var fullScreenAttachment: MediaAttachment?
+    @State private var directAnnotateAttachment: MediaAttachment?
     @State private var quickLookURL: URL?
     @State private var toastMessage: String?
 
@@ -500,6 +510,29 @@ private struct RichMediaAttachmentStack: View {
                 fullScreenAttachment = nil
             }
         }
+        .fullScreenCover(item: $directAnnotateAttachment) { attachment in
+            if let img = UIImage(data: attachment.data) {
+                SketchAnnotationSheet(
+                    baseImage: img,
+                    onCancel: { directAnnotateAttachment = nil },
+                    onSend: { question, jpeg, onDelivery in
+                        guard let sender = onSendAnnotatedImage else {
+                            onDelivery(.failed("发送通道未就绪，请重试。"))
+                            return
+                        }
+                        sender(question, jpeg) { state in
+                            onDelivery(state)
+                            if case .delivered = state {
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .milliseconds(350))
+                                    directAnnotateAttachment = nil
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+        }
         .sheet(isPresented: Binding(get: { quickLookURL != nil }, set: { if !$0 { quickLookURL = nil } })) {
             if let url = quickLookURL {
                 QuickLookPreviewSheet(url: url)
@@ -514,25 +547,44 @@ private struct RichMediaAttachmentStack: View {
         let shareURL = RichMediaPreviewCache.cachedURL(for: attachment)
         VStack(alignment: .leading, spacing: 8) {
             if let uiImage {
-                Button {
-                    fullScreenAttachment = attachment
-                } label: {
-                    Image(uiImage: uiImage)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(maxWidth: 260, maxHeight: 220)
-                        .clipped()
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(Palette.aqua.opacity(0.22), lineWidth: 1)
-                        )
+                ZStack(alignment: .topTrailing) {
+                    Button {
+                        fullScreenAttachment = attachment
+                    } label: {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(maxWidth: 260, maxHeight: 220)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(Palette.aqua.opacity(0.22), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("查看图片 \(attachment.caption ?? attachment.filename)")
+
+                    if onSendAnnotatedImage != nil {
+                        Button {
+                            directAnnotateAttachment = attachment
+                        } label: {
+                            Label("涂鸦标注", systemImage: "pencil.tip.crop.circle")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Palette.ink)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Palette.aqua.opacity(0.92), in: Capsule())
+                                .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(8)
+                        .accessibilityLabel("直接涂鸦标注这张图片")
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("查看图片 \(attachment.caption ?? attachment.filename)")
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(attachment.caption ?? attachment.filename)
                         .font(.caption.weight(.medium))
@@ -543,12 +595,25 @@ private struct RichMediaAttachmentStack: View {
                         .foregroundStyle(Palette.subtle)
                 }
                 Spacer(minLength: 4)
+                if uiImage != nil, onSendAnnotatedImage != nil {
+                    Button {
+                        directAnnotateAttachment = attachment
+                    } label: {
+                        Label("涂鸦", systemImage: "scribble.variable")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Palette.aqua)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Palette.aqua.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
                 Button {
                     saveImageToPhotos(attachment)
                 } label: {
                     Label("保存", systemImage: "square.and.arrow.down")
                         .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 6)
                         .background(.white.opacity(0.08), in: Capsule())
                 }
@@ -558,7 +623,7 @@ private struct RichMediaAttachmentStack: View {
                     ShareLink(item: shareURL) {
                         Label("分享", systemImage: "square.and.arrow.up")
                             .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 6)
                             .background(.white.opacity(0.08), in: Capsule())
                     }
@@ -691,7 +756,7 @@ private struct RichMediaAttachmentStack: View {
 
 private struct FullScreenImageViewer: View {
     let attachment: MediaAttachment
-    var onSendAnnotatedImage: ((String, Data) -> Void)? = nil
+    var onSendAnnotatedImage: AnnotatedImageSender? = nil
     let onClose: () -> Void
 
     @State private var scale: CGFloat = 1.0
@@ -801,10 +866,21 @@ private struct FullScreenImageViewer: View {
                 SketchAnnotationSheet(
                     baseImage: uiImage,
                     onCancel: { showAnnotate = false },
-                    onSend: { question, jpeg in
-                        showAnnotate = false
-                        onClose()
-                        onSendAnnotatedImage?(question, jpeg)
+                    onSend: { question, jpeg, onDelivery in
+                        guard let sender = onSendAnnotatedImage else {
+                            onDelivery(.failed("发送通道未就绪，请重试。"))
+                            return
+                        }
+                        sender(question, jpeg) { state in
+                            onDelivery(state)
+                            if case .delivered = state {
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .milliseconds(350))
+                                    showAnnotate = false
+                                    onClose()
+                                }
+                            }
+                        }
                     }
                 )
             }
@@ -923,6 +999,19 @@ private struct PencilKitCanvasRepresentable: UIViewRepresentable {
 }
 
 private enum SketchCompositor {
+    /// Normalizes EXIF image orientation so camera/album photos align 1:1 with PencilKit strokes.
+    static func normalizedOrientationImage(_ image: UIImage) -> UIImage {
+        guard image.imageOrientation != .up, image.size.width > 0, image.size.height > 0 else {
+            return image
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        let renderer = UIGraphicsImageRenderer(size: image.size, format: format)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: image.size))
+        }
+    }
+
     /// Computes aspect-fit image frame inside a given canvas viewport.
     static func aspectFitRect(imageSize: CGSize, in bounds: CGSize) -> CGRect {
         guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0, bounds.height > 0 else {
@@ -935,6 +1024,7 @@ private enum SketchCompositor {
     }
 
     /// Pure in-memory compositing of optional base image + PencilKit strokes -> bounded JPEG (<= 4 MB).
+    /// Expands capture rect to cover edge strokes so annotations drawn up to the border are never cropped.
     static func compositeJPEG(
         baseImage: UIImage?,
         drawing: PKDrawing,
@@ -942,35 +1032,58 @@ private enum SketchCompositor {
         darkPaper: Bool
     ) -> Data? {
         let safeSize = CGSize(width: max(1, canvasSize.width), height: max(1, canvasSize.height))
+        let canvasBounds = CGRect(origin: .zero, size: safeSize)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
 
-        if let baseImage {
-            let fitRect = aspectFitRect(imageSize: baseImage.size, in: safeSize)
-            let longest = max(baseImage.size.width, baseImage.size.height)
-            let outScale = longest > 1440 ? (1440.0 / longest) : 1.0
+        if let rawBase = baseImage {
+            let upright = normalizedOrientationImage(rawBase)
+            let fitRect = aspectFitRect(imageSize: upright.size, in: safeSize)
+            let strokeBounds = drawing.bounds
+            let sourceRect: CGRect
+            if !strokeBounds.isEmpty && !strokeBounds.isNull {
+                let padded = strokeBounds.insetBy(dx: -4, dy: -4).intersection(canvasBounds)
+                sourceRect = padded.isNull ? fitRect : fitRect.union(padded)
+            } else {
+                sourceRect = fitRect
+            }
+
+            let baseScale = max(upright.size.width / max(1, fitRect.width), upright.size.height / max(1, fitRect.height))
+            let rawOutW = sourceRect.width * baseScale
+            let rawOutH = sourceRect.height * baseScale
+            let longest = max(rawOutW, rawOutH)
+            let clamp = longest > 1440.0 ? (1440.0 / longest) : 1.0
+            let effectiveScale = baseScale * clamp
+
             let outSize = CGSize(
-                width: max(1, (baseImage.size.width * outScale).rounded()),
-                height: max(1, (baseImage.size.height * outScale).rounded())
+                width: max(1, (sourceRect.width * effectiveScale).rounded()),
+                height: max(1, (sourceRect.height * effectiveScale).rounded())
             )
-            let strokeScale = max(1.0, outSize.width / max(1, fitRect.width))
-            let strokeImage = drawing.image(from: fitRect, scale: strokeScale)
+            let imageDrawRect = CGRect(
+                x: (fitRect.minX - sourceRect.minX) * effectiveScale,
+                y: (fitRect.minY - sourceRect.minY) * effectiveScale,
+                width: fitRect.width * effectiveScale,
+                height: fitRect.height * effectiveScale
+            )
+            let strokeImage = drawing.image(from: sourceRect, scale: max(1.0, effectiveScale))
             let renderer = UIGraphicsImageRenderer(size: outSize, format: format)
-            let merged = renderer.image { _ in
-                baseImage.draw(in: CGRect(origin: .zero, size: outSize))
+            let merged = renderer.image { ctx in
+                UIColor.black.setFill()
+                ctx.fill(CGRect(origin: .zero, size: outSize))
+                upright.draw(in: imageDrawRect)
                 strokeImage.draw(in: CGRect(origin: .zero, size: outSize))
             }
             return PhoneImageCompressor.compressJPEG(merged, maxDimension: 1440, maxBytes: MediaAttachment.maxImageBytes)
         }
 
-        // Blank sketchpad mode
+        // Blank sketchpad mode: cover full viewport + any strokes near edges
         let targetLongest: CGFloat = 1280
         let scale = targetLongest / max(safeSize.width, safeSize.height)
         let outSize = CGSize(
             width: max(1, (safeSize.width * scale).rounded()),
             height: max(1, (safeSize.height * scale).rounded())
         )
-        let strokeImage = drawing.image(from: CGRect(origin: .zero, size: safeSize), scale: max(1.0, scale))
+        let strokeImage = drawing.image(from: canvasBounds, scale: max(1.0, scale))
         let renderer = UIGraphicsImageRenderer(size: outSize, format: format)
         let merged = renderer.image { ctx in
             let bgColor = darkPaper ? UIColor(red: 0.05, green: 0.09, blue: 0.14, alpha: 1.0) : UIColor.white
@@ -985,7 +1098,7 @@ private enum SketchCompositor {
 struct SketchAnnotationSheet: View {
     let baseImage: UIImage?
     let onCancel: () -> Void
-    let onSend: (String, Data) -> Void
+    let onSend: AnnotatedImageSender
 
     @State private var drawing = PKDrawing()
     @State private var selectedColorIndex = 0
@@ -995,6 +1108,8 @@ struct SketchAnnotationSheet: View {
     @State private var note = ""
     @State private var canvasSize: CGSize = CGSize(width: 360, height: 420)
     @State private var controller = PencilKitCanvasController()
+    @State private var deliveryState: SketchDeliveryState = .idle
+    @State private var lastProjectToMac = false
 
     private let colorChoices: [(name: String, uiColor: UIColor, color: Color)] = [
         ("红", .systemRed, .red),
@@ -1011,8 +1126,13 @@ struct SketchAnnotationSheet: View {
         ("粗", 12.0)
     ]
 
+    private var isSendingNow: Bool {
+        if case .sending = deliveryState { return true }
+        return false
+    }
+
     private var canSubmit: Bool {
-        baseImage != nil || !drawing.strokes.isEmpty
+        !isSendingNow && (baseImage != nil || !drawing.strokes.isEmpty)
     }
 
     var body: some View {
@@ -1049,6 +1169,8 @@ struct SketchAnnotationSheet: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
+                statusFeedbackBanner
+
                 toolBar
 
                 TextField(
@@ -1060,12 +1182,13 @@ struct SketchAnnotationSheet: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
                 .background(Palette.panel, in: RoundedRectangle(cornerRadius: 14))
+                .disabled(isSendingNow)
 
                 HStack(spacing: 10) {
                     Button {
                         submit(projectToMac: true)
                     } label: {
-                        Label("投到 Mac 屏幕", systemImage: "macwindow.on.rectangle")
+                        Label(isSendingNow && lastProjectToMac ? "发送中…" : "投到 Mac 屏幕", systemImage: "macwindow.on.rectangle")
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
                             .frame(height: 46)
@@ -1078,7 +1201,7 @@ struct SketchAnnotationSheet: View {
                     Button {
                         submit(projectToMac: false)
                     } label: {
-                        Label("发给 Jarvis", systemImage: "paperplane.fill")
+                        Label(isSendingNow && !lastProjectToMac ? "发送中…" : "发给 Jarvis", systemImage: "paperplane.fill")
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
                             .frame(height: 46)
@@ -1108,6 +1231,60 @@ struct SketchAnnotationSheet: View {
         }
         .preferredColorScheme(.dark)
         .tint(Palette.aqua)
+    }
+
+    @ViewBuilder
+    private var statusFeedbackBanner: some View {
+        switch deliveryState {
+        case .idle:
+            EmptyView()
+        case .sending:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .tint(Palette.aqua)
+                    .controlSize(.small)
+                Text("正在发送涂鸦到 Mac 中枢，画稿已保留…")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Palette.aqua)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Palette.aqua.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+        case .delivered:
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text("已送达 Mac 中枢")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.green)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+        case .failed(let message):
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                Spacer(minLength: 6)
+                Button("重试发送") {
+                    submit(projectToMac: lastProjectToMac)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Palette.ink)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Palette.aqua, in: Capsule())
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+        }
     }
 
     private var toolBar: some View {
@@ -1175,6 +1352,7 @@ struct SketchAnnotationSheet: View {
             Button {
                 controller.clear()
                 drawing = PKDrawing()
+                deliveryState = .idle
             } label: {
                 Image(systemName: "trash")
                     .font(.callout)
@@ -1186,15 +1364,20 @@ struct SketchAnnotationSheet: View {
             .accessibilityLabel("清空笔迹")
         }
         .padding(.horizontal, 4)
+        .disabled(isSendingNow)
     }
 
     private func submit(projectToMac: Bool) {
+        lastProjectToMac = projectToMac
         guard let jpeg = SketchCompositor.compositeJPEG(
             baseImage: baseImage,
             drawing: drawing,
             canvasSize: canvasSize,
             darkPaper: darkPaper
-        ) else { return }
+        ) else {
+            deliveryState = .failed("图片合成失败，画稿已保留，请重试或缩小画幅。")
+            return
+        }
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         let prompt: String
         if projectToMac {
@@ -1206,6 +1389,9 @@ struct SketchAnnotationSheet: View {
         } else {
             prompt = "请帮我看看我画的这张涂鸦内容。"
         }
-        onSend(prompt, jpeg)
+        deliveryState = .sending
+        onSend(prompt, jpeg) { state in
+            deliveryState = state
+        }
     }
 }

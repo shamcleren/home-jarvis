@@ -169,6 +169,190 @@ public enum CanvasSketch {
                 break
             }
         }
+
+        /// Lossy per-element decoder for LLM-supplied shape dictionaries.
+        /// Normalizes common field aliases (`type`/`cx`/`cy`/`r`/`x1`/`y1`/`x2`/`y2`) and skips only individual
+        /// malformed items rather than silently discarding the entire shapes array.
+        public static func decodeLossy(from rawArray: [[String: Any]]) -> (shapes: [Shape], droppedCount: Int) {
+            var validShapes = [Shape]()
+            var dropped = 0
+            validShapes.reserveCapacity(min(rawArray.count, Spec.maxShapes))
+
+            func num(_ dict: [String: Any], _ keys: [String]) -> Double? {
+                for key in keys {
+                    if let d = dict[key] as? Double, d.isFinite { return d }
+                    if let i = dict[key] as? Int { return Double(i) }
+                    if let n = dict[key] as? NSNumber {
+                        let d = n.doubleValue
+                        if d.isFinite { return d }
+                    }
+                    if let s = dict[key] as? String, let d = Double(s.trimmingCharacters(in: .whitespaces)), d.isFinite {
+                        return d
+                    }
+                }
+                return nil
+            }
+
+            func clampUnit(_ value: Double?) -> Double? {
+                guard let value else { return nil }
+                return min(1.0, max(0.0, value))
+            }
+
+            func clampSpan(_ value: Double?, maxVal: Double) -> Double? {
+                guard let value, value > 0 else { return nil }
+                return min(maxVal, max(0.01, value))
+            }
+
+            for item in rawArray.prefix(Spec.maxShapes) {
+                let rawKind = ((item["kind"] as? String) ?? (item["type"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let normalizedKind: Kind?
+                switch rawKind {
+                case "star", "星星", "五角星": normalizedKind = .star
+                case "heart", "爱心", "心形": normalizedKind = .heart
+                case "circle", "圆", "圆形", "ellipse": normalizedKind = .circle
+                case "rect", "rectangle", "box", "矩形", "方框": normalizedKind = .rect
+                case "arrow", "箭头": normalizedKind = .arrow
+                case "line", "直线", "线段": normalizedKind = .line
+                case "polyline", "path", "polygon", "折线": normalizedKind = .polyline
+                case "text", "label", "文字": normalizedKind = .text
+                default: normalizedKind = Kind(rawValue: rawKind)
+                }
+                guard let kind = normalizedKind else {
+                    dropped += 1
+                    continue
+                }
+
+                let x = clampUnit(num(item, ["x", "cx", "x1", "startX", "start_x"]))
+                let y = clampUnit(num(item, ["y", "cy", "y1", "startY", "start_y"]))
+                let toX = clampUnit(num(item, ["toX", "to_x", "x2", "endX", "end_x"]))
+                let toY = clampUnit(num(item, ["toY", "to_y", "y2", "endY", "end_y"]))
+                let width = clampSpan(num(item, ["width", "w"]), maxVal: 1.0)
+                let height = clampSpan(num(item, ["height", "h"]), maxVal: 1.0)
+                let radius = clampSpan(num(item, ["radius", "r"]), maxVal: 0.5)
+                let lineWidth = num(item, ["lineWidth", "line_width", "strokeWidth", "stroke_width"]).map { min(24.0, max(1.0, $0)) }
+                let fontSize = num(item, ["fontSize", "font_size"]).map { min(120.0, max(12.0, $0)) }
+                let color = (item["color"] as? String ?? item["stroke"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fill = item["fill"] as? Bool
+                let text = (item["text"] as? String ?? item["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                var parsedPoints: [Point]?
+                if let rawPts = item["points"] as? [Any] {
+                    var pts = [Point]()
+                    for p in rawPts.prefix(64) {
+                        if let pDict = p as? [String: Any],
+                           let px = clampUnit(num(pDict, ["x"])),
+                           let py = clampUnit(num(pDict, ["y"])) {
+                            pts.append(Point(x: px, y: py))
+                        } else if let pArr = p as? [Any], pArr.count >= 2 {
+                            let arrDict: [String: Any] = ["x": pArr[0], "y": pArr[1]]
+                            if let px = clampUnit(num(arrDict, ["x"])),
+                               let py = clampUnit(num(arrDict, ["y"])) {
+                                pts.append(Point(x: px, y: py))
+                            }
+                        }
+                    }
+                    if !pts.isEmpty { parsedPoints = pts }
+                }
+
+                let candidate = Shape(
+                    kind: kind,
+                    x: x,
+                    y: y,
+                    width: width,
+                    height: height,
+                    radius: radius,
+                    toX: toX,
+                    toY: toY,
+                    points: parsedPoints,
+                    text: text,
+                    color: color,
+                    fill: fill,
+                    lineWidth: lineWidth,
+                    fontSize: fontSize
+                )
+                if (try? candidate.validate()) != nil {
+                    validShapes.append(candidate)
+                } else {
+                    dropped += 1
+                }
+            }
+            if rawArray.count > Spec.maxShapes {
+                dropped += (rawArray.count - Spec.maxShapes)
+            }
+            return (validShapes, dropped)
+        }
+
+        public static func decodeLossy(from rawObject: Any?) -> (shapes: [Shape], droppedCount: Int) {
+            guard let array = rawObject as? [Any] else { return ([], 0) }
+            var dicts = [[String: Any]]()
+            var nonDictDropped = 0
+            for element in array {
+                if let dict = element as? [String: Any] {
+                    dicts.append(dict)
+                } else {
+                    nonDictDropped += 1
+                }
+            }
+            let result = decodeLossy(from: dicts)
+            return (result.shapes, result.droppedCount + nonDictDropped)
+        }
+    }
+
+    /// Pure geometry helper ensuring PencilKit / AppKit freehand annotations align precisely with base images
+    /// without cropping strokes drawn near edges.
+    public enum SketchCoordinateMapper {
+        public static func aspectFitRect(imageSize: CGSize, in bounds: CGSize) -> CGRect {
+            guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0, bounds.height > 0 else {
+                return CGRect(origin: .zero, size: bounds)
+            }
+            let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+            let w = imageSize.width * scale
+            let h = imageSize.height * scale
+            return CGRect(x: (bounds.width - w) / 2.0, y: (bounds.height - h) / 2.0, width: w, height: h)
+        }
+
+        /// Computes the exact source capture rect covering both the image frame and any strokes drawn at/beyond edges,
+        /// plus destination rect for the base image inside the expanded output canvas so zero ink is clipped.
+        public static func compositeLayout(
+            baseImageSize: CGSize,
+            canvasSize: CGSize,
+            strokeBounds: CGRect,
+            maxOutputDimension: CGFloat = 1440
+        ) -> (sourceRect: CGRect, outputSize: CGSize, imageDrawRect: CGRect, renderScale: CGFloat) {
+            let safeCanvas = CGSize(width: max(1, canvasSize.width), height: max(1, canvasSize.height))
+            let fitRect = aspectFitRect(imageSize: baseImageSize, in: safeCanvas)
+            let canvasBounds = CGRect(origin: .zero, size: safeCanvas)
+
+            // Expand sourceRect within canvas bounds to include edge strokes so annotations at borders are never cropped.
+            let combined: CGRect
+            if !strokeBounds.isEmpty && !strokeBounds.isNull {
+                let paddedStrokes = strokeBounds.insetBy(dx: -4, dy: -4).intersection(canvasBounds)
+                combined = paddedStrokes.isNull ? fitRect : fitRect.union(paddedStrokes)
+            } else {
+                combined = fitRect
+            }
+
+            let baseScale = max(baseImageSize.width / max(1, fitRect.width), baseImageSize.height / max(1, fitRect.height))
+            let rawOutW = combined.width * baseScale
+            let rawOutH = combined.height * baseScale
+            let longest = max(rawOutW, rawOutH)
+            let clampFactor = longest > maxOutputDimension ? (maxOutputDimension / longest) : 1.0
+            let effectiveScale = baseScale * clampFactor
+
+            let outputSize = CGSize(
+                width: max(1, (combined.width * effectiveScale).rounded()),
+                height: max(1, (combined.height * effectiveScale).rounded())
+            )
+            let imageDrawRect = CGRect(
+                x: (fitRect.minX - combined.minX) * effectiveScale,
+                y: (fitRect.minY - combined.minY) * effectiveScale,
+                width: fitRect.width * effectiveScale,
+                height: fitRect.height * effectiveScale
+            )
+            return (combined, outputSize, imageDrawRect, max(1.0, effectiveScale))
+        }
     }
 
     public struct Spec: Codable, Equatable, Sendable {
