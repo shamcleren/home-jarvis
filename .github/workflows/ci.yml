@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift:
+    name: Swift tests (macOS + Xcode)
+    # Package.swift requires macOS 26 and swift-tools 6.2; Command Line Tools alone cannot build it.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          swift --version
+      - name: Build and test
+        # Voice fixture tests are skipped automatically when ffmpeg / the Tingting voice is unavailable.
+        run: Scripts/check.sh
+
+  python:
+    name: Python tests (benchmark + acceptance report)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Unit tests
+        run: python3 -m unittest Tests/test_model_benchmark.py Tests/test_acceptance_report.py
+      - name: Shell syntax
+        run: for f in Scripts/*.sh; do bash -n "$f"; done

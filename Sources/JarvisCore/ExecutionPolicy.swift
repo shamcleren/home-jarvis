@@ -50,13 +50,18 @@ public enum ConfirmationIntent: Equatable, Sendable {
 }
 
 /// A validated home action bound to a concrete whitelisted `HomeBinding`.
+///
+/// This is the *approval token* for household writes: its initializer is deliberately `internal`, so code outside
+/// `JarvisCore` (Controller, RealtimeHub, UI) cannot fabricate one. The only public way to obtain a value is through
+/// `ExecutionPolicy.evaluate(...)` (or `FamilySceneRunner.evaluate(...)`, which delegates to it), and
+/// `HomeHub.executeAndVerify(_:)` only accepts this type. Bypassing the policy is therefore a compile-time error.
 public struct HomeResolvedStep: Equatable, Sendable {
     public let call: ToolCall
     public let device: HomeBinding
     public let displayName: String
     public let description: String
 
-    public init(call: ToolCall, device: HomeBinding, displayName: String, description: String) {
+    init(call: ToolCall, device: HomeBinding, displayName: String, description: String) {
         self.call = call
         self.device = device
         self.displayName = displayName
@@ -132,6 +137,8 @@ public enum ExecutionPolicy {
         "别", "别执行", "别执行了", "别动", "不执行", "不确认", "停止"
     ]
 
+    /// Name hints that escalate a generic `switch.*` relay to sensitive. Only consulted for the `switch` domain;
+    /// see `isSensitiveDevice` for the domain-first rules.
     private static let sensitiveDeviceKeywords = [
         "锁", "门锁", "门", "窗", "总闸", "电闸", "断路器",
         "水阀", "燃气", "煤气", "报警", "警戒", "安防", "摄像",
@@ -444,16 +451,41 @@ public enum ExecutionPolicy {
         return fixtures.filter { matchedEntities.contains($0.entity) }
     }
 
+    /// Home Assistant entity domains that are always treated as sensitive, independent of the user-facing name.
+    /// Most are not yet writable through `HomeHub` (its whitelist is `light`/`switch`/`scene`), but classifying them
+    /// here means future domain support inherits the strict default instead of relying on Chinese name keywords.
+    public static let sensitiveEntityDomains: Set<String> = [
+        "lock", "cover", "alarm_control_panel", "climate", "valve",
+        "water_heater", "camera", "siren", "vacuum", "humidifier"
+    ]
+
     /// Returns true if the bound device is a sensitive non-lighting control (e.g., lock, breaker, alarm).
+    ///
+    /// Classification is driven by the Home Assistant entity domain first:
+    /// - `scene.*` / `iphone.*`: never sensitive here (scenes follow their own confirmation rule).
+    /// - Sensitive domains (`lock.*`, `cover.*`, `climate.*`, ...): always sensitive.
+    /// - `light.*`: never sensitive — a light is a light, so names like 「门厅灯」「窗边灯」 no longer force confirmation.
+    /// - `switch.*`: HA switches are generic relays that may drive anything, so the name is the only signal left.
+    ///   A sensitive keyword escalates; otherwise only switches bound as room lighting or clearly named as a
+    ///   light/wall switch are treated as non-sensitive. Unknown switches default to sensitive.
+    /// - Any other/unknown domain: sensitive (fail closed).
     public static func isSensitiveDevice(_ device: HomeBinding, rooms: [RoomLighting: String] = [:]) -> Bool {
         if device.isScene { return false }
-        if sensitiveDeviceKeywords.contains(where: { device.name.contains($0) }) {
+        let domain = device.entity.split(separator: ".", maxSplits: 1).first.map(String.init) ?? ""
+        if sensitiveEntityDomains.contains(domain) { return true }
+        switch domain {
+        case "light":
+            return false
+        case "switch":
+            if sensitiveDeviceKeywords.contains(where: { device.name.contains($0) }) {
+                return true
+            }
+            if rooms.values.contains(device.entity) { return false }
+            if device.name.contains("灯") || device.name.contains("开关") { return false }
+            return true
+        default:
             return true
         }
-        if !device.isSwitch { return false }
-        if rooms.values.contains(device.entity) { return false }
-        if device.name.contains("灯") || device.name.contains("开关") { return false }
-        return true
     }
 
     /// Evaluates a sequence of tool calls against the unified device scope, confirmation mode, member role, and risk-tier policy.

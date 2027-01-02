@@ -232,7 +232,7 @@ public struct HomeHub: Sendable {
         guard ["on","off"].contains(current.state) else { throw Problem.message("开关状态未知") }
         return device.name + (current.state == "on" ? "已开" + (current.brightness.map { "，亮度 \($0)%" } ?? "") : "已关")
     }
-    public func executeConfirmed(_ step:ToolCall, device:HomeBinding) async throws -> String {
+    func executeConfirmed(_ step:ToolCall, device:HomeBinding) async throws -> String {
         let outcome = try await executeAndVerify(step, device: device)
         guard outcome.verified else {
             throw Problem.message(outcome.detail)
@@ -240,9 +240,16 @@ public struct HomeHub: Sendable {
         return outcome.detail
     }
 
+    /// The only public household write entry point. Accepts an approval token produced by `ExecutionPolicy`,
+    /// so callers outside `JarvisCore` cannot write to Home Assistant without passing the unified policy.
+    public func executeAndVerify(_ approved:HomeResolvedStep) async throws -> HomeVerificationResult {
+        try await executeAndVerify(approved.call, device: approved.device, displayName: approved.displayName)
+    }
+
     /// Executes a whitelisted home write and performs a lightweight read-back verification against Home Assistant.
     /// Returns honest natural-language feedback reflecting the observed entity state (never falsely claims success).
-    public func executeAndVerify(_ step:ToolCall, device:HomeBinding, displayName:String? = nil) async throws -> HomeVerificationResult {
+    /// Internal on purpose: external modules must go through `executeAndVerify(_: HomeResolvedStep)`.
+    func executeAndVerify(_ step:ToolCall, device:HomeBinding, displayName:String? = nil) async throws -> HomeVerificationResult {
         let description = try device.describe(step)
         guard device.phoneName == nil, step.action != .homeStatus else { throw Problem.message("操作未获支持") }
         let label = displayName ?? device.name

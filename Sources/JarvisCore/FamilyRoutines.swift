@@ -270,12 +270,7 @@ public struct FamilyScene: Codable, Identifiable, Equatable, Sendable {
 /// Thread-safe, locally persisted configurable compound scene store.
 /// 100% on-device, zero hardcoded personal entity IDs.
 public actor FamilySceneStore {
-    public static let defaultURL: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".home-jarvis")
-        return base.appendingPathComponent("HomeJarvis", isDirectory: true)
-            .appendingPathComponent("family_scenes.json")
-    }()
+    public static let defaultURL: URL = JarvisStorage.directory.appendingPathComponent("family_scenes.json")
 
     private let fileURL: URL
     private var scenes: [FamilyScene] = []

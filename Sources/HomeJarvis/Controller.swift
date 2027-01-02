@@ -1240,7 +1240,7 @@ final class Controller {
                 else { throw Problem.message("操作已取消，未继续执行。") }
                 let phrase = item.call.action == .homeBrightness ? "我来把" : "我来"
                 reportStep(phrase + item.description + "…")
-                let outcome = try await hub.executeAndVerify(item.call, device: item.device, displayName: item.displayName)
+                let outcome = try await hub.executeAndVerify(item)
                 guard session == generation else { return Feedback("已停止",warning:true) }
                 reportStep(outcome.detail, true)
                 if !outcome.verified {
@@ -1316,13 +1316,13 @@ final class Controller {
                     return reply("待手机确认 · " + first.description + "。请核对快捷指令「" + name + "」")
                 }
                 guard hub != nil else { throw Problem.message("请在「米家」中连接 Home Assistant") }
-                let approval = HomeApproval(items: ops, sentence: sentence)
+                let approval = HomeApproval(items: resolved, sentence: sentence)
                 return try await executeHome(approval)
             case .requireConfirmation(_, let prompt, let resolved):
                 if ExecutionPolicy.isWriteSuppressedByUtterance(sentence) {
                     return reply("好的，先不动设备。")
                 }
-                let writeOps = resolved.filter { $0.call.action != .homeStatus }.map(HomeOperation.init(resolved:))
+                let writeOps = resolved.filter { $0.call.action != .homeStatus }
                 if let first = writeOps.first, let name = first.device.phoneName {
                     guard request != nil else { return reply("请从已配对的 iPhone 发起「" + first.device.name + "」，并在手机上确认") }
                     phoneScene = name
@@ -2594,7 +2594,7 @@ final class Controller {
         return Array(readOnlyBindings.prefix(CompatibleBrain.maxQueryTargets)).map { ToolCall(.homeStatus, text: $0.name) }
     }
 
-    func stageHomeApproval(items: [HomeOperation], sentence: String, prompt: String) -> HomeApproval {
+    func stageHomeApproval(items: [HomeResolvedStep], sentence: String, prompt: String) -> HomeApproval {
         let approval = HomeApproval(items: items, sentence: sentence, prompt: prompt)
         present(.home(approval))
         return approval
@@ -2636,7 +2636,7 @@ final class Controller {
             guard effectiveHomeBindings.contains(item.device), ContinuousClock.now < home.expires else {
                 throw Problem.message("操作已取消，未继续执行。")
             }
-            let outcome = try await hub.executeAndVerify(item.call, device: item.device, displayName: item.displayName)
+            let outcome = try await hub.executeAndVerify(item)
             details.append(outcome.detail)
             if !outcome.verified {
                 let prefix = spokenReplies.isEmpty ? "" : spokenReplies.joined()
@@ -2994,11 +2994,7 @@ final class Controller {
                 guard let hub else {
                     throw Problem.message("尚未在 Mac「米家」面板连接 Home Assistant")
                 }
-                return try await hub.executeAndVerify(
-                    resolved.call,
-                    device: resolved.device,
-                    displayName: resolved.displayName
-                )
+                return try await hub.executeAndVerify(resolved)
             },
             executeMediaStep: { call in
                 try await self.performMediaTool(call)

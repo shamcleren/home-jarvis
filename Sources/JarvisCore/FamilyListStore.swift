@@ -46,12 +46,7 @@ public actor FamilyListStore {
     public static let memoListName = "备忘"
     public static let builtinListNames = [defaultListName, todoListName, memoListName]
 
-    public static let defaultURL: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".home-jarvis")
-        return base.appendingPathComponent("HomeJarvis", isDirectory: true)
-            .appendingPathComponent("family_lists.json")
-    }()
+    public static let defaultURL: URL = JarvisStorage.directory.appendingPathComponent("family_lists.json")
 
     private let fileURL: URL
     private let maxItems: Int

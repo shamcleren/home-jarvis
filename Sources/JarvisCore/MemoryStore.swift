@@ -75,12 +75,7 @@ public struct MemoryItem: Codable, Identifiable, Equatable, Sendable {
 /// Local atomic JSON store for long-term shared & per-member memories.
 /// Zero cloud lock-in, zero hardcoded user data.
 public actor MemoryStore {
-    public static let defaultURL: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".home-jarvis")
-        return base.appendingPathComponent("HomeJarvis", isDirectory: true)
-            .appendingPathComponent("memory.json")
-    }()
+    public static let defaultURL: URL = JarvisStorage.directory.appendingPathComponent("memory.json")
 
     private let fileURL: URL
     private let maxItems: Int

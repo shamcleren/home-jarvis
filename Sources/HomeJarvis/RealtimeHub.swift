@@ -1510,7 +1510,7 @@ final class RealtimeHub {
         // High-risk writes (batch 2+ devices, scenes, sensitive devices) MUST stage pending confirmation — 0 HA writes!
         if let prompt = requiresConfirmationPrompt {
             let writeResolved = resolvedSteps.filter { $0.call.action != .homeStatus }
-            let writeOps = writeResolved.map(HomeOperation.init(resolved:))
+            let writeOps = writeResolved
             do {
                 emitToolStatus(turnID: turnID, label: "核对目标设备在线状态…", activity: .looking, completed: false)
                 try await hub.validateBatch(writeOps.map(\.device))
@@ -1540,7 +1540,7 @@ final class RealtimeHub {
             let opName = index < rawOps.count ? rawOps[index] : entry.call.action.rawValue
             do {
                 emitToolStatus(turnID: turnID, label: entry.description + "…", activity: .acting, completed: false)
-                let outcome = try await hub.executeAndVerify(entry.call, device: entry.device, displayName: entry.displayName)
+                let outcome = try await hub.executeAndVerify(entry)
                 emitToolStatus(turnID: turnID, label: outcome.detail, activity: .acting, completed: true)
                 results.append([
                     "device": entry.device.name,

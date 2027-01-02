@@ -45,12 +45,7 @@ public actor FamilyTimerStore {
     public typealias Sleeper = @Sendable (TimeInterval) async throws -> Void
     public typealias FireHandler = @Sendable (FamilyTimerItem, Bool) async -> Void
 
-    public static let defaultURL: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".home-jarvis")
-        return base.appendingPathComponent("HomeJarvis", isDirectory: true)
-            .appendingPathComponent("family_timers.json")
-    }()
+    public static let defaultURL: URL = JarvisStorage.directory.appendingPathComponent("family_timers.json")
 
     public static let maxActiveTimers = 32
     public static let maxDurationSeconds = 7 * 24 * 3600

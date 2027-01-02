@@ -8,6 +8,8 @@
 
 ### 第 1 步：拉取最新主干并构建安装 macOS 中枢
 
+> 构建需要完整 **Xcode**（仅装 Command Line Tools 会构建失败）；`Scripts/build.sh` 与 `Scripts/check.sh` 会自动切换 `DEVELOPER_DIR`。
+
 ```sh
 git pull origin main && Scripts/build.sh
 ```
@@ -63,9 +65,10 @@ Scripts/doctor.sh
 - [ ] 在「本地 Local」模式下问一个需要 2–3 句话回答的问题（如「用三句话介绍一下太阳系」）。
 - [ ] **预期结果**：LLM 边吐字边按句送入本地 TTS，首句无需等待整段生成结束即开始播报，中途打断无串音。
 
-### 8. v0.4.7 · 多模态视觉与客厅离线唤醒词
-- [ ] 在已更新的 iPhone 端点击拍照提问按钮，拍一张桌面物品照片并提问「这是什么」；在设置页开启离线唤醒词并口呼「贾维斯」。
-- [ ] **预期结果**：本地视觉模型（如 Ollama `qwen3-vl`）在遵循 `DataPolicy` 前提下返回中文识别结果；离线唤醒词准确触发不频繁误唤醒。
+### 8. v0.4.7 · 多模态视觉（拍照提问 & 按需看屏）
+- [ ] 在已更新的 iPhone 端点击拍照提问按钮，拍一张桌面物品照片并提问「这是什么」。
+- [ ] **预期结果**：本地视觉模型（如 Ollama `qwen3-vl`）或已授权云端视觉在遵循 `DataPolicy` 前提下返回中文识别结果并支持语音播报。
+- > **暂不列入真机验收说明（客厅离线唤醒词）**：`WakeWordEngine` 状态机与离线判定策略已完成并经单元测试覆盖，但**尚未接入 Mac 真实麦克风音频输入**，因此当前不作为真机口呼验收项，待接入真实麦克风采集链路后再补齐 3 米远场实测。
 
 ### 9. v0.5.0 · 首次上手向导、一键体检与 DMG 打包
 - [ ] 打开「大脑设置」查看顶部「首次上手向导 / 环境体检」卡片，确认 6 项就绪度与「下一步建议」准确反映当前配置。
@@ -73,7 +76,31 @@ Scripts/doctor.sh
 
 ---
 
-## 三、常用日志与排障命令
+## 三、量化指标自动采集与通过门槛
+
+完成上方逐模块真机用例后，直接运行一键采集脚本，从统一日志（`local.homejarvis / voice-latency`）与脱敏审计台账（`~/Library/Application Support/HomeJarvis/audit-log.jsonl`）汇总实测数据并对照 [ProductMasterPlan](ProductMasterPlan.md) 的量化门槛：
+
+```sh
+# 完整执行：doctor.sh 体检 + JARVIS_REQUIRE_FIXTURES=1 check.sh 全量回归（自动隔离数据目录）+ 最近 2 小时指标汇总
+Scripts/acceptance.sh
+
+# 若已完成体检与回归，仅按纯本地模式汇总最近 2 小时真机指标：
+Scripts/acceptance.sh --report-only --window 2h --expect-local
+```
+
+- **默认输出目录**：`Docs/Evidence/acceptance-<时间戳>/`（含 `report.md` 与 `report.json`，已在 `.gitignore` 中忽略，不会误提交个人运行数据）。
+- **数据隔离保证**：`Scripts/check.sh` 与测试进程均通过 `JarvisStorage` 自动隔离到临时目录，不会覆盖或冲刷 Mac mini 上的真实记忆与审计台账。
+- **内置门槛**（默认每组至少 20 个样本，可通过 `--min-samples` 调整）：
+  - 快路径首包语音 P95 `< 1200 ms`（`--fast-p95-ms`）
+  - 本地 LLM 多句回复首句 P95 `< 1800 ms`（`--llm-p95-ms`）
+  - 否定/转述句误执行次数 `= 0`
+  - 写入后未核实次数 `= 0`
+  - 纯本地模式（`--expect-local`）出网轮次 `= 0`
+- **退出码**：`0` 全部通过 / `1` 存在未通过门槛 / `2` 样本不足无法判定。
+
+---
+
+## 四、常用日志与排障命令
 
 ```sh
 # 实时查看 HomeJarvis 系统日志

@@ -219,12 +219,7 @@ public struct AuditSummaryStats: Equatable, Sendable {
 public actor AuditLogStore {
     public static let defaultMaxEntries = 500
 
-    public static let defaultURL: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".home-jarvis")
-        return base.appendingPathComponent("HomeJarvis", isDirectory: true)
-            .appendingPathComponent("audit-log.jsonl")
-    }()
+    public static let defaultURL: URL = JarvisStorage.directory.appendingPathComponent("audit-log.jsonl")
 
     private let fileURL: URL
     private let maxEntries: Int

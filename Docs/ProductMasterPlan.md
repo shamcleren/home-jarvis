@@ -1,6 +1,6 @@
-# Home Jarvis 产品全量功能总规划（v0.3.1 → v0.5.0）
+# Home Jarvis 产品全量功能总规划（v0.3.1 → v0.5.0+）
 
-> 权威分期规划文档 · 最后更新：2027-01-01 · 基线提交：`8ba1620`（`main`，v0.5.0 收尾合入中）
+> 权威分期规划文档 · 最后更新：2027-01-02 · 基线提交：`9406bc9`（`main`，v0.5.0 `8999365` 已合入，当前处于真机验收与工程收敛阶段）
 >
 > 定位：开源、本地优先（Local-First）的中文家庭 AI 助手（Mac mini 中枢 + iPhone 随身交互 + 可选 NAS 联动）。
 > 相关设计文档：[本地优先与开源路线图](LocalFirstRoadmap.md) · [Realtime 实时语音架构](RealtimeArchitecture.md) · [本地中文 TTS 选型指南](LocalTTSGuide.md) · [Benchmark 评测报告](BenchmarkReport.md) · [可复现评测说明](ReproducibleEvaluation.md) · [Mac mini 终验手册](AcceptanceChecklist.md)。
@@ -22,22 +22,22 @@
 
 | 编号 | 能力板块 | 目标版本 | 当前状态 | 仓库现状证据 |
 | :---: | :--- | :---: | :---: | :--- |
-| 1 | **统一安全权限与家庭控制（Home Control）** | v0.4.0–v0.4.1 | 部分实现 | [HomeHub](../Sources/JarvisCore/HomeHub.swift) 已支持 `light`/`switch`/`scene` 与状态回读；但普通规划（[Controller](../Sources/HomeJarvis/Controller.swift)）、[RealtimeHub](../Sources/HomeJarvis/RealtimeHub.swift)（直调 `executeConfirmed`）与兼容模式（[CompatiblePlanning](../Sources/JarvisCore/CompatiblePlanning.swift)，仅只读+媒体）三条链路权限与确认边界不统一，尚无延迟/定时动作与多步情景编排 |
-| 2 | **拟人化中文人设与自然家庭口语交互（Persona & Conversation）** | v0.4.2 | 部分实现 | [RealtimeHub](../Sources/HomeJarvis/RealtimeHub.swift) 已带基础中文管家提示词；但兼容模式（[CompatiblePlanning](../Sources/JarvisCore/CompatiblePlanning.swift)）仍残留工程腔（如「兼容模式仅支持只读状态查询」），尚无可配置人设、成员称呼与统一短口语规范 |
-| 3 | **跨模型长期记忆与家庭知识库（Long-Term Memory & Knowledge）** | v0.4.2 | 部分实现 | [MemoryStore](../Sources/JarvisCore/MemoryStore.swift)（共享/个人隔离）与 `LocalKnowledgeVault`（白名单只读 + 收件箱只追加）已实现，但目前仅接入 [RealtimeHub](../Sources/HomeJarvis/RealtimeHub.swift)，未打通本地兼容模型与普通云端规划；设置页（[BrainSettings](../Sources/HomeJarvis/BrainSettings.swift)）仅支持统计与清空，尚无可视化查看、编辑与单条遗忘 |
-| 4 | **安全可控地操作 Mac mini 与 NAS（Mac & NAS Control）** | v0.4.3 | 部分实现 | [Media](../Sources/JarvisCore/Media.swift)、[MacAction](../Sources/JarvisCore/MacAction.swift)、[Desktop](../Sources/JarvisCore/Desktop.swift) 已覆盖全局媒体键、腾讯视频播放/全屏与 18 项窗口动作；尚缺 Mac mini 系统/推理服务健康查询与重启、统一分级桌面确认，以及 NAS 影音/文档只读检索 |
+| 1 | **统一安全权限与家庭控制（Home Control）** | v0.4.0–v0.4.1 | 部分实现 | [ExecutionPolicy](../Sources/JarvisCore/ExecutionPolicy.swift) 已统一普通规划、Realtime 与兼容模式三条入口的权限分级与确认模式，并通过 `HomeResolvedStep` 内部构造器 + [HomeHub](../Sources/JarvisCore/HomeHub.swift) `executeAndVerify(_:)` 实现家居写路径编译期入口收敛；敏感设备分类已改为按 HA 实体域优先（`sensitiveEntityDomains`）。但 `HomeHub` 仍仅支持 `light`/`switch`/`scene` 与 iPhone 快捷指令，尚未覆盖 `climate`/`cover`/`sensor`/`media_player` 及单次延迟/定时设备控制，且全链路待 Mac mini 真机验收 |
+| 2 | **拟人化中文人设与自然家庭口语交互（Persona & Conversation）** | v0.4.2 | 已实现待真机验收 | [AssistantPersona](../Sources/JarvisCore/AssistantPersona.swift) 已落地可配置中文管家称呼/语气风格与短口语规范，已统一接入 [Controller](../Sources/HomeJarvis/Controller.swift)、[RealtimeHub](../Sources/HomeJarvis/RealtimeHub.swift) 与 [CompatiblePlanning](../Sources/JarvisCore/CompatiblePlanning.swift)；待 Mac mini 真机抽检 |
+| 3 | **跨模型长期记忆与家庭知识库（Long-Term Memory & Knowledge）** | v0.4.2 | 已实现待真机验收 | [MemoryStore](../Sources/JarvisCore/MemoryStore.swift)（共享/个人隔离）与 `LocalKnowledgeVault` 已跨 Local / Hybrid / Realtime 共享，设置页（[BrainSettings](../Sources/HomeJarvis/BrainSettings.swift)）已支持可视化查看、编辑与单条遗忘；测试数据已通过 [JarvisStorage](../Sources/JarvisCore/JarvisStorage.swift) 与真实目录隔离；待 Mac mini 真机验收 |
+| 4 | **安全可控地操作 Mac mini 与 NAS（Mac & NAS Control）** | v0.4.3 | 已实现待真机验收 | [MacControl](../Sources/JarvisCore/MacControl.swift)、[Media](../Sources/JarvisCore/Media.swift)、[MacAction](../Sources/JarvisCore/MacAction.swift)、[Desktop](../Sources/JarvisCore/Desktop.swift) 与 [LibrarySearch](../Sources/JarvisCore/LibrarySearch.swift) 已覆盖系统/本地服务健康查询、受控重启、观影控制、分级桌面动作与白名单只读 NAS 影音文档检索；待 Mac mini 真机验收 |
 
 ### B. 补齐的七大高频实用与底座能力
 
 | 编号 | 能力板块 | 目标版本 | 当前状态 | 仓库现状证据 |
 | :---: | :--- | :---: | :---: | :--- |
-| 5 | **家庭日常高频工具（Daily Utilities）** | v0.4.4 | 未开始 | 尚无计时器、闹钟、提醒、家庭备忘录、采购清单或出门简报模块 |
-| 6 | **主动情景模式与多步编排（Scenes & Routines）** | v0.4.1 | 未开始 | 仅支持触发单个 HA `scene.*` 或手机快捷指令（[HomeHub](../Sources/JarvisCore/HomeHub.swift)），尚无用户自定义跨设备复合情景、步骤预览与失败中止编排器 |
-| 7 | **多成员家庭共享与权限分层（Multi-Member UX）** | v0.4.5 | 部分实现 | [Link](../Sources/JarvisLink/Link.swift) 的 `Pairing` 已预留 `memberName` 字段，[MemoryStore](../Sources/JarvisCore/MemoryStore.swift) 支持按成员隔离记忆；尚无多台 iPhone 扫码共享管理、当前发声设备/成员识别与儿童/访客只读护栏 |
-| 8 | **7×24 家电级无感运维与透明审计（Always-On & Observability）** | v0.4.5 | 部分实现 | [DataPolicy](../Sources/JarvisCore/DataPolicy.swift) 已实现本地外连硬拦截，[Link](../Sources/JarvisLink/Link.swift) 已支持局域网优先与 `remoteHost`（Tailnet）自动切换；尚无 `launchd` 开机自启、本地三服务（LLM/ASR/TTS）看门狗、一键诊断与统一动作/隐私审计台账 |
-| 9 | **全流式语音丝滑度与拟人中文 TTS（Voice Polish）** | v0.4.6 | 部分实现 | [LocalSpeech](../Sources/JarvisCore/LocalSpeech.swift) 与 [LocalVoicePipeline](../Sources/HomeJarvis/LocalVoicePipeline.swift) 已支持 OpenAI 兼容 ASR/TTS、Apple 系统 TTS 与 v0.3.1 分句播报；尚无 LLM SSE 边吐字边播报、流式 ASR、拟人开源中文 TTS 对比与 GPT 付费基线对照实测 |
-| 10 | **多模态视觉与客厅远场免手持唤醒（Vision & Hands-Free）** | v0.4.7 | 部分实现 | [LocalVision](../Sources/JarvisCore/LocalVision.swift) 已用 Ollama `qwen3-vl:4b-instruct` 做控件定位，[HandsFree](../Sources/JarvisLink/HandsFree.swift) 支持前台 Apple 设备端听写唤醒，[SatelliteAudio](../Sources/JarvisLink/SatelliteAudio.swift) 与 [SatelliteBridge](../Sources/JarvisLink/SatelliteBridge.swift) 已有 16kHz↔24kHz 音频适配层；尚无 iPhone 拍照问答、Mac 排障识图、离线唤醒词引擎与客厅硬件麦真机闭环 |
-| 11 | **开源社区正式发布（Community Release）** | v0.5.0 | 未开始 | 当前仅提供源码编译脚本（[build.sh](../Scripts/build.sh)、[install-phone.sh](../Scripts/install-phone.sh)）与开发者文档；尚无首次安装向导、签名公证 DMG、TestFlight、中英文用户文档与外部可复现评测矩阵 |
+| 5 | **家庭日常高频工具（Daily Utilities）** | v0.4.4 | 已实现待真机验收 | [FamilyTimerStore](../Sources/JarvisCore/FamilyTimerStore.swift)（计时器/提醒）、[FamilyListStore](../Sources/JarvisCore/FamilyListStore.swift)（采购/待办/备忘录）与 [FamilyRoutines](../Sources/JarvisCore/FamilyRoutines.swift)（出门简报）已实现并通过自动化回归；待 Mac mini 真机验收 |
+| 6 | **主动情景模式与多步编排（Scenes & Routines）** | v0.4.1 / v0.4.4 | 已实现待真机验收 | [FamilyRoutines](../Sources/JarvisCore/FamilyRoutines.swift) 中的 `FamilySceneStore` / `FamilySceneRunner` 已支持用户自定义跨设备复合情景、步骤预览、失败中止，并强制经 `ExecutionPolicy` 产出 `HomeResolvedStep`；待 Mac mini 真机验收 |
+| 7 | **多成员家庭共享与权限分层（Multi-Member UX）** | v0.4.5 | 部分实现 | [FamilyMembers](../Sources/JarvisCore/FamilyMembers.swift)（`owner`/`member`/`child`/`guest`）与 `ExecutionPolicy` 角色护栏已落地；但语音入口当前默认沿用界面手动切换的 `activeMemberRole`，尚未与配对 iPhone 设备身份自动绑定（列为 v0.5.x 收敛项），且待 Mac mini 真机验收 |
+| 8 | **7×24 家电级无感运维与透明审计（Always-On & Observability）** | v0.4.5 | 已实现待真机验收 | `Scripts/install-local-services.sh`（`launchd` 服务托管）、[AuditLogStore](../Sources/JarvisCore/AuditLogStore.swift)（脱敏本地审计台账）、[JarvisStorage](../Sources/JarvisCore/JarvisStorage.swift)（测试数据隔离）与 [Scripts/acceptance.sh](../Scripts/acceptance.sh)（真机指标自动采集）已落地；7×24 连续运行与看门狗拉起待 Mac mini 真机验收 |
+| 9 | **全流式语音丝滑度与拟人中文 TTS（Voice Polish）** | v0.4.6 | 已实现待真机验收 | [LocalSpeech](../Sources/JarvisCore/LocalSpeech.swift) 与 [LocalVoicePipeline](../Sources/HomeJarvis/LocalVoicePipeline.swift) 已落地 LLM SSE 边吐字边分句 TTS、Ack-First 语音播报与中文音色预设，[Benchmark Suite v2](ReproducibleEvaluation.md) 已完成自动化文字评测；16 GB Mac mini 真机语音 P95 与开源 TTS 实测待跑 `Scripts/acceptance.sh` 归档 |
+| 10 | **多模态视觉与客厅远场免手持唤醒（Vision & Hands-Free）** | v0.4.7 | 部分实现 | [VisionRouter](../Sources/JarvisCore/VisionRouter.swift) / [LocalVision](../Sources/JarvisCore/LocalVision.swift) 与 iPhone 拍照提问 UI 已实现待真机验收；`WakeWordEngine` 状态机与离线策略已完成并经单测覆盖，但**尚未接入 Mac 真实麦克风输入**，当前不可真机验收 |
+| 11 | **开源社区正式发布（Community Release）** | v0.5.0 | 已实现待真机验收 | Apache-2.0 许可、设置页 6 项只读就绪度向导、`Scripts/doctor.sh`、`Scripts/package-dmg.sh`、中英双语 README、终验手册与 GitHub Actions CI（[.github/workflows/ci.yml](../.github/workflows/ci.yml)）已落地；正式签名公证 DMG 与 TestFlight 待真机终验通过后发布 |
 
 ---
 
@@ -47,14 +47,15 @@
 | :---: | :---: | :--- | :--- | :---: | :---: |
 | 1 | **v0.3.1** | 本地语音基础提速 | 确定性安全快路径 + KV 缓存前缀稳定 + 短口语分句播报 + 分段耗时日志 | `ec90d10` | **已实现待真机验收** |
 | 2 | **v0.4.0** | 统一安全权限与执行核验底座 | 合并三条入口的权限分级、默认自主/可配置确认、HA 已发现设备范围与执行核验 | `e30b5cb` / `dd0ccac` | **已实现待真机验收** |
-| 3 | **v0.4.1** | 安全家庭控制全量开放 + 情景模式 | 与 v0.4.0 / v0.4.4 合并落地：本地控家全量开放 + 自定义多步复合情景 | `dd0ccac` / `1c96712` | **已实现待真机验收** |
+| 3 | **v0.4.1** | 安全家庭控制全量开放 + 情景模式 | 本地控家开放（`light`/`switch`/`scene`）+ 自定义多步复合情景已合并落地；`climate`/`cover`/`sensor` 扩展与延迟/定时控制顺延至 v0.5.x 收敛后 | `dd0ccac` / `1c96712` | **部分实现** |
 | 4 | **v0.4.2** | 拟人化中文人设 + 跨模型长期记忆 | 去工程腔与口语规范、可配置人设、全模式共享记忆与控制台记忆治理 UI | `35a4141` | **已实现待真机验收** |
 | 5 | **v0.4.3** | 安全操作 Mac mini 与 NAS | 观影/播放器增强、Mac mini 系统与服务运维、NAS 影音/文档只读检索、分级桌面动作 | `8609e24` | **已实现待真机验收** |
 | 6 | **v0.4.4** | 家庭日常高频工具 | 计时器/闹钟/提醒、家庭备忘录与采购清单、出门简报与复合情景编排 | `1c96712` | **已实现待真机验收** |
-| 7 | **v0.4.5** | 7×24 无感运维与多成员共享 | `launchd` 自启与三服务看门狗、多成员角色护栏、脱敏动作与隐私审计台账 | `53294b7` | **已实现待真机验收** |
+| 7 | **v0.4.5** | 7×24 无感运维与多成员共享 | `launchd` 自启与三服务看门狗、多成员角色护栏（设备身份绑定顺延）、脱敏动作与隐私审计台账 | `53294b7` | **部分实现** |
 | 8 | **v0.4.6** | 全流式语音丝滑度与拟人音色 | LLM SSE 边吐字边送 TTS 分句播报、中文音色预设（GPT 付费对照待真机补跑） | `e09bcc9` | **已实现待真机验收** |
-| 9 | **v0.4.7** | 多模态视觉与客厅远场唤醒 | 本地视觉路由 + iPhone 拍照提问 UI、离线唤醒词引擎 | `8ba1620` | **已实现待真机验收** |
-| 10 | **v0.5.0** | 开源社区正式发布 | 首次上手向导、`doctor.sh` 一键体检、`package-dmg.sh`、中英双语文档与终验手册 | 本次提交 | **已实现待真机验收** |
+| 9 | **v0.4.7** | 多模态视觉与客厅远场唤醒 | 多模态视觉路由 + iPhone 拍照提问 UI 已完成待真机验收；`WakeWordEngine` 仅完成状态机与单测，尚未接入 Mac 真实麦克风输入 | `8ba1620` | **部分实现** |
+| 10 | **v0.5.0** | 开源社区正式发布 | 首次上手向导、`doctor.sh` 一键体检、`package-dmg.sh`、中英双语文档与终验手册 | `8999365` | **已实现待真机验收** |
+| 11 | **v0.5.x 收敛** | 真机验收工具化 + 编译期写入口收敛 + CI | Benchmark v2、Ack-First 语音、`HomeResolvedStep` 编译期安全门、`JarvisStorage` 测试隔离、`acceptance.sh` 与 GitHub Actions CI | `57e2128` → 当前 | **进行中** |
 
 ---
 
@@ -83,11 +84,11 @@
 
 ### 2. v0.4.0 · 统一安全权限与执行核验底座
 
-- **状态**：未开始（下一项最高优先级）
+- **状态**：已实现待真机验收（代码已合入 `e30b5cb` / `dd0ccac`，并持续收敛）
 - **现状证据**：
-  - [Controller](../Sources/HomeJarvis/Controller.swift) 的普通规划链路有确认弹窗与 `PendingAction`，但 [RealtimeHub](../Sources/HomeJarvis/RealtimeHub.swift) 在工具回调中可直接调用 `hub.executeConfirmed(...)`；
-  - [CompatiblePlanning](../Sources/JarvisCore/CompatiblePlanning.swift) 仍硬编码拦截一切家居写操作与桌面动作；
-  - [DataPolicy](../Sources/JarvisCore/DataPolicy.swift) 已统一外连边界，但动作权限分级、语音二次确认令牌与跨入口取消传播尚未收口为单一执行网关。
+  - [ExecutionPolicy](../Sources/JarvisCore/ExecutionPolicy.swift) 已统一普通规划（[Controller](../Sources/HomeJarvis/Controller.swift)）、[RealtimeHub](../Sources/HomeJarvis/RealtimeHub.swift) 与本地兼容（[CompatiblePlanning](../Sources/JarvisCore/CompatiblePlanning.swift)）三条入口的风险分级、否定句拦截、可配置确认模式与角色护栏；
+  - `HomeResolvedStep` 构造器已设为 `internal`，[HomeHub](../Sources/JarvisCore/HomeHub.swift) 仅对外暴露 `executeAndVerify(_: HomeResolvedStep)` 作为唯一公开家居写入口，绕过策略审批在编译期即不可达；
+  - `ExecutionPolicy.isSensitiveDevice` 已改为按 HA 实体域优先判断（`sensitiveEntityDomains` 覆盖 `lock`/`cover`/`alarm_control_panel`/`climate`/`valve` 等，`light.*` 不再受中文名称误触发确认）；单元测试见 [ExecutionPolicyTests](../Tests/JarvisCoreTests/ExecutionPolicyTests.swift)。
 - **本期范围**：
   - 抽象统一动作提案（`ActionProposal`）与安全审批网关，收口普通规划、Realtime 工具与本地兼容三条入口；
   - 建立四级风险策略：`L0 只读免确认` / `L1 单设备低风险直达（可配置开关）` / `L2 调光、场景、外部写操作需确认` / `L3 全屋批量、安防、门锁、窗帘、高危桌面提交强制语音二次确认`；
@@ -105,10 +106,10 @@
 
 ### 3. v0.4.1 · 安全家庭控制全量开放 + 情景模式
 
-- **状态**：未开始
+- **状态**：部分实现（本地控家开放与复合情景已随 `dd0ccac` / `1c96712` 落地；扩展设备域与延迟/定时控制顺延至 v0.5.x 收敛后）
 - **现状证据**：
-  - [HomeHub](../Sources/JarvisCore/HomeHub.swift) 当前仅支持 `light.*`、`switch.*`、`scene.*` 与 `iphone.*` 快捷指令，且本地兼容模式（[CompatiblePlanning](../Sources/JarvisCore/CompatiblePlanning.swift)）尚未开放写工具；
-  - 尚无延迟/定时设备控制与多步跨设备情景编排器。
+  - 本地兼容模式已通过 `ExecutionPolicy` 开放 `light.*`、`switch.*`、`scene.*` 与 `iphone.*` 快捷指令控制，并支持多灯批处理；[FamilyRoutines](../Sources/JarvisCore/FamilyRoutines.swift) 中的 `FamilySceneStore` / `FamilySceneRunner` 已实现自定义多步复合情景与失败中止；
+  - **尚未实现（顺延至下一阶段）**：[HomeHub](../Sources/JarvisCore/HomeHub.swift) 扩展支持 `climate.*`、`cover.*`、`sensor.*` / `binary_sensor.*`、`media_player.*`，以及单次延迟/定时设备控制（如「10 分钟后关客厅灯」）。
 - **本期范围**：
   - 基于 v0.4.0 审批底座，向本地兼容模型分级开放灯光开关、亮度/色温调节、插座开关与空调/温控基础控制（扩展 `HomeBinding` 实体白名单支持 `climate.*` 等显式授权类型）；
   - 支持单次延迟与定时动作（如「10 分钟后关客厅灯」「今晚 11 点关书房灯」），支持随时查询与语音取消；
@@ -125,11 +126,11 @@
 
 ### 4. v0.4.2 · 拟人化中文人设 + 跨模型长期记忆
 
-- **状态**：部分实现
+- **状态**：已实现待真机验收（代码已合入 `35a4141`）
 - **现状证据**：
-  - [MemoryStore](../Sources/JarvisCore/MemoryStore.swift) 已实现本地原子 JSON 持久存储（`memory.json`）、共享/个人隔离、检索与字符预算摘要，`LocalKnowledgeVault` 已实现白名单 Markdown 只读检索与收件箱只追加；
-  - 但上述能力目前仅在 [RealtimeHub](../Sources/HomeJarvis/RealtimeHub.swift) 中注入，[CompatiblePlanning](../Sources/JarvisCore/CompatiblePlanning.swift) 与 [Cloud](../Sources/JarvisCore/Cloud.swift) 尚未接入；
-  - [BrainSettings](../Sources/HomeJarvis/BrainSettings.swift) 仅显示记忆条数与「清空全部」，缺少单条查看/编辑/遗忘；[CompatiblePlanning](../Sources/JarvisCore/CompatiblePlanning.swift) 仍存在工程腔硬编码回复。
+  - [AssistantPersona](../Sources/JarvisCore/AssistantPersona.swift) 已落地可配置中文管家称呼、风格与短口语规范，统一接入 Local / Hybrid / Realtime；
+  - [MemoryStore](../Sources/JarvisCore/MemoryStore.swift)（共享/个人隔离）与 `LocalKnowledgeVault` 已跨模式共享，并在 [BrainSettings](../Sources/HomeJarvis/BrainSettings.swift) 提供可视化查看、编辑与单条遗忘；
+  - 存储目录已通过 [JarvisStorage](../Sources/JarvisCore/JarvisStorage.swift) 实现测试进程自动隔离，避免回归测试污染真实家庭记忆。
 - **本期范围**：
   - 统一拟人化中文人设层：彻底清理兼容模式与报错链路中的工程腔文案，制定语音短口语规范（默认 1 句 ≤ 25 字，详细清单留在屏幕气泡），支持在控制台自定义助手称呼、语气风格与家庭成员称呼；
   - 将 `MemoryStore` 与 `LocalKnowledgeVault` 接入智能体运行时，使 Local / Hybrid / Realtime 三种模式共享同一套记忆与家庭静态知识（切换模型不失忆，且严格遵守 `DataPolicy` 出网授权）；
@@ -147,10 +148,10 @@
 
 ### 5. v0.4.3 · 安全操作 Mac mini 与 NAS 常用任务
 
-- **状态**：部分实现
+- **状态**：已实现待真机验收（代码已合入 `8609e24`）
 - **现状证据**：
-  - [Media](../Sources/JarvisCore/Media.swift)、[AudioTools](../Sources/JarvisCore/AudioTools.swift)、[MacAction](../Sources/JarvisCore/MacAction.swift)、[Desktop](../Sources/JarvisCore/Desktop.swift) 与 [DesktopRoutine](../Sources/JarvisCore/DesktopRoutine.swift) 已覆盖系统媒体键、音量、18 种窗口动作、腾讯视频搜索/全屏与基础应用切换；
-  - 尚无 Mac mini 资源/本地推理服务状态查询与重启能力、NAS 目录白名单检索，以及兼容模式下的安全分级 Mac 控制。
+  - [MacControl](../Sources/JarvisCore/MacControl.swift)、[Media](../Sources/JarvisCore/Media.swift)、[AudioTools](../Sources/JarvisCore/AudioTools.swift)、[MacAction](../Sources/JarvisCore/MacAction.swift)、[Desktop](../Sources/JarvisCore/Desktop.swift) 与 [DesktopRoutine](../Sources/JarvisCore/DesktopRoutine.swift) 已覆盖常用播放器控制、系统健康与本地推理服务查询/受控重启及分级桌面动作；
+  - [LibrarySearch](../Sources/JarvisCore/LibrarySearch.swift) 已实现白名单目录只读 NAS 影音与家庭文档检索，具备路径穿越与符号链接硬拦截。
 - **本期范围**：
   - 观影与媒体闭环增强：补齐常用本地/流媒体播放器（腾讯视频、IINA、Infuse、QuickTime、VLC）的打开、播放/暂停、快进退、音量/静音、切集与当前播放状态查询；
   - Mac mini 中枢系统与服务运维：只读查询 CPU/内存/磁盘占用与本地推理服务（LLM/ASR/TTS）健康状态，经确认后支持重启指定受控服务、打开或切换白名单应用与投屏控制；
@@ -168,9 +169,9 @@
 
 ### 6. v0.4.4 · 家庭日常高频工具
 
-- **状态**：未开始
+- **状态**：已实现待真机验收（代码已合入 `1c96712`）
 - **现状证据**：
-  - 当前仓库仅包含家居、媒体、桌面、记忆与 MCP 底座，无计时器、闹钟、提醒、备忘录、采购清单或每日简报实现。
+  - [FamilyTimerStore](../Sources/JarvisCore/FamilyTimerStore.swift)（家庭计时器与提醒）、[FamilyListStore](../Sources/JarvisCore/FamilyListStore.swift)（采购/待办/备忘录）与 [FamilyRoutines](../Sources/JarvisCore/FamilyRoutines.swift)（出门简报与复合情景）均已落地并接入语音/控制台。
 - **本期范围**：
   - 计时器、闹钟与一次性/周期提醒（如「15 分钟后提醒关火」「明早 7:30 叫我」），到点在 Mac 中枢与已配对 iPhone 同步语音/通知播报，支持语音暂停与取消；
   - 家庭备忘录与共享采购清单（如「把牛奶和纸巾加到采购清单」「记住燃气卡在玄关抽屉」），本地持久存储，支持语音增删查改与手机端勾选；
@@ -187,10 +188,10 @@
 
 ### 7. v0.4.5 · 7×24 无感运维与多成员共享
 
-- **状态**：部分实现
+- **状态**：部分实现（服务托管、角色护栏与脱敏审计已合入 `53294b7`；语音入口与设备身份自动绑定待补齐，全量待真机验收）
 - **现状证据**：
-  - [Link](../Sources/JarvisLink/Link.swift) 已实现局域网优先与 `remoteHost`（Tailnet）自动回退，并在 `Pairing` 中预留 `memberName` 字段；
-  - [Usage](../Sources/JarvisCore/Usage.swift) 与 [Timeline](../Sources/JarvisLink/Timeline.swift) 已有用量和最近 30 轮对话记录，但缺少持久化审计台账、开机自启、本地推理服务看门狗与多成员角色权限分层。
+  - `Scripts/install-local-services.sh` 已提供 `launchd` 本地服务托管，[AuditLogStore](../Sources/JarvisCore/AuditLogStore.swift) 已实现脱敏持久化审计台账（`audit-log.jsonl`），[FamilyMembers](../Sources/JarvisCore/FamilyMembers.swift) 已提供 `owner`/`member`/`child`/`guest` 角色护栏与设置页切换；
+  - **剩余缺口**：当前 `activeMemberRole` 默认 `.owner` 且依赖手动切换，语音入口尚未自动按配对 iPhone 设备或客厅共享麦识别发声身份（列为 v0.5.x 收敛项 #5）。
 - **本期范围**：
   - 7×24 无感运维：提供 `launchd` 开机自启配置与管理、本地三服务（LLM / ASR / TTS）健康探活与崩溃自动拉起看门狗、控制台一键启停与故障自检面板；
   - 局域网 ↔ Tailnet 无缝切换与模型/服务异常优雅降级（本地推理异常时明确告知并保留规则兜底，不静默上云）；
@@ -208,10 +209,10 @@
 
 ### 8. v0.4.6 · 全流式语音丝滑度与拟人中文音色（原 v0.3.2）
 
-- **状态**：部分实现（刻意延后至核心能力齐备之后，避免过早优化）
+- **状态**：已实现待真机验收（代码已合入 `e09bcc9` / `67c4311`）
 - **现状证据**：
-  - [LocalVoicePipeline](../Sources/HomeJarvis/LocalVoicePipeline.swift) 已完成分句 TTS 与 Apple 系统语音 / OpenAI 兼容 TTS 适配；
-  - [model_benchmark.py](../Scripts/model_benchmark.py) 与 [BenchmarkReport](BenchmarkReport.md) 已建立独立文字评测与 Build 15 Realtime 评测基线，尚缺真实本地模型与 GPT 付费模型的同口径对照数据。
+  - [LocalVoicePipeline](../Sources/HomeJarvis/LocalVoicePipeline.swift) 已支持 LLM SSE 边吐字边按句送入 TTS、Ack-First 播报与中文音色预设；
+  - [Benchmark Suite v2](ReproducibleEvaluation.md)（`57e2128`）已建立多模型可复现文字评测与排行榜，[Scripts/acceptance.sh](../Scripts/acceptance.sh) 已可直接从 Mac mini 统一日志采集 `voice_turn` 首包 P50/P95；待在 16 GB Mac mini 真机跑完实测并归档。
 - **本期范围**：
   - LLM SSE 真流式推理：边吐字边按中文语义断句送入 TTS，显著降低长回复首包语音延迟；
   - 评估并接入流式 ASR（边说边识别，减少松手后的整段转写等待）；
@@ -229,10 +230,10 @@
 
 ### 9. v0.4.7 · 多模态视觉与客厅远场免手持唤醒
 
-- **状态**：部分实现
+- **状态**：部分实现（多模态视觉已完成待真机验收；离线唤醒词尚未接入 Mac 真实麦克风输入）
 - **现状证据**：
-  - [LocalVision](../Sources/JarvisCore/LocalVision.swift) 已支持通过本机 Ollama `qwen3-vl:4b-instruct` 定位窗口控件；
-  - [HandsFree](../Sources/JarvisLink/HandsFree.swift) 支持前台 Apple 设备端唤醒，[SatelliteAudio](../Sources/JarvisLink/SatelliteAudio.swift) 与 [SatelliteBridge](../Sources/JarvisLink/SatelliteBridge.swift) 已具备 16kHz↔24kHz 重采样与协议桥接，但尚未在客厅硬件麦上真机闭环。
+  - [VisionRouter](../Sources/JarvisCore/VisionRouter.swift) / [LocalVision](../Sources/JarvisCore/LocalVision.swift) 多模态视觉路由与 iPhone 拍照提问 UI 已合入主干并回归通过，待在 Mac mini + 配对 iPhone 上完成真机验收；
+  - `WakeWordEngine` 状态机、离线冷却/播报态抑制策略已完成并经单测覆盖，但**尚未接入 Mac 真实麦克风音频输入**，因此暂不列为可真机验收项。
 - **本期范围**：
   - 实用多模态视觉场景：iPhone 拍照问答（药品说明、家电报错码、快递单、冰箱食材）与 Mac mini 按需截屏识图排障；
   - 清晰区分本地视觉模型（如 `qwen3-vl`）与云端视觉（如 `gpt-6.1-terra`），严格受 `DataPolicy` 约束，拍照与截屏仅按需发送、不常驻采集；
@@ -249,9 +250,10 @@
 
 ### 10. v0.5.0 · 开源社区正式发布
 
-- **状态**：未开始
+- **状态**：已实现待真机验收（代码已合入 `8999365`）
 - **现状证据**：
-  - 仓库已采用 [Apache License 2.0](../LICENSE)，零第三方 Swift 依赖，已有 [README](../README.md) 与开发验证脚本（[check.sh](../Scripts/check.sh)、[phone.sh](../Scripts/phone.sh)），但尚无面向终端用户的安装包、引导向导与英文文档。
+  - 已完成 [Apache License 2.0](../LICENSE) + [NOTICE](../NOTICE)、设置页 6 项只读就绪度向导、`Scripts/doctor.sh` 纯只读体检、`Scripts/package-dmg.sh` 打包脚本、中英双语 README、[终验手册](AcceptanceChecklist.md)、[Scripts/acceptance.sh](../Scripts/acceptance.sh) 真机指标采集与 GitHub Actions CI（[.github/workflows/ci.yml](../.github/workflows/ci.yml)）；
+  - 尚待在 Mac mini 完成统一真机终验后，再执行正式签名公证 DMG 与 TestFlight 分发。
 - **本期范围**：
   - 首次安装引导向导：自动检测本机推理运行时（如 Ollama）、推荐匹配内存档位的模型、下载前明示体积与模型许可，并保留手动端点配置；
   - 分发渠道：提供签名且经公证的 Mac DMG 与 iPhone TestFlight 测试包；
@@ -267,11 +269,28 @@
 
 ---
 
-## 四、文档分工
+## 四、v0.5.x 工程收敛与下一阶段优先级
+
+> 核心原则：**暂停横向堆新功能，优先清零「待真机验收」欠账并把安全底座与核心架构做实**；后续按单一职责拆分小提交。
+
+| 优先级 | 方向 | 当前进展 | 下一步动作 |
+| :---: | :--- | :--- | :--- |
+| **P0** | **清零 Mac mini 真机验收欠账** | 已补齐 `Scripts/acceptance.sh` + `Scripts/acceptance_report.py` 自动化量化采集、`JarvisStorage` 测试数据隔离与 GitHub Actions CI | 在目标 Mac mini + iPhone 上按 [AcceptanceChecklist](AcceptanceChecklist.md) 跑完真机用例，执行 `Scripts/acceptance.sh --expect-local`，依据实测门槛将能力矩阵逐项升级为「已真机验证」 |
+| **P1** | **安全策略收口为唯一编译期执行入口** | 已将 `HomeResolvedStep.init` 收窄为 `internal`、`HomeHub.executeAndVerify(_:)` 强制接收审批令牌，并将 `isSensitiveDevice` 改为 HA 实体域优先 | 将 Mac 系统动作与记忆写入同样纳入统一 `ActionGateway`，消除跨入口分散传参 |
+| **P2** | **拆分超大核心类（Controller / BrainSettings / RealtimeHub）** | 待启动（`Controller.swift` ~3665 行、`BrainSettings.swift` ~2050 行、`RealtimeHub.swift` ~1790 行且反向持有 `Controller`） | 按职责拆出 `TurnOrchestrator`、三入口适配层与确认状态机并下沉至 `JarvisCore`；`RealtimeHub` 改为依赖协议接口 |
+| **P3** | **扩大 HA 设备域覆盖 + 延迟/定时控制** | `ExecutionPolicy.sensitiveEntityDomains` 已预置 `climate`/`cover`/`lock`/`alarm_control_panel` 等域的严格分级 | 扩展 `HomeHub` 支持 `climate`、`cover`、`sensor`/`binary_sensor`、`media_player` 及单次延迟/定时控制（复用 `FamilyTimerStore` 持久化思路），配齐状态回读 |
+| **P4** | **语音入口可信成员身份绑定** | `FamilyMemberStore` 与 `ExecutionPolicy` 角色护栏已就位，但默认 `.owner` 靠界面手动切换 | 最小可行方案：配对 iPhone 设备直接绑定成员角色，客厅共享麦与唤醒词入口默认走访客/受限角色且高危操作需手机确认，审计台账记录身份来源 |
+
+---
+
+## 五、文档分工
 
 | 文档 | 定位 |
 | :--- | :--- |
-| **[产品全量功能总规划](ProductMasterPlan.md)**（本文） | 面向全量功能落地的权威分期总规划（v0.3.1 → v0.5.0），按阶段跟踪现状证据、范围边界与量化验收 |
+| **[产品全量功能总规划](ProductMasterPlan.md)**（本文） | 面向全量功能落地的权威分期总规划（v0.3.1 → v0.5.0+），按阶段跟踪现状证据、范围边界与量化验收 |
+| [Mac mini 终验手册](AcceptanceChecklist.md) | Mac mini + iPhone 升级步骤、逐模块真机用例与 `Scripts/acceptance.sh` 自动化量化采集指引 |
 | [本地优先与开源路线图](LocalFirstRoadmap.md) | 本地优先架构原则、三类数据边界（Local/Hybrid/Realtime）与模型兼容设计提案 |
 | [Realtime 实时语音架构](RealtimeArchitecture.md) | Build 14/15 局域网持久 TLS-PSK 帧流、OpenAI Realtime GA 协议与混合中枢技术设计 |
+| [可复现评测说明](ReproducibleEvaluation.md) | Benchmark Suite v2 评测矩阵、多后端脚本与可复现排行口径 |
 | [Benchmark 评测报告](BenchmarkReport.md) | 端到端语音与文字基准评测方法、Build 15 实测数据及行业对照口径 |
+| [本地中文 TTS 选型指南](LocalTTSGuide.md) | 16 GB Mac mini 开源中文 TTS 对比与部署建议 |

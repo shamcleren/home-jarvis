@@ -26,16 +26,18 @@ struct HomeOperation {
     }
 }
 
+/// A staged household write. Items are policy-issued `HomeResolvedStep` tokens (not free-form `HomeOperation`s),
+/// so an approval can only ever carry actions that already passed `ExecutionPolicy.evaluate`.
 struct HomeApproval {
     let id = UUID()
     let expires = ContinuousClock.now + .seconds(45)
-    let items:[HomeOperation]
+    let items:[HomeResolvedStep]
     let sentence:String
     let prompt:String?
     var summary:String { items.map(\.description).joined(separator:"，") }
     var confirmationPrompt:String { prompt ?? ("这会" + summary + "，确认执行吗？") }
 
-    init(items:[HomeOperation], sentence:String, prompt:String? = nil) {
+    init(items:[HomeResolvedStep], sentence:String, prompt:String? = nil) {
         self.items = items
         self.sentence = sentence
         self.prompt = prompt

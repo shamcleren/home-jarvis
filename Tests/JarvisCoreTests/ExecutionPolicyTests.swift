@@ -708,4 +708,48 @@ private func mockCompatibleToolCalls(_ calls: [(name: String, arguments: String)
         #expect(ExecutionPolicy.loadConfirmationMode(in: defaults) == .strict)
         #expect(ExecutionPolicy.loadRestrictToBoundTargets(in: defaults) == true)
     }
+
+    @Test func sensitiveDeviceClassificationIsDrivenByEntityDomain() {
+        // light.* is never sensitive, even when the Chinese name contains a sensitive keyword.
+        #expect(!ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "门厅灯", entity: "light.hallway")))
+        #expect(!ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "窗边灯", entity: "light.window")))
+
+        // Sensitive domains are sensitive regardless of the name (future-proof for lock/cover/climate support).
+        for entity in ["lock.front", "cover.living", "alarm_control_panel.home", "climate.bedroom", "valve.gas"] {
+            #expect(ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "客厅灯", entity: entity)))
+        }
+
+        // Scenes and iPhone shortcuts follow their own confirmation rule.
+        #expect(!ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "门口模式", entity: "scene.door")))
+        #expect(!ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "锁门", entity: "iphone.锁门")))
+
+        // switch.* keeps the conservative name heuristic: sensitive keyword escalates, unknown relays fail closed.
+        #expect(ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "大门门锁", entity: "switch.front_lock")))
+        #expect(ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "热水器", entity: "switch.heater")))
+        #expect(ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "小米米家", entity: "switch.unknown_relay")))
+        #expect(!ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "客厅开关一左键", entity: "switch.wall_left")))
+        #expect(!ExecutionPolicy.isSensitiveDevice(
+            HomeBinding(name: "主卧", entity: "switch.bedroom"),
+            rooms: [.bedroom: "switch.bedroom"]
+        ))
+
+        // Unknown domain fails closed.
+        #expect(ExecutionPolicy.isSensitiveDevice(HomeBinding(name: "未知", entity: "fan.mystery")))
+    }
+
+    @Test func autonomousModeNoLongerPromptsForLightsWithSensitiveSoundingNames() {
+        let bindings = [HomeBinding(name: "门厅灯", entity: "light.hallway")]
+        let decision = ExecutionPolicy.evaluate(
+            [ToolCall(.homeOn, text: "门厅灯")],
+            entry: .standard,
+            bindings: bindings,
+            confirmationMode: .autonomous
+        )
+        guard case .allow(let risk, let resolved) = decision else {
+            Issue.record("light.* named 门厅灯 should execute directly in autonomous mode, got \(decision)")
+            return
+        }
+        #expect(risk == .standardWrite)
+        #expect(resolved.map(\.device.entity) == ["light.hallway"])
+    }
 }

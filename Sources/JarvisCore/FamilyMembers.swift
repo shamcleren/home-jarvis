@@ -165,12 +165,7 @@ public struct FamilyPairingPayload: Codable, Equatable, Sendable {
 // MARK: - Local JSON Family Member Store
 
 public actor FamilyMemberStore {
-    public static let defaultURL: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".home-jarvis")
-        return base.appendingPathComponent("HomeJarvis", isDirectory: true)
-            .appendingPathComponent("family-members.json")
-    }()
+    public static let defaultURL: URL = JarvisStorage.directory.appendingPathComponent("family-members.json")
 
     private let fileURL: URL
     private var members: [FamilyMember] = []
