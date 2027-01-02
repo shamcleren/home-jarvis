@@ -1130,6 +1130,8 @@ extension CompatibleBrain: TextPlanner {
                 "properties": [
                     "prompt": ["type": "string"],
                     "size": ["type": "string", "enum": ImageGenerationSettings.supportedSizes],
+                    "quality": ["type": "string", "enum": ImageGenerationSettings.supportedQualities],
+                    "model": ["type": "string"],
                     "show_on_mac": ["type": "boolean", "description": "需要在Mac悬浮画板展示时填true"]
                 ]
             ]
@@ -1137,7 +1139,7 @@ extension CompatibleBrain: TextPlanner {
                 "type": "function",
                 "function": [
                     "name": Self.generateImageToolName,
-                    "description": "AI 画画生成写实/艺术图片并发送到手机（需要展示在 Mac 画板时填 show_on_mac=true）",
+                    "description": "AI 画画生成写实/艺术图片并发送到手机（需要展示在 Mac 画板时填 show_on_mac=true；支持可选 quality/model 覆写）",
                     "parameters": generateImageParameters
                 ]
             ])
@@ -1357,6 +1359,7 @@ extension CompatibleBrain: TextPlanner {
         let speaker_name: String?
         let image_model: String?
         let image_size: String?
+        let image_quality: String?
     }
 
     private struct CameraLookArguments: Decodable {
@@ -1382,6 +1385,8 @@ extension CompatibleBrain: TextPlanner {
     private struct GenerateImageArguments: Decodable {
         let prompt: String
         let size: String?
+        let quality: String?
+        let model: String?
         let show_on_mac: Bool?
     }
 
@@ -2000,7 +2005,7 @@ extension CompatibleBrain: TextPlanner {
             "voice_preset", "tts_enabled",
             "routine_name", "triggers", "routine_actions", "description",
             "camera_name", "privacy_zone", "speaker_name",
-            "image_model", "image_size"
+            "image_model", "image_size", "image_quality"
         ]
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
               rawObject["action"] is String,
@@ -2060,8 +2065,26 @@ extension CompatibleBrain: TextPlanner {
         let resolvedCameraName = decoded.camera_name ?? (action == .manageCamera ? decoded.name : nil)
         let resolvedPrivacyZone = decoded.privacy_zone ?? (action == .manageCamera ? decoded.enabled : nil)
         let resolvedSpeakerName = decoded.speaker_name ?? (action == .setAnnouncementSpeaker ? (decoded.name ?? decoded.value) : nil)
-        let resolvedImageModel = decoded.image_model ?? (action == .setImageConfig ? (decoded.name ?? decoded.value) : nil)
-        let resolvedImageSize = decoded.image_size
+        var resolvedImageModel = decoded.image_model
+        var resolvedImageSize = decoded.image_size
+        var resolvedImageQuality = decoded.image_quality
+        if action == .setImageConfig {
+            let lowerName = decoded.name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lowerName == "quality" || lowerName == "画质" || lowerName == "质量" {
+                resolvedImageQuality = resolvedImageQuality ?? decoded.value
+            } else if lowerName == "size" || lowerName == "尺寸" {
+                resolvedImageSize = resolvedImageSize ?? decoded.value
+            } else if resolvedImageModel == nil && resolvedImageQuality == nil && decoded.name == nil,
+                      let rawVal = decoded.value, ImageGenerationSettings.parseQuality(rawVal) != nil {
+                resolvedImageQuality = rawVal
+            } else if resolvedImageModel == nil && resolvedImageSize == nil && decoded.name == nil,
+                      let rawVal = decoded.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      ImageGenerationSettings.supportedSizes.contains(rawVal) {
+                resolvedImageSize = rawVal
+            } else if resolvedImageModel == nil {
+                resolvedImageModel = decoded.name ?? decoded.value
+            }
+        }
 
         let payload = AssistantConfigPayload(
             action: action,
@@ -2092,7 +2115,8 @@ extension CompatibleBrain: TextPlanner {
             privacyZone: resolvedPrivacyZone,
             speakerName: try cleanOpt(resolvedSpeakerName, maxLen: 32),
             imageModel: try cleanOpt(resolvedImageModel, maxLen: 64),
-            imageSize: try cleanOpt(resolvedImageSize, maxLen: 24)
+            imageSize: try cleanOpt(resolvedImageSize, maxLen: 24),
+            imageQuality: try cleanOpt(resolvedImageQuality, maxLen: 24)
         )
 
         switch action {
@@ -2132,8 +2156,8 @@ extension CompatibleBrain: TextPlanner {
                 throw Problem.message("请告诉我要把哪台音箱设为默认播报音箱。")
             }
         case .setImageConfig:
-            guard payload.imageModel != nil || payload.imageSize != nil else {
-                throw Problem.message("请告诉我要切换哪个生图模型或尺寸。")
+            guard payload.imageModel != nil || payload.imageSize != nil || payload.imageQuality != nil else {
+                throw Problem.message("请告诉我要切换哪个生图模型、画质档位或尺寸。")
             }
         }
 
@@ -2207,7 +2231,7 @@ extension CompatibleBrain: TextPlanner {
 
     private static func parseGenerateImageArguments(_ argumentsText: String) throws -> ToolCall {
         let argumentsData = Data(argumentsText.utf8)
-        let allowedKeys: Set<String> = ["prompt", "size", "show_on_mac"]
+        let allowedKeys: Set<String> = ["prompt", "size", "quality", "model", "show_on_mac"]
         guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
               rawObject["prompt"] is String,
               Set(rawObject.keys).isSubset(of: allowedKeys),
@@ -2218,17 +2242,41 @@ extension CompatibleBrain: TextPlanner {
         guard !prompt.isEmpty, prompt.count <= 200, !containsIllegalControlCharacter(prompt) else {
             throw Problem.message("请用简短清晰的中文描述你想画的内容。")
         }
-        let cleanSize = decoded.size?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sizeScope: String?
+        let cleanSize = decoded.size?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedSize: String?
         if let cleanSize, !cleanSize.isEmpty {
             guard ImageGenerationSettings.supportedSizes.contains(cleanSize) else {
                 throw Problem.message("画图尺寸支持 1024x1024、1024x1536、1536x1024 或 auto。")
             }
-            sizeScope = cleanSize
+            resolvedSize = cleanSize
         } else {
-            sizeScope = nil
+            resolvedSize = nil
         }
-        return ToolCall(.generateImage, value: decoded.show_on_mac == true ? 1 : 0, text: prompt, scope: sizeScope)
+        let resolvedQuality: String?
+        if let rawQuality = decoded.quality?.trimmingCharacters(in: .whitespacesAndNewlines), !rawQuality.isEmpty {
+            guard let parsed = ImageGenerationSettings.parseQuality(rawQuality) else {
+                throw Problem.message("画图画质支持 low、medium、high 或 auto。")
+            }
+            resolvedQuality = parsed
+        } else {
+            resolvedQuality = nil
+        }
+        let resolvedModel: String?
+        if let rawModel = decoded.model?.trimmingCharacters(in: .whitespacesAndNewlines), !rawModel.isEmpty {
+            let alias = ImageGenerationSettings.resolveCloudModelAlias(rawModel)
+            guard alias.count <= 64, !alias.contains(where: \.isWhitespace), !containsIllegalControlCharacter(alias) else {
+                throw Problem.message("生图模型名称格式不太对，请重试。")
+            }
+            resolvedModel = alias
+        } else {
+            resolvedModel = nil
+        }
+        let encodedScope = ImageGenerationSettings.encodeToolScope(
+            size: resolvedSize,
+            quality: resolvedQuality,
+            model: resolvedModel
+        )
+        return ToolCall(.generateImage, value: decoded.show_on_mac == true ? 1 : 0, text: prompt, scope: encodedScope)
     }
 
     private static func parseMacCanvasArguments(_ argumentsText: String) throws -> ToolCall {

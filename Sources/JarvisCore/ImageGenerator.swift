@@ -6,20 +6,37 @@ import UniformTypeIdentifiers
 // MARK: - Image Generation Settings (Zero Hardcoded IPs or Credentials)
 
 public struct ImageGenerationSettings: Codable, Equatable, Sendable {
-    public static let defaultCloudModel = "gpt-image-1"
+    public static let defaultCloudModel = "gpt-image-2.6-flare"
     public static let defaultSizeValue = "1024x1024"
+    public static let defaultQualityValue = "medium"
     public static let modelPreferenceKey = "jarvis.image.model"
     public static let cloudModelKey = "jarvis.image.cloud.model"
     public static let defaultSizeKey = "jarvis.image.defaultSize"
+    public static let defaultQualityKey = "jarvis.image.defaultQuality"
     public static let localAddressKey = "jarvis.image.local.address"
     public static let localModelKey = "jarvis.image.local.model"
     public static let preferLocalKey = "jarvis.image.preferLocal"
 
     public static let supportedSizes: [String] = ["1024x1024", "1024x1536", "1536x1024", "auto"]
-    public static let supportedCloudModels: [String] = ["gpt-image-1", "gpt-image-1-mini", "gpt-image-1.5", "dall-e-3"]
+    public static let supportedQualities: [String] = ["auto", "low", "medium", "high"]
+    public static let supportedCloudModels: [String] = [
+        "gpt-image-2.6-flare",
+        "gpt-image-2.6-sunburst",
+        "gpt-image-2",
+        "gpt-image-2.5-flare",
+        "gpt-image-2.5-sunburst"
+    ]
+    public static let retiredCloudModels: Set<String> = [
+        "gpt-image-1",
+        "gpt-image-1-mini",
+        "gpt-image-1.5",
+        "dall-e-3",
+        "dall-e-2"
+    ]
 
     public var cloudModel: String
     public var defaultSize: String
+    public var defaultQuality: String
     public var localAddress: String
     public var localModel: String
     public var preferLocal: Bool
@@ -27,6 +44,7 @@ public struct ImageGenerationSettings: Codable, Equatable, Sendable {
     public init(
         cloudModel: String = ImageGenerationSettings.defaultCloudModel,
         defaultSize: String = ImageGenerationSettings.defaultSizeValue,
+        defaultQuality: String = ImageGenerationSettings.defaultQualityValue,
         localAddress: String = "",
         localModel: String = "",
         preferLocal: Bool = false
@@ -35,6 +53,8 @@ public struct ImageGenerationSettings: Codable, Equatable, Sendable {
         self.cloudModel = cleanCloud.isEmpty ? Self.defaultCloudModel : String(cleanCloud.prefix(64))
         let cleanSize = defaultSize.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.defaultSize = Self.supportedSizes.contains(cleanSize) ? cleanSize : Self.defaultSizeValue
+        let cleanQuality = defaultQuality.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.defaultQuality = Self.supportedQualities.contains(cleanQuality) ? cleanQuality : Self.defaultQualityValue
         self.localAddress = localAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         self.localModel = String(localModel.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
         self.preferLocal = preferLocal
@@ -44,17 +64,131 @@ public struct ImageGenerationSettings: Codable, Equatable, Sendable {
         !localAddress.isEmpty
     }
 
+    public static func isRetiredCloudModel(_ raw: String) -> Bool {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return retiredCloudModels.contains(clean) || clean == "dalle3" || clean == "dalle-3" || clean == "dalle2" || clean == "dalle-2"
+    }
+
+    /// Migrates retired legacy OpenAI image model names to `defaultCloudModel` while preserving active or custom models.
+    public static func migratedCloudModel(_ raw: String) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty || isRetiredCloudModel(clean) {
+            return defaultCloudModel
+        }
+        return String(clean.prefix(64))
+    }
+
+    /// Resolves friendly shorthands (e.g. `sunburst`, `flare`, `2.6-sunburst`, `2.5-flare`) to canonical GPT Image 2.x model IDs.
+    public static func resolveCloudModelAlias(_ raw: String) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = clean.lowercased()
+        switch lower {
+        case "flare", "2.6-flare", "2.6flare", "gpt-image-2.6-flare":
+            return "gpt-image-2.6-flare"
+        case "sunburst", "2.6-sunburst", "2.6sunburst", "gpt-image-2.6-sunburst":
+            return "gpt-image-2.6-sunburst"
+        case "2.5-flare", "2.5flare", "gpt-image-2.5-flare":
+            return "gpt-image-2.5-flare"
+        case "2.5-sunburst", "2.5sunburst", "gpt-image-2.5-sunburst":
+            return "gpt-image-2.5-sunburst"
+        case "gpt-image-2", "image-2", "gptimage2":
+            return "gpt-image-2"
+        default:
+            return String(clean.prefix(64))
+        }
+    }
+
+    /// Parses canonical English or natural Chinese quality values into `low`/`medium`/`high`/`auto`.
+    public static func parseQuality(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return nil }
+        switch clean {
+        case "low", "低", "低画质", "低档", "快速", "极速", "省钱", "省流":
+            return "low"
+        case "medium", "med", "中", "中等", "中画质", "中档", "标准", "均衡", "默认":
+            return "medium"
+        case "high", "高", "高画质", "高档", "精细", "高清", "最高", "高质量":
+            return "high"
+        case "auto", "自动", "自动画质":
+            return "auto"
+        default:
+            return nil
+        }
+    }
+
+    /// Encodes optional `size`/`quality`/`model` overrides into a compact `ToolCall.scope` string.
+    /// Keeps pure size scopes byte-identical (`"1536x1024"`) for backward compatibility.
+    public static func encodeToolScope(size: String?, quality: String?, model: String?) -> String? {
+        let cleanSize = size?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let validSize = (cleanSize.map { supportedSizes.contains($0) } == true) ? cleanSize : nil
+        let validQuality = parseQuality(quality)
+        let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validModel = (cleanModel?.isEmpty == false) ? String(cleanModel!.prefix(64)) : nil
+
+        if validQuality == nil && validModel == nil {
+            return validSize
+        }
+        var parts = [String]()
+        if let validSize { parts.append("size=\(validSize)") }
+        if let validQuality { parts.append("quality=\(validQuality)") }
+        if let validModel { parts.append("model=\(validModel)") }
+        return parts.isEmpty ? nil : parts.joined(separator: ";")
+    }
+
+    /// Decodes a `ToolCall.scope` string produced by `encodeToolScope` or legacy plain size strings.
+    public static func decodeToolScope(_ scope: String?) -> (size: String?, quality: String?, model: String?) {
+        guard let raw = scope?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return (nil, nil, nil)
+        }
+        let lower = raw.lowercased()
+        if supportedSizes.contains(lower) {
+            return (lower, nil, nil)
+        }
+        var size: String?
+        var quality: String?
+        var model: String?
+        for token in raw.split(separator: ";") {
+            let pair = token.split(separator: "=", maxSplits: 1)
+            guard pair.count == 2 else { continue }
+            let key = String(pair[0]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let val = String(pair[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !val.isEmpty else { continue }
+            switch key {
+            case "size":
+                let v = val.lowercased()
+                if supportedSizes.contains(v) { size = v }
+            case "quality":
+                quality = parseQuality(val)
+            case "model":
+                model = resolveCloudModelAlias(val)
+            default:
+                break
+            }
+        }
+        return (size, quality, model)
+    }
+
     public static func load(from defaults: UserDefaults = .standard) -> ImageGenerationSettings {
-        let cloud = defaults.string(forKey: modelPreferenceKey)
-            ?? defaults.string(forKey: cloudModelKey)
-            ?? defaultCloudModel
+        let rawPref = defaults.string(forKey: modelPreferenceKey)
+        let rawLegacy = defaults.string(forKey: cloudModelKey)
+        let rawCloud = rawPref ?? rawLegacy ?? defaultCloudModel
+        let migratedCloud = migratedCloudModel(rawCloud)
+        if let rawPref, isRetiredCloudModel(rawPref) {
+            defaults.set(migratedCloud, forKey: modelPreferenceKey)
+        }
+        if let rawLegacy, isRetiredCloudModel(rawLegacy) {
+            defaults.set(migratedCloud, forKey: cloudModelKey)
+        }
         let size = defaults.string(forKey: defaultSizeKey) ?? defaultSizeValue
+        let quality = defaults.string(forKey: defaultQualityKey) ?? defaultQualityValue
         let addr = defaults.string(forKey: localAddressKey) ?? ""
         let localModel = defaults.string(forKey: localModelKey) ?? ""
         let prefer = defaults.bool(forKey: preferLocalKey)
         return ImageGenerationSettings(
-            cloudModel: cloud,
+            cloudModel: migratedCloud,
             defaultSize: size,
+            defaultQuality: quality,
             localAddress: addr,
             localModel: localModel,
             preferLocal: prefer
@@ -65,15 +199,18 @@ public struct ImageGenerationSettings: Codable, Equatable, Sendable {
         defaults.set(cloudModel, forKey: Self.modelPreferenceKey)
         defaults.set(cloudModel, forKey: Self.cloudModelKey)
         defaults.set(defaultSize, forKey: Self.defaultSizeKey)
+        defaults.set(defaultQuality, forKey: Self.defaultQualityKey)
         defaults.set(localAddress, forKey: Self.localAddressKey)
         defaults.set(localModel, forKey: Self.localModelKey)
         defaults.set(preferLocal, forKey: Self.preferLocalKey)
     }
 
-    /// Deduplicated ordered cloud fallback chain starting from `primary`.
+    /// Deduplicated ordered cloud fallback chain starting from `primary`:
+    /// primary -> `gpt-image-2.6-flare` -> `gpt-image-2.6-sunburst` -> `gpt-image-2`.
     public static func fallbackChain(startingWith primary: String) -> [String] {
         let cleanPrimary = primary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidates = [cleanPrimary.isEmpty ? defaultCloudModel : cleanPrimary, "gpt-image-1", "gpt-image-1-mini", "dall-e-3"]
+        let first = cleanPrimary.isEmpty ? defaultCloudModel : migratedCloudModel(cleanPrimary)
+        let candidates = [first, "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2"]
         var seen = Set<String>()
         var result = [String]()
         for item in candidates {
@@ -88,6 +225,13 @@ public struct ImageGenerationSettings: Codable, Equatable, Sendable {
     /// Produces a sanitized, credential-free, IP-free summary label for `AssistantConfigSummary`.
     public func sanitizedSummary(policy: DataPolicy, hasOpenAIKey: Bool) -> String? {
         let sizeSuffix = defaultSize == Self.defaultSizeValue ? "" : "（\(defaultSize)）"
+        let cloudDetails: String = {
+            var parts = ["画质 \(defaultQuality)"]
+            if defaultSize != Self.defaultSizeValue {
+                parts.append(defaultSize)
+            }
+            return "（\(parts.joined(separator: "，"))）"
+        }()
         switch policy {
         case .local:
             if hasLocalEndpoint {
@@ -101,7 +245,7 @@ public struct ImageGenerationSettings: Codable, Equatable, Sendable {
                 return "优先本地（\(m)）\(sizeSuffix)"
             }
             if hasOpenAIKey {
-                return "云端 \(cloudModel)\(sizeSuffix)"
+                return "云端 \(cloudModel)\(cloudDetails)"
             }
             if hasLocalEndpoint {
                 let m = localModel.isEmpty ? "兼容模型" : localModel
@@ -119,11 +263,21 @@ public struct ImageGenerationSettings: Codable, Equatable, Sendable {
 public struct ImageGenerationRequest: Equatable, Sendable {
     public let prompt: String
     public let size: String
+    public let quality: String?
+    public let modelOverride: String?
     public let rawUtterance: String
 
-    init(prompt: String, size: String, rawUtterance: String) {
+    init(
+        prompt: String,
+        size: String,
+        quality: String? = nil,
+        modelOverride: String? = nil,
+        rawUtterance: String
+    ) {
         self.prompt = prompt
         self.size = size
+        self.quality = quality
+        self.modelOverride = modelOverride
         self.rawUtterance = rawUtterance
     }
 }
@@ -170,7 +324,7 @@ public struct ImageGenerationResult: Equatable, Sendable {
 // MARK: - Native Zero-Dependency AI Image Generator
 
 /// Pure native Swift 6 image generator supporting:
-/// - Cloud OpenAI `/v1/images/generations` (default `gpt-image-1`, reusing existing OpenAI credentials under `DataPolicy`),
+/// - Cloud OpenAI `/v1/images/generations` (default `gpt-image-2.6-flare`, reusing existing OpenAI credentials under `DataPolicy`),
 /// - Optional local OpenAI-compatible image endpoint (`jarvis.image.local.address`/`model`, loopback/authorized LAN only in `.local`).
 /// Enforces `DataPolicy`, `NoCloudRedirect`, 4 MB attachment ceiling, and base64-free audit logging.
 public struct ImageGenerator: Sendable {
@@ -239,6 +393,44 @@ public struct ImageGenerator: Sendable {
         return nil
     }
 
+    /// Conservatively infers optional per-turn `quality` or `model` overrides from explicit user phrasing
+    /// (e.g. "画精细一点" -> `high`, "用 sunburst 画" -> `gpt-image-2.6-sunburst`).
+    public static func inferOverrides(from utterance: String) -> (quality: String?, model: String?) {
+        let lower = utterance.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return (nil, nil) }
+
+        var inferredModel: String?
+        if lower.contains("gpt-image-2.6-sunburst") || lower.contains("2.6-sunburst") {
+            inferredModel = "gpt-image-2.6-sunburst"
+        } else if lower.contains("gpt-image-2.5-sunburst") || lower.contains("2.5-sunburst") {
+            inferredModel = "gpt-image-2.5-sunburst"
+        } else if lower.contains("gpt-image-2.6-flare") || lower.contains("2.6-flare") {
+            inferredModel = "gpt-image-2.6-flare"
+        } else if lower.contains("gpt-image-2.5-flare") || lower.contains("2.5-flare") {
+            inferredModel = "gpt-image-2.5-flare"
+        } else if lower.contains("sunburst") {
+            inferredModel = "gpt-image-2.6-sunburst"
+        } else if lower.contains("flare") {
+            inferredModel = "gpt-image-2.6-flare"
+        } else if lower.contains("gpt-image-2") {
+            inferredModel = "gpt-image-2"
+        }
+
+        var inferredQuality: String?
+        let highHints = ["高画质", "画精细", "精细一点", "精细些", "精画", "高质量画", "高清一点", "画高清", "画得精细"]
+        let lowHints = ["低画质", "极速画", "快速草图", "省钱画", "画快一点", "快点画", "随便快速画"]
+        let mediumHints = ["中画质", "标准画质", "均衡画质"]
+        if highHints.contains(where: { lower.contains($0) }) {
+            inferredQuality = "high"
+        } else if lowHints.contains(where: { lower.contains($0) }) {
+            inferredQuality = "low"
+        } else if mediumHints.contains(where: { lower.contains($0) }) {
+            inferredQuality = "medium"
+        }
+
+        return (inferredQuality, inferredModel)
+    }
+
     // MARK: - Generation Entry Point
 
     /// Generates an image authorized by an `ExecutionPolicy`-issued `ImageGenerationRequest`.
@@ -289,18 +481,20 @@ public struct ImageGenerator: Sendable {
             // Hard DataPolicy gate: in `.local` blocks public internet and unauthorized LAN before any socket opens.
             try policy.validateEndpoint(endpoint, allowLAN: allowLAN)
             let url = endpoint.baseURL.appending(path: "images/generations")
-            let modelName = settings.localModel.isEmpty ? settings.cloudModel : settings.localModel
+            let modelName = settings.localModel.isEmpty ? (approved.modelOverride ?? settings.cloudModel) : settings.localModel
             let cleanLocalKey = (localAPIKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveSize = approved.size.isEmpty ? settings.defaultSize : approved.size
             let isLocalNet = endpoint.isLoopback || endpoint.isLAN
             let outbound: AuditOutbound = isLocalNet ? .none : .cloud
             let route: AuditRoute = isLocalNet ? .localLLM : .cloud
             do {
+                // Never inject OpenAI-specific `quality` into local/third-party compatible endpoints.
                 let rawImage = try await invokeImagesAPI(
                     url: url,
                     model: modelName,
                     prompt: approved.prompt,
                     size: effectiveSize,
+                    quality: nil,
                     bearerKey: cleanLocalKey.isEmpty ? nil : cleanLocalKey,
                     policy: policy,
                     allowLAN: allowLAN
@@ -402,8 +596,10 @@ public struct ImageGenerator: Sendable {
                 )
             }
 
-            let chain = ImageGenerationSettings.fallbackChain(startingWith: settings.cloudModel)
+            let primaryModel = approved.modelOverride ?? settings.cloudModel
+            let chain = ImageGenerationSettings.fallbackChain(startingWith: primaryModel)
             let effectiveSize = approved.size.isEmpty ? settings.defaultSize : approved.size
+            let effectiveQuality = approved.quality ?? settings.defaultQuality
             var triedModels = [String]()
             var failureSummaries = [String]()
 
@@ -416,6 +612,7 @@ public struct ImageGenerator: Sendable {
                         model: candidateModel,
                         prompt: approved.prompt,
                         size: effectiveSize,
+                        quality: effectiveQuality,
                         bearerKey: cleanOpenAIKey,
                         policy: policy,
                         allowLAN: allowLAN
@@ -684,25 +881,9 @@ public struct ImageGenerator: Sendable {
         model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("gpt-image")
     }
 
-    public static func isDallE3Model(_ model: String) -> Bool {
-        model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("dall-e-3")
-    }
-
-    /// Normalizes requested image size strictly per model family so neither `gpt-image-*` nor `dall-e-3` ever gets an illegal size.
+    /// Normalizes requested image size so `gpt-image-2*` and compatible endpoints always receive a legal size.
     public static func normalizedSize(_ rawSize: String, for model: String) -> String {
         let lower = rawSize.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if isDallE3Model(model) {
-            switch lower {
-            case "1024x1024", "1792x1024", "1024x1792":
-                return lower
-            case "1536x1024":
-                return "1792x1024"
-            case "1024x1536":
-                return "1024x1792"
-            default:
-                return "1024x1024"
-            }
-        }
         if isGPTImageModel(model) {
             let allowed = ["1024x1024", "1536x1024", "1024x1536", "auto"]
             return allowed.contains(lower) ? lower : "1024x1024"
@@ -711,8 +892,14 @@ public struct ImageGenerator: Sendable {
     }
 
     /// Builds a strictly validated JSON payload for `/v1/images/generations`.
-    /// `gpt-image-*` NEVER includes `response_format`; `dall-e-3` includes `response_format: "b64_json"` + legal size.
-    public static func buildRequestPayload(model: String, prompt: String, size: String) throws -> Data {
+    /// - Never sends legacy `response_format` (which triggers HTTP 400 on `gpt-image-2*`).
+    /// - Includes `"quality"` only when explicitly set to `"low"`, `"medium"`, or `"high"` (`"auto"` / `nil` omitted).
+    public static func buildRequestPayload(
+        model: String,
+        prompt: String,
+        size: String,
+        quality: String? = nil
+    ) throws -> Data {
         let resolvedSize = normalizedSize(size, for: model)
         var payload: [String: Any] = [
             "model": model,
@@ -720,8 +907,9 @@ public struct ImageGenerator: Sendable {
             "n": 1,
             "size": resolvedSize
         ]
-        if isDallE3Model(model) || (!isGPTImageModel(model) && model.lowercased().hasPrefix("dall-e")) {
-            payload["response_format"] = "b64_json"
+        if let rawQuality = quality?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           ["low", "medium", "high"].contains(rawQuality) {
+            payload["quality"] = rawQuality
         }
         return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
     }
@@ -731,6 +919,7 @@ public struct ImageGenerator: Sendable {
         model: String,
         prompt: String,
         size: String,
+        quality: String?,
         bearerKey: String?,
         policy: DataPolicy,
         allowLAN: Bool
@@ -743,7 +932,7 @@ public struct ImageGenerator: Sendable {
         if let bearerKey, !bearerKey.isEmpty {
             request.setValue("Bearer \(bearerKey)", forHTTPHeaderField: "Authorization")
         }
-        request.httpBody = try Self.buildRequestPayload(model: model, prompt: prompt, size: size)
+        request.httpBody = try Self.buildRequestPayload(model: model, prompt: prompt, size: size, quality: quality)
 
         let data: Data
         let status: Int

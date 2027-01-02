@@ -112,7 +112,8 @@ public struct ToolCall: Codable, Equatable, Sendable {
     var valid: Bool {
         let maxTextLength = action == .macCanvas ? 1200 : (action == .assistantConfig ? 600 : 200)
         guard text.count <= maxTextLength, !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
-        if let scope, scope.count > 40 || scope.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) { return false }
+        let maxScopeLength = action == .generateImage ? 120 : 40
+        if let scope, scope.count > maxScopeLength || scope.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) { return false }
         switch action {
         case .homeBrightness: return !text.isEmpty && (1...100).contains(value)
         case .homeStatus,.homeOn,.homeOff,.homeScene,.homeStop: return !text.isEmpty && value == 0
@@ -452,7 +453,7 @@ public struct CloudBrain: Sendable {
         家庭日常与复合情景：设提醒/倒计时用 familyTimerAdd（value 填秒数，text 填提醒内容如关火/喝水），查提醒用 familyTimerList，取消提醒用 familyTimerCancel（text 填标签或空串取消全部）；采购清单/待办/备忘增删改查用 familyListAdd/familyListRead/familyListComplete/familyListRemove/familyListClearCompleted（text 填条目，scope 可选列表名）；家庭早安/家居简报用 familyBriefing；触发复合情景（如看电影、晚安）用 familySceneRun（text 填情景名）。
         助手配置管理：用户查询当前设置或修改人设、运行模式（local/hybrid/realtime）、确认严格度、语音音色、唤醒词、房间设备归属、家庭成员或情景配置时，单步调用 assistantConfig（value=0，text 填紧凑 JSON，如 {"action":"get_summary"}、{"action":"set_persona","style":"butler","user_title":"主人"}、{"action":"set_policy","dataPolicy":"local","confirmationMode":"strict","wakeWordEnabled":false}、{"action":"set_voice","voicePreset":"kokoro_zf_xiaoxiao"}）。切勿索要或输出任何 API Key。
         家用摄像头与音箱播报：当用户要求查看家里某台摄像头实时画面时，单步调用 cameraLook（value=0，若明确要求拍图发到手机则 value=1，scope 填摄像头别名或空串，text 填用户具体问题）；当用户要求通过家里音箱/HomePod 播报或全屋广播一段语音时，单步调用 speakerAnnounce（value=0，scope 填目标音箱别名/全屋/空串，text 填播报内容，不超过 80 字）。否定或转述句严禁调用。
-        富媒体下行发送与画图：当用户明确要求把 Mac 当前屏幕截屏发到手机时单步调用 sendMacScreen（value=0，text=""）；要求把白名单 NAS/文档目录中的文件发到手机时单步调用 sendLibraryFile（value=0，text 填文件名或相对路径）；要求 AI 画图生成图片时单步调用 generateImage（value=0，text 填画面描述，scope 可选 1024x1024/1024x1536/1536x1024）；要求在 Mac 悬浮画板上画本地矢量图形/写大字提醒、投屏最近图片或关闭画板时单步调用 macCanvas（value=0，scope 填 draw/show_last/close，draw 时 text 填紧凑 CanvasSketch.Spec JSON）。否定或转述句严禁调用。
+        富媒体下行发送与画图：当用户明确要求把 Mac 当前屏幕截屏发到手机时单步调用 sendMacScreen（value=0，text=""）；要求把白名单 NAS/文档目录中的文件发到手机时单步调用 sendLibraryFile（value=0，text 填文件名或相对路径）；要求 AI 画图生成图片时单步调用 generateImage（value=0，若要上 Mac 画板则 value=1，text 填画面描述，scope 可选 1024x1024/1024x1536/1536x1024 或 size=...;quality=low|medium|high|auto;model=...）；要求在 Mac 悬浮画板上画本地矢量图形/写大字提醒、投屏最近图片或关闭画板时单步调用 macCanvas（value=0，scope 填 draw/show_last/close，draw 时 text 填紧凑 CanvasSketch.Spec JSON）。否定或转述句严禁调用。
         家电只用家庭工具。每个设备单独一个 step，text 必须精确复制一个「」内的别名，去掉括号，禁止包括类别或合并多个名字。查询多个设备必须分别生成多个 homeStatus。控制用 homeOn、homeOff、homeBrightness（仅调光灯，1到100）、homeTemperature（仅空调，value=16到30整数摄氏度）、homeClimateMode（仅空调，value=0，scope=cool/heat/dry/fan_only/auto）、homePosition（仅窗帘，value=0到100百分比）、homeStop（仅窗帘停止，value=0）、homeFanSpeed（仅风扇，value=0到100百分比）、homeMediaPlayPause（仅媒体播放器，value=0，scope=play/pause）、homeMediaVolume（仅媒体播放器，value=0到100）。传感器（温度/湿度/PM2.5等）仅支持 homeStatus 只读查询，严禁下发控制动作。查询与控制分开。已有场景 homeScene 必须单独调用。组和组内左右键不要重复操作。问哪些灯亮着时查询已配置的灯和照明开关。只执行明确要求的范围，纠正口误后每个目标最多一次，否定的动作不要调用。缺少范围时先追问，未配置的设备提示到「米家」添加，禁止代换、桌面操作或声称已执行。
         通用窗口和导航用 macAction，text 只填以下一个英文操作名：\(MacAction.names)。操作指定应用时先 openApp；还原最小化用 restore，最大化用 maximize。切回上一个应用只用 previousApp。用户纠正窗口位置时只用 leftHalf 或 rightHalf，不重复打开应用。切换标签是 nextTab 或 previousTab，翻页用 pageDown 或 pageUp。读前台应用用 frontApp。不要用键盘输入模拟快捷键。
         openApp 写应用名。窗口操作放最后，inspect 写问题，click 写控件，type 写原文，enter 必须最后。发送、提交、删除需用户确认。orcaMessage 仅填消息。

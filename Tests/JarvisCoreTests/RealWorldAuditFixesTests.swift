@@ -70,43 +70,45 @@ struct RealWorldAuditFixesTests {
         defer { try? FileManager.default.removeItem(at: auditFile) }
         let auditStore = AuditLogStore(fileURL: auditFile)
 
-        // (a) Verify per-model payload rules: gpt-image-* NEVER sends response_format; dall-e-3 sends b64_json & maps size
-        let gptPayload = try ImageGenerator.buildRequestPayload(model: "gpt-image-1", prompt: "cat", size: "1536x1024")
+        // (a) Verify per-model payload rules: gpt-image-2* NEVER sends response_format; sends quality for low/medium/high and omits for auto
+        let gptPayload = try ImageGenerator.buildRequestPayload(model: "gpt-image-2.6-flare", prompt: "cat", size: "1536x1024", quality: "medium")
         let gptJSON = try #require(try JSONSerialization.jsonObject(with: gptPayload) as? [String: Any])
         #expect(gptJSON["response_format"] == nil)
         #expect(gptJSON["size"] as? String == "1536x1024")
+        #expect(gptJSON["quality"] as? String == "medium")
 
-        let dallePayload = try ImageGenerator.buildRequestPayload(model: "dall-e-3", prompt: "cat", size: "1536x1024")
-        let dalleJSON = try #require(try JSONSerialization.jsonObject(with: dallePayload) as? [String: Any])
-        #expect(dalleJSON["response_format"] as? String == "b64_json")
-        #expect(dalleJSON["size"] as? String == "1792x1024")
+        let autoQualityPayload = try ImageGenerator.buildRequestPayload(model: "gpt-image-2.6-sunburst", prompt: "cat", size: "1536x1024", quality: "auto")
+        let autoQualityJSON = try #require(try JSONSerialization.jsonObject(with: autoQualityPayload) as? [String: Any])
+        #expect(autoQualityJSON["response_format"] == nil)
+        #expect(autoQualityJSON["quality"] == nil)
+        #expect(autoQualityJSON["size"] as? String == "1536x1024")
 
-        // (b) Fallback chain: gpt-image-1 (403 org unverified) -> gpt-image-1-mini (404 model_not_found) -> dall-e-3 (200 OK!)
+        // (b) Fallback chain: gpt-image-2.6-flare (403 org unverified) -> gpt-image-2.6-sunburst (404 model_not_found) -> gpt-image-2 (200 OK!)
         let triedModels = LockedBox([String]())
         let fallbackGen = ImageGenerator(transport: { req in
             let body = try #require(req.httpBody)
             let obj = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
             let model = obj["model"] as? String ?? ""
             triedModels.modify { $0.append(model) }
-            if model == "gpt-image-1" {
-                #expect(obj["response_format"] == nil)
+            #expect(obj["response_format"] == nil)
+            #expect(obj["quality"] as? String == "medium")
+            if model == "gpt-image-2.6-flare" {
                 let err: [String: Any] = ["error": [
                     "code": "organization_unverified",
                     "param": "model",
-                    "message": "Your organization must be verified to use the model gpt-image-1. Authorization: Bearer sk-secret-leak-9999"
+                    "message": "Your organization must be verified to use the model gpt-image-2.6-flare. Authorization: Bearer sk-secret-leak-9999"
                 ]]
                 return (try JSONSerialization.data(withJSONObject: err), 403)
             }
-            if model == "gpt-image-1-mini" {
+            if model == "gpt-image-2.6-sunburst" {
                 let err: [String: Any] = ["error": [
                     "code": "model_not_found",
                     "param": "model",
-                    "message": "The model gpt-image-1-mini does not exist"
+                    "message": "The model gpt-image-2.6-sunburst does not exist"
                 ]]
                 return (try JSONSerialization.data(withJSONObject: err), 404)
             }
-            #expect(model == "dall-e-3")
-            #expect(obj["response_format"] as? String == "b64_json")
+            #expect(model == "gpt-image-2")
             return (try JSONSerialization.data(withJSONObject: ["data": [["b64_json": b64]]]), 200)
         })
 
@@ -118,16 +120,16 @@ struct RealWorldAuditFixesTests {
 
         let okResult = try await fallbackGen.generate(
             approved,
-            settings: ImageGenerationSettings(cloudModel: "gpt-image-1"),
+            settings: ImageGenerationSettings(cloudModel: "gpt-image-2.6-flare"),
             policy: .hybrid,
             openAIKey: "sk-proj-test-key-12345678",
             auditSource: .iphone,
             auditStore: auditStore
         )
         #expect(!okResult.warning)
-        #expect(okResult.actualModel == "dall-e-3")
-        #expect(triedModels.get() == ["gpt-image-1", "gpt-image-1-mini", "dall-e-3"])
-        #expect(okResult.answer.contains("dall-e-3"))
+        #expect(okResult.actualModel == "gpt-image-2")
+        #expect(triedModels.get() == ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2"])
+        #expect(okResult.answer.contains("gpt-image-2"))
 
         // (c) Total failure: exposes sanitized error code + param + tried models (NOT blind HTTP 400), strips secrets, AND audits failure!
         let failGen = ImageGenerator(transport: { _ in
@@ -141,7 +143,7 @@ struct RealWorldAuditFixesTests {
         do {
             _ = try await failGen.generate(
                 approved,
-                settings: ImageGenerationSettings(cloudModel: "gpt-image-1"),
+                settings: ImageGenerationSettings(cloudModel: "gpt-image-2.6-flare"),
                 policy: .hybrid,
                 openAIKey: "sk-proj-test-key-12345678",
                 auditSource: .iphone,
@@ -158,7 +160,7 @@ struct RealWorldAuditFixesTests {
 
         // Verify failure audit entry was persisted with redacted error details and zero secrets
         let auditRaw = try String(contentsOf: auditFile, encoding: .utf8)
-        #expect(auditRaw.contains("dall-e-3"))
+        #expect(auditRaw.contains("gpt-image-2"))
         #expect(auditRaw.contains("AI 绘图失败"))
         #expect(auditRaw.contains("invalid_value"))
         #expect(!auditRaw.contains("sk-proj-badsecret999"))
@@ -177,14 +179,14 @@ struct RealWorldAuditFixesTests {
         })
         let urlRes = try await urlGen.generate(
             approved,
-            settings: ImageGenerationSettings(cloudModel: "gpt-image-1"),
+            settings: ImageGenerationSettings(cloudModel: "gpt-image-2.6-flare"),
             policy: .hybrid,
             openAIKey: "sk-proj-test-key-12345678"
         )
         #expect(urlRes.attachment?.kind == .image)
         #expect(urlCalls.get().count == 2)
 
-        // (e) Conversational assistant_config updates `jarvis.image.model` and `jarvis.image.defaultSize`
+        // (e) Conversational assistant_config updates `jarvis.image.model`, `jarvis.image.defaultQuality`, and `jarvis.image.defaultSize`
         let defaults = makeIsolatedDefaults()
         let noKeychainCompatible = CompatibleSettings.CredentialStore(load: { _ in nil }, save: { _, _ in }, delete: { _ in })
         let noKeychainSpeech = LocalSpeechSettings.CredentialStore(load: { _ in nil }, save: { _, _ in }, delete: { _ in })
@@ -195,12 +197,15 @@ struct RealWorldAuditFixesTests {
             speechStore: noKeychainSpeech,
             cloudKeyLoader: { _ in nil }
         )
-        let cfgRes = await controller.applyConversationalConfig("把生图模型改成 gpt-image-1-mini，生图尺寸改成 1536x1024", speechStore: noKeychainSpeech)
+        let cfgRes = await controller.applyConversationalConfig("把生图模型改成 gpt-image-2.6-sunburst，画质改成 high，生图尺寸改成 1536x1024", speechStore: noKeychainSpeech)
         #expect(cfgRes.ok)
-        #expect(controller.imageGenerationSettings.cloudModel == "gpt-image-1-mini")
+        #expect(controller.imageGenerationSettings.cloudModel == "gpt-image-2.6-sunburst")
+        #expect(controller.imageGenerationSettings.defaultQuality == "high")
         #expect(controller.imageGenerationSettings.defaultSize == "1536x1024")
-        #expect(defaults.string(forKey: ImageGenerationSettings.modelPreferenceKey) == "gpt-image-1-mini")
-        #expect(ImageGenerationSettings.load(from: defaults).cloudModel == "gpt-image-1-mini")
+        #expect(defaults.string(forKey: ImageGenerationSettings.modelPreferenceKey) == "gpt-image-2.6-sunburst")
+        #expect(defaults.string(forKey: ImageGenerationSettings.defaultQualityKey) == "high")
+        #expect(ImageGenerationSettings.load(from: defaults).cloudModel == "gpt-image-2.6-sunburst")
+        #expect(ImageGenerationSettings.load(from: defaults).defaultQuality == "high")
     }
 
     // MARK: - 2. Mac Interactive Canvas Drawing, Lossy Shapes Decode & iPhone Edge Coordinate Mapping

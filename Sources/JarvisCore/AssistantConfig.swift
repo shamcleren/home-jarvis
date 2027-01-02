@@ -206,6 +206,7 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
     // set_image_config
     public let imageModel: String?
     public let imageSize: String?
+    public let imageQuality: String?
 
     public init(
         action: AssistantConfigAction,
@@ -236,7 +237,8 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         privacyZone: Bool? = nil,
         speakerName: String? = nil,
         imageModel: String? = nil,
-        imageSize: String? = nil
+        imageSize: String? = nil,
+        imageQuality: String? = nil
     ) {
         self.action = action
         self.userTitle = userTitle
@@ -267,6 +269,7 @@ public struct AssistantConfigPayload: Codable, Equatable, Sendable {
         self.speakerName = speakerName
         self.imageModel = imageModel
         self.imageSize = imageSize
+        self.imageQuality = imageQuality
     }
 
     public func encodedText() throws -> String {
@@ -609,6 +612,7 @@ public enum ConversationalConfigParser {
             "现在是什么模式", "现在什么模式", "现在什么设置", "当前什么模式",
             "现在是什么配置", "现在用的什么模型", "当前状态摘要",
             "查看生图模型", "生图用的什么模型", "画图用的什么模型", "现在生图模型",
+            "查看生图画质", "生图画质是什么", "画图画质是什么", "现在生图画质",
             "远程连接状态", "tailscale开了吗", "tailscale远程开了吗", "离家远程开了吗"
         ]
         let lowerCompact = compact.lowercased()
@@ -616,21 +620,52 @@ public enum ConversationalConfigParser {
             return AssistantConfigPayload(action: .getSummary)
         }
 
-        // 1.2. Image generation model & default size configuration ("把生图模型改成 gpt-image-1-mini" / "生图尺寸设为 1536x1024")
-        let imageConfigMarkers = ["生图模型", "画图模型", "图像模型", "生图尺寸", "画图尺寸", "图像尺寸", "出图尺寸", "生图大小"]
-        if imageConfigMarkers.contains(where: { lowerCompact.contains($0) }) {
+        // 1.2. Image generation model, quality & default size configuration
+        // e.g. "把生图模型改成 gpt-image-2.6-sunburst，画质改成 high，生图尺寸改成 1536x1024"
+        let imageConfigMarkers = [
+            "生图模型", "画图模型", "图像模型",
+            "生图尺寸", "画图尺寸", "图像尺寸", "出图尺寸", "生图大小",
+            "生图画质", "画图画质", "图像画质", "出图画质",
+            "生图质量", "画图质量", "图像质量", "出图质量",
+            "画质档位", "生图档位"
+        ]
+        let imageContextSwitch = (lowerCompact.contains("生图") || lowerCompact.contains("画图") || lowerCompact.contains("出图") || lowerCompact.contains("图像"))
+            && ["切", "改", "换", "设", "调"].contains(where: { lowerCompact.contains($0) })
+        if imageConfigMarkers.contains(where: { lowerCompact.contains($0) }) || imageContextSwitch {
             var matchedModel: String?
-            for candidate in ["gpt-image-1-mini", "gpt-image-1.5", "gpt-image-1", "dall-e-3"] {
+            // Match longer/more-specific model IDs first so `gpt-image-2.6-sunburst` wins over `gpt-image-2`.
+            let orderedModels = [
+                "gpt-image-2.6-sunburst", "gpt-image-2.6-flare",
+                "gpt-image-2.5-sunburst", "gpt-image-2.5-flare",
+                "gpt-image-2",
+                "gpt-image-1-mini", "gpt-image-1.5", "gpt-image-1",
+                "dall-e-3", "dall-e-2"
+            ]
+            for candidate in orderedModels {
                 if lowerCompact.contains(candidate) {
                     matchedModel = candidate
                     break
                 }
             }
-            if matchedModel == nil, lowerCompact.contains("dalle3") || lowerCompact.contains("dalle-3") {
-                matchedModel = "dall-e-3"
+            if matchedModel == nil {
+                if lowerCompact.contains("2.5-sunburst") || lowerCompact.contains("2.5sunburst") {
+                    matchedModel = "gpt-image-2.5-sunburst"
+                } else if lowerCompact.contains("2.5-flare") || lowerCompact.contains("2.5flare") {
+                    matchedModel = "gpt-image-2.5-flare"
+                } else if lowerCompact.contains("sunburst") {
+                    matchedModel = "gpt-image-2.6-sunburst"
+                } else if lowerCompact.contains("flare") {
+                    matchedModel = "gpt-image-2.6-flare"
+                } else if lowerCompact.contains("dalle3") || lowerCompact.contains("dalle-3") {
+                    matchedModel = "dall-e-3"
+                }
             }
+
+            let hasQualityCue = ["画质", "质量", "档位"].contains(where: { lowerCompact.contains($0) })
+            let hasSizeCue = ["尺寸", "大小", "分辨率", "横屏", "横图", "宽屏", "竖屏", "竖图", "方图", "正方形"].contains(where: { lowerCompact.contains($0) })
+
             var matchedSize: String?
-            for size in ["1024x1536", "1536x1024", "1024x1024", "auto"] {
+            for size in ["1024x1536", "1536x1024", "1024x1024"] {
                 if lowerCompact.contains(size) {
                     matchedSize = size
                     break
@@ -643,15 +678,36 @@ public enum ConversationalConfigParser {
                     matchedSize = "1024x1536"
                 } else if lowerCompact.contains("方图") || lowerCompact.contains("正方形") {
                     matchedSize = "1024x1024"
-                } else if lowerCompact.contains("自动尺寸") || lowerCompact.contains("默认自动") {
+                } else if (hasSizeCue && lowerCompact.contains("auto")) || lowerCompact.contains("自动尺寸") || lowerCompact.contains("尺寸自动") || lowerCompact.contains("默认自动") {
                     matchedSize = "auto"
                 }
             }
-            if matchedModel != nil || matchedSize != nil {
+
+            var matchedQuality: String?
+            if lowerCompact.contains("high") {
+                matchedQuality = "high"
+            } else if lowerCompact.contains("medium") {
+                matchedQuality = "medium"
+            } else if lowerCompact.contains("low") {
+                matchedQuality = "low"
+            } else if hasQualityCue && (lowerCompact.contains("auto") || lowerCompact.contains("自动")) {
+                matchedQuality = "auto"
+            } else if hasQualityCue {
+                if ["精细", "高清", "高画质", "高质量", "最高", "高档", "改成高", "改为高", "设为高", "调成高", "调高", "切到高", "换成高", "高一点"].contains(where: { lowerCompact.contains($0) }) {
+                    matchedQuality = "high"
+                } else if ["标准", "均衡", "中等", "中画质", "中档", "改成中", "改为中", "设为中", "调成中", "切到中", "换成中"].contains(where: { lowerCompact.contains($0) }) {
+                    matchedQuality = "medium"
+                } else if ["极速", "省钱", "省流", "快速", "低画质", "低质量", "低档", "改成低", "改为低", "设为低", "调成低", "调低", "切到低", "换成低"].contains(where: { lowerCompact.contains($0) }) {
+                    matchedQuality = "low"
+                }
+            }
+
+            if matchedModel != nil || matchedSize != nil || matchedQuality != nil {
                 return AssistantConfigPayload(
                     action: .setImageConfig,
                     imageModel: matchedModel,
-                    imageSize: matchedSize
+                    imageSize: matchedSize,
+                    imageQuality: matchedQuality
                 )
             }
         }

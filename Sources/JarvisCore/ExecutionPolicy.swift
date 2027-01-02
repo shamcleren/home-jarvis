@@ -961,6 +961,8 @@ public enum ExecutionPolicy {
     public static func evaluateGenerateImage(
         prompt rawPrompt: String,
         size rawSize: String? = nil,
+        quality rawQuality: String? = nil,
+        model rawModel: String? = nil,
         utterance: String = "",
         memberRole: FamilyRole = .owner
     ) -> ImageGenerationDecision {
@@ -974,13 +976,28 @@ public enum ExecutionPolicy {
             return .deny(message: "请告诉我你想画什么内容。")
         }
         let boundedPrompt = String(stripped.prefix(500))
-        let requestedSize = (rawSize ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedSize = (rawSize ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let normalizedSize = ImageGenerationSettings.supportedSizes.contains(requestedSize)
             ? requestedSize
             : "1024x1024"
+        let normalizedQuality = ImageGenerationSettings.parseQuality(rawQuality)
+        let normalizedModel: String? = {
+            guard let raw = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return nil
+            }
+            let resolved = ImageGenerationSettings.resolveCloudModelAlias(raw)
+            guard resolved.count <= 64,
+                  !resolved.contains(where: \.isWhitespace),
+                  !resolved.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                return nil
+            }
+            return ImageGenerationSettings.migratedCloudModel(resolved)
+        }()
         return .allow(ImageGenerationRequest(
             prompt: boundedPrompt,
             size: normalizedSize,
+            quality: normalizedQuality,
+            modelOverride: normalizedModel,
             rawUtterance: effectiveUtterance.isEmpty ? boundedPrompt : effectiveUtterance
         ))
     }

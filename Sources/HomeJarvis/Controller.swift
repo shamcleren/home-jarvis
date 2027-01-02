@@ -2350,9 +2350,12 @@ final class Controller {
 
             case .generateImage:
                 reportStep("正在为你画图，请稍候…", activity: .acting)
+                let decodedScope = ImageGenerationSettings.decodeToolScope(step.scope)
                 let outcome = try await performGenerateImage(
                     prompt: step.text,
-                    size: step.scope,
+                    size: decodedScope.size,
+                    quality: decodedScope.quality,
+                    model: decodedScope.model,
                     showOnMac: step.value == 1,
                     utterance: sentence,
                     source: auditSource
@@ -4861,6 +4864,8 @@ final class Controller {
     func performGenerateImage(
         prompt: String,
         size: String? = nil,
+        quality: String? = nil,
+        model: String? = nil,
         showOnMac: Bool = false,
         utterance: String,
         source: AuditSource
@@ -4869,9 +4874,18 @@ final class Controller {
         let effectiveSize = (size?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? size
             : imageGenerationSettings.defaultSize
+        let inferred = ImageGenerator.inferOverrides(from: utterance)
+        let effectiveQuality = (quality?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? quality
+            : inferred.quality
+        let effectiveModel = (model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? model
+            : inferred.model
         let decision = ExecutionPolicy.evaluateGenerateImage(
             prompt: prompt,
             size: effectiveSize,
+            quality: effectiveQuality,
+            model: effectiveModel,
             utterance: utterance,
             memberRole: activeMemberRole
         )
@@ -5615,19 +5629,23 @@ final class Controller {
                     var updated = imageGenerationSettings
                     var changes = [String]()
                     if let rawModel = payload.imageModel?.trimmingCharacters(in: .whitespacesAndNewlines), !rawModel.isEmpty {
-                        let lower = rawModel.lowercased()
-                        let resolvedModel: String
-                        if lower == "dalle3" || lower == "dalle-3" {
-                            resolvedModel = "dall-e-3"
-                        } else {
-                            resolvedModel = rawModel
+                        if ImageGenerationSettings.isRetiredCloudModel(rawModel) {
+                            throw Problem.message("生图模型「\(rawModel)」已下线，请改用 gpt-image-2.6-flare、gpt-image-2.6-sunburst 或 gpt-image-2。")
                         }
+                        let resolvedModel = ImageGenerationSettings.resolveCloudModelAlias(rawModel)
                         guard resolvedModel.count <= 64,
                               !resolvedModel.contains(where: \.isWhitespace) else {
-                            throw Problem.message("生图模型名称格式无效，支持 gpt-image-1、gpt-image-1-mini、gpt-image-1.5 或 dall-e-3。")
+                            throw Problem.message("生图模型名称格式无效，支持 gpt-image-2.6-flare、gpt-image-2.6-sunburst、gpt-image-2 等模型。")
                         }
                         updated.cloudModel = resolvedModel
                         changes.append("生图模型改为「\(resolvedModel)」")
+                    }
+                    if let rawQuality = payload.imageQuality?.trimmingCharacters(in: .whitespacesAndNewlines), !rawQuality.isEmpty {
+                        guard let resolvedQuality = ImageGenerationSettings.parseQuality(rawQuality) else {
+                            throw Problem.message("生图画质仅支持 low、medium、high 或 auto。")
+                        }
+                        updated.defaultQuality = resolvedQuality
+                        changes.append("默认画质改为 \(resolvedQuality)")
                     }
                     if let rawSize = payload.imageSize?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawSize.isEmpty {
                         guard ImageGenerationSettings.supportedSizes.contains(rawSize) else {
@@ -5637,7 +5655,7 @@ final class Controller {
                         changes.append("默认尺寸改为 \(rawSize)")
                     }
                     guard !changes.isEmpty else {
-                        throw Problem.message("请告诉我要修改哪个生图模型或默认尺寸。")
+                        throw Problem.message("请告诉我要修改哪个生图模型、画质档位或默认尺寸。")
                     }
                     updateImageGenerationSettings(updated, defaults: defaults)
                     let desc = changes.joined(separator: "，")

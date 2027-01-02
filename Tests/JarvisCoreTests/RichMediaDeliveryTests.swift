@@ -544,7 +544,7 @@ struct RichMediaDeliveryTests {
         // (a) DataPolicy.local + unconfigured local endpoint -> 0 network calls EVEN WITH OpenAI API key!
         let localUnconf = try await generator.generate(
             approved,
-            settings: ImageGenerationSettings(cloudModel: "gpt-image-1", localAddress: "", localModel: ""),
+            settings: ImageGenerationSettings(cloudModel: "gpt-image-2.6-flare", localAddress: "", localModel: ""),
             policy: .local,
             allowLAN: false,
             openAIKey: "sk-proj-super-secret-key-99999",
@@ -584,10 +584,10 @@ struct RichMediaDeliveryTests {
         #expect(requests.get().count == 1)
         #expect(requests.get().last?.url?.absoluteString == "http://127.0.0.1:8188/v1/images/generations")
 
-        // (d) DataPolicy.hybrid + OpenAI cloud -> calls /v1/images/generations with gpt-image-1!
+        // (d) DataPolicy.hybrid + OpenAI cloud -> calls /v1/images/generations with gpt-image-2.6-flare + quality=medium (no response_format)!
         let cloudOK = try await generator.generate(
             approved,
-            settings: ImageGenerationSettings(cloudModel: "gpt-image-1"),
+            settings: ImageGenerationSettings(cloudModel: "gpt-image-2.6-flare"),
             policy: .hybrid,
             allowLAN: false,
             openAIKey: "sk-proj-super-secret-key-99999",
@@ -601,6 +601,11 @@ struct RichMediaDeliveryTests {
         #expect(requests.get().count == 2)
         #expect(requests.get().last?.url?.absoluteString == "https://api.openai.com/v1/images/generations")
         #expect(requests.get().last?.value(forHTTPHeaderField: "Authorization") == "Bearer sk-proj-super-secret-key-99999")
+        let cloudBody = try #require(requests.get().last?.httpBody)
+        let cloudJSON = try #require(try JSONSerialization.jsonObject(with: cloudBody) as? [String: Any])
+        #expect(cloudJSON["model"] as? String == "gpt-image-2.6-flare")
+        #expect(cloudJSON["quality"] as? String == "medium")
+        #expect(cloudJSON["response_format"] == nil)
 
         // Audit file MUST contain 0 base64 image payload and 0 API key!
         let auditRaw = try String(contentsOf: auditFile, encoding: .utf8)
@@ -662,11 +667,11 @@ struct RichMediaDeliveryTests {
             roomAliasCount: 0,
             routineCount: 0,
             memberLabel: "家长",
-            imageGenerationLabel: "云端 gpt-image-1 sk-secret123456789 http://192.168.1.9:8188"
+            imageGenerationLabel: "云端 gpt-image-2.6-flare（画质 medium） sk-secret123456789 http://192.168.1.9:8188"
         )
         let formatted = summary.formattedSummary()
         #expect(formatted.contains("图像生成："))
-        #expect(formatted.contains("gpt-image-1"))
+        #expect(formatted.contains("gpt-image-2.6-flare"))
         #expect(!formatted.contains("sk-secret123456789"))
         #expect(!formatted.contains("192.168.1.9"))
     }
@@ -710,7 +715,7 @@ struct RichMediaDeliveryTests {
             visionSettings: LocalVisionSettings(enabled: true, address: "http://127.0.0.1:11434/v1", model: "qwen3-vl:4b"),
             cameraGatewayClient: camClient,
             imageGenerator: imgGen,
-            imageGenerationSettings: ImageGenerationSettings(cloudModel: "gpt-image-1", localAddress: "http://127.0.0.1:8188/v1", localModel: "flux"),
+            imageGenerationSettings: ImageGenerationSettings(cloudModel: "gpt-image-2.6-flare", localAddress: "http://127.0.0.1:8188/v1", localModel: "flux"),
             macScreenCaptureOverride: { sampleJPEG }
         )
         controller.applyDataPolicy(.local, allowLAN: false)

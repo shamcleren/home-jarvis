@@ -347,8 +347,9 @@ struct BrainPanel: View {
     @State private var quietHoursStart: Int
     @State private var quietHoursEnd: Int
     @State private var cameraOrSpeakerBusy = false
-    // Optional image generation settings (cloud model + optional local OpenAI-compatible endpoint)
+    // Optional image generation settings (cloud model + quality + optional local OpenAI-compatible endpoint)
     @State private var imageCloudModel: String
+    @State private var imageDefaultQuality: String
     @State private var imageLocalAddress: String
     @State private var imageLocalModel: String
     @State private var imagePreferLocal: Bool
@@ -464,6 +465,7 @@ struct BrainPanel: View {
         _quietHoursStart = State(initialValue: savedQuiet.startHour)
         _quietHoursEnd = State(initialValue: savedQuiet.endHour)
         _imageCloudModel = State(initialValue: savedImageGen.cloudModel)
+        _imageDefaultQuality = State(initialValue: savedImageGen.defaultQuality)
         _imageLocalAddress = State(initialValue: savedImageGen.localAddress)
         _imageLocalModel = State(initialValue: savedImageGen.localModel)
         _imagePreferLocal = State(initialValue: savedImageGen.preferLocal)
@@ -553,6 +555,7 @@ struct BrainPanel: View {
         quietHoursStart = controller.announcementQuietHours.startHour
         quietHoursEnd = controller.announcementQuietHours.endHour
         imageCloudModel = controller.imageGenerationSettings.cloudModel
+        imageDefaultQuality = controller.imageGenerationSettings.defaultQuality
         imageLocalAddress = controller.imageGenerationSettings.localAddress
         imageLocalModel = controller.imageGenerationSettings.localModel
         imagePreferLocal = controller.imageGenerationSettings.preferLocal
@@ -1251,17 +1254,40 @@ struct BrainPanel: View {
 
     private var imageGenerationDisclosure: some View {
         let localActive = !imageLocalAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let tag = localActive ? "已配本地端点" : "云端 \(imageCloudModel.isEmpty ? ImageGenerationSettings.defaultCloudModel : imageCloudModel)"
+        let resolvedModel = imageCloudModel.isEmpty ? ImageGenerationSettings.defaultCloudModel : imageCloudModel
+        let tag = localActive ? "已配本地端点" : "云端 \(resolvedModel) · 画质 \(imageDefaultQuality)"
         return DisclosureGroup("图像生成（可选 · \(tag)）") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text("云端画图模型").font(.caption.weight(.semibold))
                     TextField(ImageGenerationSettings.defaultCloudModel, text: $imageCloudModel)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 160)
+                        .frame(width: 170)
+                    Menu("预设") {
+                        ForEach(ImageGenerationSettings.supportedCloudModels, id: \.self) { model in
+                            Button(model) {
+                                imageCloudModel = model
+                                saveImageGenerationSettingsOnly()
+                            }
+                        }
+                    }
+                    .controlSize(.small)
                     Spacer()
                     Button("应用") { saveImageGenerationSettingsOnly() }
                         .controlSize(.small)
+                }
+                HStack(spacing: 8) {
+                    Text("默认画质档位").font(.caption.weight(.semibold))
+                    Picker("默认画质", selection: $imageDefaultQuality) {
+                        Text("低 (low)").tag("low")
+                        Text("中 (medium)").tag("medium")
+                        Text("高 (high)").tag("high")
+                        Text("自动 (auto)").tag("auto")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .onChange(of: imageDefaultQuality) { saveImageGenerationSettingsOnly(silent: true) }
                 }
                 Text("复用已有 OpenAI 密钥，仅在混合/实时模式下启用；仅本地模式绝不静默上云。")
                     .font(.caption2)
@@ -1950,18 +1976,26 @@ struct BrainPanel: View {
                 return
             }
         }
+        let migratedCloud = ImageGenerationSettings.migratedCloudModel(
+            ImageGenerationSettings.resolveCloudModelAlias(imageCloudModel)
+        )
         let next = ImageGenerationSettings(
-            cloudModel: imageCloudModel,
+            cloudModel: migratedCloud,
+            defaultSize: controller.imageGenerationSettings.defaultSize,
+            defaultQuality: imageDefaultQuality,
             localAddress: validatedAddr,
             localModel: imageLocalModel,
             preferLocal: imagePreferLocal
         )
         imageCloudModel = next.cloudModel
+        imageDefaultQuality = next.defaultQuality
         imageLocalAddress = next.localAddress
         imageLocalModel = next.localModel
         controller.updateImageGenerationSettings(next, defaults: defaults)
         if !silent {
-            summary = next.hasLocalEndpoint ? "已保存图像生成设置（含本地兼容端点）" : "已保存图像生成设置"
+            summary = next.hasLocalEndpoint
+                ? "已保存图像生成设置（含本地兼容端点）"
+                : "已保存图像生成设置（\(next.cloudModel) · 画质 \(next.defaultQuality)）"
         }
     }
 

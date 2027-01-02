@@ -714,7 +714,8 @@ final class RealtimeHub {
                     "camera_name": ["type": "string", "description": "摄像头别名"],
                     "privacy_zone": ["type": "boolean", "description": "是否设为隐私区"],
                     "speaker_name": ["type": "string", "description": "默认播报音箱别名"],
-                    "image_model": ["type": "string", "description": "生图模型（gpt-image-1/gpt-image-1-mini/gpt-image-1.5/dall-e-3）"],
+                    "image_model": ["type": "string", "description": "云端生图模型（gpt-image-2.6-flare/gpt-image-2.6-sunburst/gpt-image-2/gpt-image-2.5-flare/gpt-image-2.5-sunburst）"],
+                    "image_quality": ["type": "string", "enum": ImageGenerationSettings.supportedQualities, "description": "默认生图画质档位（low/medium/high/auto，默认 medium）"],
                     "image_size": ["type": "string", "description": "默认生图尺寸（1024x1024/1536x1024/1024x1536/auto）"]
                 ] as [String: Any],
                 "required": ["action"]
@@ -803,6 +804,15 @@ final class RealtimeHub {
                         "type": "string",
                         "enum": ImageGenerationSettings.supportedSizes,
                         "description": "可选画幅尺寸，默认 1024x1024"
+                    ],
+                    "quality": [
+                        "type": "string",
+                        "enum": ImageGenerationSettings.supportedQualities,
+                        "description": "可选画质档位覆写（low=极速省钱/medium=均衡默认/high=精细高清/auto），用户要求画精细一点或快一点时传入"
+                    ],
+                    "model": [
+                        "type": "string",
+                        "description": "可选单次云端生图模型覆写（如 gpt-image-2.6-sunburst/gpt-image-2.6-flare/gpt-image-2），不传则沿用当前默认模型"
                     ],
                     "show_on_mac": [
                         "type": "boolean",
@@ -1834,7 +1844,8 @@ final class RealtimeHub {
             privacyZone: args["privacy_zone"] as? Bool,
             speakerName: args["speaker_name"] as? String,
             imageModel: args["image_model"] as? String,
-            imageSize: args["image_size"] as? String
+            imageSize: args["image_size"] as? String,
+            imageQuality: args["image_quality"] as? String
         )
         let utterance = turnUserTranscript[turnID] ?? action.label
         do {
@@ -1937,6 +1948,8 @@ final class RealtimeHub {
         guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
         let prompt = (args["prompt"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let size = args["size"] as? String
+        let quality = args["quality"] as? String
+        let model = args["model"] as? String
         let showOnMac = (args["show_on_mac"] as? Bool) ?? false
         let utterance = turnUserTranscript[turnID] ?? prompt
         emitToolStatus(turnID: turnID, label: "正在为你画图…", activity: .acting, completed: false)
@@ -1945,6 +1958,8 @@ final class RealtimeHub {
             let result = try await controller.performGenerateImage(
                 prompt: prompt,
                 size: size,
+                quality: quality,
+                model: model,
                 showOnMac: showOnMac,
                 utterance: utterance,
                 source: .iphone
