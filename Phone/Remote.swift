@@ -803,6 +803,7 @@ private struct RemoteScreen: View {
     @State private var scanError: String?
     @State private var showCamera = false
     @State private var showPhotoPicker = false
+    @State private var showBlankSketch = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var pendingImage: UIImage?
     @State private var imageQuestion = ""
@@ -895,7 +896,9 @@ private struct RemoteScreen: View {
                 if phone.history.turns.isEmpty {
                     suggestions
                 } else {
-                    RemoteThread(history: phone.history)
+                    RemoteThread(history: phone.history) { question, jpeg in
+                        phone.sendImageQuestion(question, jpeg: jpeg)
+                    }
                 }
                 controls.padding(.top, 12)
             }
@@ -972,6 +975,18 @@ private struct RemoteScreen: View {
                     onSend: submitPendingImage
                 )
             }
+        }
+        .fullScreenCover(isPresented: $showBlankSketch) {
+            SketchAnnotationSheet(
+                baseImage: nil,
+                onCancel: { showBlankSketch = false },
+                onSend: { question, jpeg in
+                    showBlankSketch = false
+                    writing = false
+                    keyboard = false
+                    phone.sendImageQuestion(question, jpeg: jpeg)
+                }
+            )
         }
     }
 
@@ -1157,7 +1172,7 @@ private struct RemoteScreen: View {
                 if keyboard && !phone.sending && !phone.speaking {
                     textBar
                 } else {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         Button { compose() } label: {
                             icon("keyboard", active: !draft.isEmpty)
                         }.accessibilityLabel("输入文字").disabled(locked)
@@ -1167,17 +1182,25 @@ private struct RemoteScreen: View {
                         } label: {
                             icon("camera.fill")
                         }.accessibilityLabel("拍照或选图提问").disabled(locked)
+                        Button {
+                            if phone.talk.enabled { phone.talk.stop() }
+                            writing = false
+                            showBlankSketch = true
+                        } label: {
+                            icon("scribble.variable")
+                        }.accessibilityLabel("打开随手画板").disabled(locked)
                         holdButton
                         Button { Task { await phone.toggleTalk() } } label: {
                             icon(phone.talk.enabled ? "waveform.circle.fill" : "waveform", active: phone.talk.enabled)
                         }.accessibilityLabel(phone.talk.enabled ? "关闭免按键" : "开启免按键")
                             .disabled(!phone.talk.enabled && locked)
                     }.buttonStyle(.plain)
-                    HStack {
-                        Text("键盘").frame(width: 50)
-                        Text("拍图").frame(width: 50)
+                    HStack(spacing: 10) {
+                        Text("键盘").frame(width: 44)
+                        Text("拍图").frame(width: 44)
+                        Text("画板").frame(width: 44)
                         Spacer()
-                        Text(phone.talk.enabled ? "免按键中" : "免按键").frame(width: 55)
+                        Text(phone.talk.enabled ? "免按键中" : "免按键").frame(width: 50)
                     }.font(.caption).foregroundStyle(Palette.subtle)
                 }
             }
@@ -1201,7 +1224,7 @@ private struct RemoteScreen: View {
     }
 
     private func icon(_ name: String, active: Bool = false) -> some View {
-        Image(systemName: name).font(.title3.weight(.medium)).frame(width: 50, height: 50)
+        Image(systemName: name).font(.callout.weight(.medium)).frame(width: 44, height: 44)
             .foregroundStyle(active ? Palette.ink : Color.white)
             .background(active ? Palette.aqua : Palette.panel, in: Circle())
     }

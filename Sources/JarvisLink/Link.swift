@@ -151,6 +151,7 @@ public struct MediaAttachment: Codable, Identifiable, Equatable, Sendable {
 
     public static let maxImageBytes = 4 * 1024 * 1024
     public static let maxFileBytes = 12 * 1024 * 1024
+    public static let maxUplinkPacketBytes = 6 * 1024 * 1024
     public static let maxWirePacketBytes = 18 * 1024 * 1024
 
     public let id: UUID
@@ -995,7 +996,7 @@ public final class Remote {
 
     private func readPersistentFrames(_ link: NWConnection) {
         let id = ObjectIdentifier(link)
-        Packet.receive(on: link, limit: 1_500_000, onClose: { [weak self] in
+        Packet.receive(on: link, limit: MediaAttachment.maxUplinkPacketBytes, onClose: { [weak self] in
             Task { @MainActor in
                 self?.persistentDeadlines.removeValue(forKey: id)?.cancel()
                 self?.persistentStreams.removeValue(forKey: id)?.finish()
@@ -1124,7 +1125,7 @@ public final class Remote {
                     do { try await Task.sleep(for: .seconds(120)) } catch { return }
                     weakLink?.cancel()
                 }
-                Packet.receive(on: link, limit: 1_500_000) { [weak self, weak server] data in
+                Packet.receive(on: link, limit: MediaAttachment.maxUplinkPacketBytes) { [weak self, weak server] data in
                     Task { @MainActor in
                         guard let self, let server, self.listener === server,
                               let request = try? JSONDecoder().decode(Request.self, from: data) else {

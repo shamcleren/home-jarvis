@@ -85,6 +85,10 @@ final class Controller {
     @ObservationIgnored let lanAudioBroadcaster: LANAudioBroadcaster
     @ObservationIgnored let speakerAnnouncementLimiter: SpeakerAnnouncementLimiter
     @ObservationIgnored let imageGenerator: ImageGenerator
+    @ObservationIgnored let desktopCanvas = DesktopCanvasPanel()
+    @ObservationIgnored var canvasDisplayHandler: (@MainActor (_ imageData: Data, _ title: String, _ subtitle: String?) -> Void)?
+    @ObservationIgnored var canvasCloseHandler: (@MainActor () -> Void)?
+    @ObservationIgnored var lastRichMediaImage: (data: Data, title: String)?
     @ObservationIgnored var macScreenCaptureOverride: (@Sendable () async throws -> Data)?
     @ObservationIgnored var cloudKeyLoader: (CloudModel) -> String? = BrainSettings.load
     @ObservationIgnored var compatibleCredentialStore: CompatibleSettings.CredentialStore = .keychain
@@ -162,10 +166,12 @@ final class Controller {
                 || (brain != nil && !(brain?.model.isGoogle ?? true))
                 || realtimeEnabled
         }
+        let canCanvas = pairing != nil && !activeMemberRole.isRestricted
         return CompatibleBrain.RichMediaCapabilities(
             canSendMacScreen: canMacScreen,
             canSendLibraryFile: canLibraryFile,
-            canGenerateImage: canGenImage
+            canGenerateImage: canGenImage,
+            canUseMacCanvas: canCanvas
         )
     }
 
@@ -2306,6 +2312,25 @@ final class Controller {
                 }
                 return reply(outcome.answer, warning: outcome.warning, attachments: outcome.attachment.map { [$0] })
 
+            case .macCanvas:
+                let actionKind = CanvasSketch.Action(rawValue: step.scope ?? "draw") ?? .draw
+                let spec: CanvasSketch.Spec? = actionKind == .draw ? (try? CanvasSketch.Spec.decode(from: step.text)) : nil
+                reportStep(actionKind == .close ? "正在关闭 Mac 悬浮画板…" : "正在更新 Mac 悬浮画板…", activity: .acting)
+                let outcome = await performMacCanvas(
+                    action: actionKind,
+                    spec: spec,
+                    utterance: sentence,
+                    source: auditSource
+                )
+                visionAuditRecordedThisTurn = true
+                lastTurnRoute = .fastPath
+                guard session == generation else { return Feedback("已停止", warning: true) }
+                if !outcome.warning {
+                    reportStep(outcome.actionLabel, true, activity: .acting)
+                    remember(sentence + " → " + outcome.answer, channel: channel)
+                }
+                return reply(outcome.answer, warning: outcome.warning, attachments: outcome.attachment.map { [$0] })
+
             default:
                 return reply("这个操作我暂时还办不到。", warning: true)
             }
@@ -2385,6 +2410,57 @@ final class Controller {
                     try await prepare(action.remaining)
                 }
             case .imageQuestion(let question, let jpeg):
+                lastRichMediaImage = (data: jpeg, title: "iPhone 涂鸦/图片")
+                let wantsMacDisplay = CanvasSketchParser.isDisplayOnMacIntent(question)
+                if wantsMacDisplay {
+                    let decision = ExecutionPolicy.evaluateMacCanvas(
+                        action: .showLast,
+                        spec: nil,
+                        utterance: question,
+                        memberRole: activeMemberRole
+                    )
+                    switch decision {
+                    case .deny(let reason):
+                        await auditLogStore.record(AuditLogEntry(
+                            memberName: memberName.isEmpty ? "默认成员" : memberName,
+                            source: auditSource,
+                            route: .fastPath,
+                            outbound: .none,
+                            summary: "[iPhone 涂鸦投屏] 拦截 · \(AuditRedactor.redact(question)) → \(reason)",
+                            actionsExecuted: [],
+                            verified: false
+                        ))
+                        visionAuditRecordedThisTurn = true
+                        return reply(reason, warning: true)
+
+                    case .allow:
+                        let cleanTitle = question.trimmingCharacters(in: .whitespacesAndNewlines)
+                        presentOnDesktopCanvas(imageData: jpeg, title: "iPhone 涂鸦", subtitle: cleanTitle.isEmpty ? nil : String(cleanTitle.prefix(40)))
+                        let previewAtt = try? MediaAttachment.validated(
+                            kind: .image,
+                            filename: "iphone-sketch-\(Self.mediaFilenameTimestamp()).jpg",
+                            mimeType: "image/jpeg",
+                            data: jpeg,
+                            caption: "iPhone 涂鸦投屏"
+                        )
+                        await auditLogStore.record(AuditLogEntry(
+                            memberName: memberName.isEmpty ? "默认成员" : memberName,
+                            source: auditSource,
+                            route: .fastPath,
+                            outbound: .none,
+                            summary: "[iPhone 涂鸦投屏] 已显示在 Mac 悬浮画板（\(jpeg.count) B）",
+                            actionsExecuted: ["Mac 悬浮画板 · iPhone 涂鸦投屏"],
+                            verified: true
+                        ))
+                        visionAuditRecordedThisTurn = true
+                        lastTurnRoute = .fastPath
+                        reportStep("Mac 悬浮画板 · 已显示涂鸦", true, activity: .acting)
+                        let alsoAnalyze = ["看看", "什么", "识别", "解答", "分析", "圈出", "标出", "解释", "怎么"].contains(where: question.contains)
+                        if !alsoAnalyze {
+                            return reply("已把你的涂鸦显示在 Mac 悬浮画板上了。", attachments: previewAtt.map { [$0] })
+                        }
+                    }
+                }
                 reportStep("我来看看这张图…", activity: .looking)
                 let result = try await visionRouter.analyze(
                     question: question,
@@ -2506,6 +2582,19 @@ final class Controller {
                     }
                     // A new unrelated instruction supersedes the previous pending confirmation.
                     pending = nil
+                }
+                // Pre-LLM deterministic fast route for offline native Mac floating canvas (`mac_canvas`):
+                // closes canvas, projects last image, or renders local vector shapes/big-text cards in < 50ms!
+                if !shortcut, let canvasIntent = CanvasSketchParser.parse(sentence) {
+                    switch canvasIntent {
+                    case .close:
+                        return try await executeRichMediaStep(ToolCall(.macCanvas, scope: CanvasSketch.Action.close.rawValue), sentence: sentence)
+                    case .showLastOnMac:
+                        return try await executeRichMediaStep(ToolCall(.macCanvas, scope: CanvasSketch.Action.showLast.rawValue), sentence: sentence)
+                    case .drawLocal(let spec, _):
+                        let json = try spec.encodedJSON()
+                        return try await executeRichMediaStep(ToolCall(.macCanvas, text: json, scope: CanvasSketch.Action.draw.rawValue), sentence: sentence)
+                    }
                 }
                 // Pre-LLM deterministic fast route for explicit Mac screenshot-to-phone requests (`send_mac_screen`):
                 // enforces role guardrail (`owner`/`member` only) and negation suppression before any ScreenCaptureKit call.
@@ -4567,7 +4656,137 @@ final class Controller {
                 auditStore: auditLogStore
             )
             let label = result.warning ? result.provider : "AI 绘图（\(result.provider)）"
-            return (result.answer, result.warning, result.route, label, result.attachment)
+            var finalAnswer = result.answer
+            if let att = result.attachment {
+                lastRichMediaImage = (data: att.data, title: att.caption ?? "AI 绘图")
+                if CanvasSketchParser.wantsDisplayOnMac(utterance) && !activeMemberRole.isRestricted {
+                    presentOnDesktopCanvas(imageData: att.data, title: "AI 绘图", subtitle: att.caption)
+                    finalAnswer = "画好了，已经在 Mac 悬浮画板上展示并同步发给你。"
+                }
+            }
+            return (finalAnswer, result.warning, result.route, label, result.attachment)
+        }
+    }
+
+    func presentOnDesktopCanvas(imageData: Data, title: String, subtitle: String? = nil) {
+        if let handler = canvasDisplayHandler {
+            handler(imageData, title, subtitle)
+        }
+        desktopCanvas.show(imageData: imageData, title: title, subtitle: subtitle)
+    }
+
+    func closeDesktopCanvas() {
+        if let handler = canvasCloseHandler {
+            handler()
+        }
+        desktopCanvas.close()
+    }
+
+    /// Unified single entry point for `mac_canvas` (`draw` / `show_last` / `close`) across Compatible, Standard, and Realtime paths.
+    func performMacCanvas(
+        action: CanvasSketch.Action,
+        spec: CanvasSketch.Spec?,
+        utterance: String,
+        source: AuditSource
+    ) async -> (answer: String, warning: Bool, actionLabel: String, attachment: MediaAttachment?) {
+        let actor = memberName.isEmpty ? "默认成员" : memberName
+        let decision = ExecutionPolicy.evaluateMacCanvas(
+            action: action,
+            spec: spec,
+            utterance: utterance,
+            memberRole: activeMemberRole
+        )
+        switch decision {
+        case .deny(let reason):
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: .fastPath,
+                outbound: .none,
+                summary: "[Mac 画板] 拦截（\(activeMemberRole.shortLabel)）· \(AuditRedactor.redact(utterance)) → \(reason)",
+                actionsExecuted: [],
+                verified: false
+            ))
+            return (reason, true, "Mac 画板已拦截", nil)
+
+        case .allow(let approved):
+            switch approved.action {
+            case .close:
+                closeDesktopCanvas()
+                await auditLogStore.record(AuditLogEntry(
+                    memberName: actor,
+                    source: source,
+                    route: .fastPath,
+                    outbound: .none,
+                    summary: "[Mac 画板] 已关闭并清空内存画布",
+                    actionsExecuted: ["关闭 Mac 悬浮画板"],
+                    verified: true
+                ))
+                return ("已经把 Mac 悬浮画板关掉了。", false, "已关闭 Mac 悬浮画板", nil)
+
+            case .showLast:
+                guard let latest = lastRichMediaImage, !latest.data.isEmpty else {
+                    let msg = "最近还没有生成或收到的图片可以投到 Mac 屏幕。"
+                    await auditLogStore.record(AuditLogEntry(
+                        memberName: actor,
+                        source: source,
+                        route: .fastPath,
+                        outbound: .none,
+                        summary: "[Mac 画板] 投屏无最近图片",
+                        actionsExecuted: [],
+                        verified: false
+                    ))
+                    return (msg, true, "无可投屏图片", nil)
+                }
+                presentOnDesktopCanvas(imageData: latest.data, title: latest.title, subtitle: "来自最近对话")
+                await auditLogStore.record(AuditLogEntry(
+                    memberName: actor,
+                    source: source,
+                    route: .fastPath,
+                    outbound: .none,
+                    summary: "[Mac 画板] 已将最近图片显示在悬浮画板（\(latest.data.count) B）",
+                    actionsExecuted: ["Mac 悬浮画板 · 投屏最近图片"],
+                    verified: true
+                ))
+                return ("已经把刚才那张图显示在 Mac 悬浮画板上了。", false, "已投屏到 Mac 悬浮画板", nil)
+
+            case .draw:
+                guard let validSpec = approved.spec else {
+                    return ("请告诉我要在 Mac 画板上画什么。", true, "Mac 画板参数缺失", nil)
+                }
+                do {
+                    let rendered = try CanvasSketchRenderer.render(validSpec)
+                    lastRichMediaImage = (data: rendered.data, title: rendered.caption)
+                    presentOnDesktopCanvas(
+                        imageData: rendered.data,
+                        title: rendered.caption,
+                        subtitle: "本地原生渲染 · \(rendered.width)×\(rendered.height) · \(rendered.renderMs) ms"
+                    )
+                    await auditLogStore.record(AuditLogEntry(
+                        memberName: actor,
+                        source: source,
+                        route: .fastPath,
+                        outbound: .none,
+                        summary: "[Mac 画板] 本地渲染 \(rendered.filename)（\(rendered.width)×\(rendered.height)，\(rendered.attachment.formattedByteCount)，\(rendered.renderMs) ms）",
+                        actionsExecuted: ["Mac 悬浮画板 · \(rendered.caption)"],
+                        verified: true,
+                        latencyMs: rendered.renderMs
+                    ))
+                    return ("已经在 Mac 悬浮画板上画好了，也同步发了一份到手机。", false, "Mac 悬浮画板 · \(rendered.caption)", rendered.attachment)
+                } catch {
+                    let msg = error.localizedDescription
+                    await auditLogStore.record(AuditLogEntry(
+                        memberName: actor,
+                        source: source,
+                        route: .fastPath,
+                        outbound: .none,
+                        summary: "[Mac 画板] 渲染失败 · \(msg)",
+                        actionsExecuted: [],
+                        verified: false
+                    ))
+                    return (msg, true, "Mac 画板渲染失败", nil)
+                }
+            }
         }
     }
 

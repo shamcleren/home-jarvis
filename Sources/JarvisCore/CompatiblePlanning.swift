@@ -87,6 +87,8 @@ extension CompatibleBrain: TextPlanner {
     public static let sendLibraryFileToolName = "send_library_file"
     /// AI image generation downlink delivery tool (registered when cloud/local image generation is available).
     public static let generateImageToolName = "generate_image"
+    /// Native Mac floating canvas tool (`draw` / `show_last` / `close`, offline CoreGraphics zero-cost).
+    public static let macCanvasToolName = "mac_canvas"
 
     /// Optional rich-media downlink capability flags controlling conditional tool exposure
     /// so unconfigured setups preserve a 100% byte-identical KV cache prefix.
@@ -94,21 +96,25 @@ extension CompatibleBrain: TextPlanner {
         public var canSendMacScreen: Bool
         public var canSendLibraryFile: Bool
         public var canGenerateImage: Bool
+        public var canUseMacCanvas: Bool
 
         public static let none = RichMediaCapabilities(
             canSendMacScreen: false,
             canSendLibraryFile: false,
-            canGenerateImage: false
+            canGenerateImage: false,
+            canUseMacCanvas: false
         )
 
         public init(
             canSendMacScreen: Bool = false,
             canSendLibraryFile: Bool = false,
-            canGenerateImage: Bool = false
+            canGenerateImage: Bool = false,
+            canUseMacCanvas: Bool = false
         ) {
             self.canSendMacScreen = canSendMacScreen
             self.canSendLibraryFile = canSendLibraryFile
             self.canGenerateImage = canGenerateImage
+            self.canUseMacCanvas = canUseMacCanvas
         }
     }
 
@@ -158,9 +164,9 @@ extension CompatibleBrain: TextPlanner {
         .cameraLook, .speakerAnnounce
     ]
 
-    /// Rich-media downlink delivery tools (Mac screenshot, whitelisted NAS file, AI image generation).
+    /// Rich-media downlink delivery & native Mac canvas tools.
     public static let allowedRichMediaTools: Set<Tool> = [
-        .sendMacScreen, .sendLibraryFile, .generateImage
+        .sendMacScreen, .sendLibraryFile, .generateImage, .macCanvas
     ]
 
     private static let homeControlActionNames = [
@@ -840,6 +846,9 @@ extension CompatibleBrain: TextPlanner {
         if richMedia.canGenerateImage {
             mediaHints.append("画画生成图片调\(generateImageToolName)")
         }
+        if richMedia.canUseMacCanvas {
+            mediaHints.append("在Mac悬浮画板画矢量/写大字提醒/投屏/关画板调\(macCanvasToolName)")
+        }
         if !mediaHints.isEmpty {
             sections.append("富媒体下行：\(mediaHints.joined(separator: "，"))；否定/转述句严禁发送。")
         }
@@ -1101,6 +1110,31 @@ extension CompatibleBrain: TextPlanner {
                 ]
             ])
         }
+        if richMedia.canUseMacCanvas {
+            let macCanvasParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": [
+                    "action": ["type": "string", "enum": CanvasSketch.Action.allCases.map(\.rawValue)],
+                    "title": ["type": "string"],
+                    "body": ["type": "string"],
+                    "theme": ["type": "string", "enum": CanvasSketch.Theme.allCases.map(\.rawValue)],
+                    "shapes": [
+                        "type": "array",
+                        "items": ["type": "object"]
+                    ]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.macCanvasToolName,
+                    "description": "在 Mac 桌面轻量悬浮画板绘制矢量图形/大字提醒卡片、投屏最近图片或关闭画板（离线零延迟）",
+                    "parameters": macCanvasParameters
+                ]
+            ])
+        }
         return (systemPrompt, tools)
     }
 
@@ -1294,6 +1328,14 @@ extension CompatibleBrain: TextPlanner {
         let size: String?
     }
 
+    private struct MacCanvasArguments: Decodable {
+        let action: String
+        let title: String?
+        let body: String?
+        let theme: String?
+        let shapes: [CanvasSketch.Shape]?
+    }
+
     private static func parseResponse(_ data: Data, fixtures: [String]?, allowTools: Bool) throws -> Plan {
         guard !data.isEmpty, data.count < maxResponseBytes,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -1467,6 +1509,14 @@ extension CompatibleBrain: TextPlanner {
         case generateImageToolName:
             let step = try parseGenerateImageArguments(argumentsText)
             return ([step], "好的，我来帮你画这张图。")
+        case macCanvasToolName:
+            let step = try parseMacCanvasArguments(argumentsText)
+            let replyText: String = switch step.scope {
+            case CanvasSketch.Action.close.rawValue: "好的，我来把 Mac 悬浮画板关掉。"
+            case CanvasSketch.Action.showLast.rawValue: "好的，我来把刚才的图显示在 Mac 屏幕上。"
+            default: "好的，我来在 Mac 悬浮画板上画好。"
+            }
+            return ([step], replyText)
         default:
             throw Problem.message("这个操作我暂时还办不到。")
         }
@@ -2103,6 +2153,35 @@ extension CompatibleBrain: TextPlanner {
             sizeScope = nil
         }
         return ToolCall(.generateImage, value: 0, text: prompt, scope: sizeScope)
+    }
+
+    private static func parseMacCanvasArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        let allowedKeys: Set<String> = ["action", "title", "body", "theme", "shapes"]
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["action"] is String,
+              Set(rawObject.keys).isSubset(of: allowedKeys),
+              let decoded = try? JSONDecoder().decode(MacCanvasArguments.self, from: argumentsData),
+              let action = CanvasSketch.Action(rawValue: decoded.action) else {
+            throw Problem.message("没太听明白要在 Mac 画板上做什么，麻烦再说一遍。")
+        }
+        switch action {
+        case .close, .showLast:
+            return ToolCall(.macCanvas, value: 0, text: "", scope: action.rawValue)
+        case .draw:
+            let spec = try CanvasSketch.Spec(
+                title: decoded.title,
+                body: decoded.body,
+                theme: CanvasSketch.Theme.parse(decoded.theme),
+                shapes: decoded.shapes ?? []
+            ).validated()
+            let json = try spec.encodedJSON()
+            let step = ToolCall(.macCanvas, value: 0, text: json, scope: action.rawValue)
+            guard step.valid else {
+                throw Problem.message("画板内容过长，请精简后再试。")
+            }
+            return step
+        }
     }
 
     private static func parseSpeakerAnnounceArguments(_ argumentsText: String) throws -> ToolCall {

@@ -1,3 +1,4 @@
+import PencilKit
 import Photos
 import QuickLook
 import SwiftUI
@@ -130,11 +131,14 @@ struct RemoteStatusBanner: View {
 
 struct RemoteThread: View {
     let history: Timeline
+    var onSendAnnotatedImage: ((String, Data) -> Void)? = nil
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 24) {
-                    ForEach(history.turns) { turn in TurnView(turn: turn) }
+                    ForEach(history.turns) { turn in
+                        TurnView(turn: turn, onSendAnnotatedImage: onSendAnnotatedImage)
+                    }
                     Color.clear.frame(height: 1).id("bottom")
                 }.padding(.top, 14).padding(.bottom, 6)
             }.scrollDismissesKeyboard(.interactively)
@@ -145,6 +149,7 @@ struct RemoteThread: View {
 
 private struct TurnView: View {
     let turn: Timeline.Turn
+    var onSendAnnotatedImage: ((String, Data) -> Void)? = nil
     @State private var details = false
 
     @ViewBuilder private var observation: some View {
@@ -215,7 +220,10 @@ private struct TurnView: View {
                 }
 
                 if !turn.attachments.isEmpty {
-                    RichMediaAttachmentStack(attachments: turn.attachments)
+                    RichMediaAttachmentStack(
+                        attachments: turn.attachments,
+                        onSendAnnotatedImage: onSendAnnotatedImage
+                    )
                 }
 
                 if !turn.actions.isEmpty || (turn.answer != nil && (turn.provider != nil || turn.usage != nil || turn.confidence != nil)) {
@@ -461,6 +469,7 @@ enum RichMediaPreviewCache {
 
 private struct RichMediaAttachmentStack: View {
     let attachments: [MediaAttachment]
+    var onSendAnnotatedImage: ((String, Data) -> Void)? = nil
     @State private var fullScreenAttachment: MediaAttachment?
     @State private var quickLookURL: URL?
     @State private var toastMessage: String?
@@ -484,7 +493,10 @@ private struct RichMediaAttachmentStack: View {
             }
         }
         .fullScreenCover(item: $fullScreenAttachment) { attachment in
-            FullScreenImageViewer(attachment: attachment) {
+            FullScreenImageViewer(
+                attachment: attachment,
+                onSendAnnotatedImage: onSendAnnotatedImage
+            ) {
                 fullScreenAttachment = nil
             }
         }
@@ -679,11 +691,13 @@ private struct RichMediaAttachmentStack: View {
 
 private struct FullScreenImageViewer: View {
     let attachment: MediaAttachment
+    var onSendAnnotatedImage: ((String, Data) -> Void)? = nil
     let onClose: () -> Void
 
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
     @State private var saveHint: String?
+    @State private var showAnnotate = false
 
     var body: some View {
         let uiImage = UIImage(data: attachment.data)
@@ -723,13 +737,25 @@ private struct FullScreenImageViewer: View {
                             .background(.white.opacity(0.16), in: Circle())
                     }
                     Spacer()
+                    if uiImage != nil, onSendAnnotatedImage != nil {
+                        Button {
+                            showAnnotate = true
+                        } label: {
+                            Label("涂鸦", systemImage: "pencil.tip.crop.circle")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Palette.ink)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 9)
+                                .background(Palette.aqua, in: Capsule())
+                        }
+                    }
                     Button {
                         saveToPhotos()
                     } label: {
                         Label("存相册", systemImage: "square.and.arrow.down")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
+                            .padding(.horizontal, 13)
                             .padding(.vertical, 9)
                             .background(.white.opacity(0.16), in: Capsule())
                     }
@@ -738,7 +764,7 @@ private struct FullScreenImageViewer: View {
                             Label("分享", systemImage: "square.and.arrow.up")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
+                                .padding(.horizontal, 13)
                                 .padding(.vertical, 9)
                                 .background(.white.opacity(0.16), in: Capsule())
                         }
@@ -770,6 +796,19 @@ private struct FullScreenImageViewer: View {
         }
         .preferredColorScheme(.dark)
         .tint(Palette.aqua)
+        .fullScreenCover(isPresented: $showAnnotate) {
+            if let uiImage {
+                SketchAnnotationSheet(
+                    baseImage: uiImage,
+                    onCancel: { showAnnotate = false },
+                    onSend: { question, jpeg in
+                        showAnnotate = false
+                        onClose()
+                        onSendAnnotatedImage?(question, jpeg)
+                    }
+                )
+            }
+        }
     }
 
     private func saveToPhotos() {
@@ -817,5 +856,356 @@ private struct QuickLookPreviewSheet: UIViewControllerRepresentable {
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
             url as NSURL
         }
+    }
+}
+
+// MARK: - Native PencilKit Annotation & Blank Sketchpad (Zero Disk Persistence)
+
+@MainActor
+private final class PencilKitCanvasController {
+    weak var canvasView: PKCanvasView?
+
+    func undo() {
+        canvasView?.undoManager?.undo()
+    }
+
+    func clear() {
+        canvasView?.drawing = PKDrawing()
+    }
+}
+
+private struct PencilKitCanvasRepresentable: UIViewRepresentable {
+    @Binding var drawing: PKDrawing
+    let inkColor: UIColor
+    let strokeWidth: CGFloat
+    let isEraser: Bool
+    let controller: PencilKitCanvasController
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(drawing: $drawing)
+    }
+
+    func makeUIView(context: Context) -> PKCanvasView {
+        let view = PKCanvasView()
+        view.drawingPolicy = .anyInput
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.delegate = context.coordinator
+        view.drawing = drawing
+        view.tool = currentTool()
+        controller.canvasView = view
+        return view
+    }
+
+    func updateUIView(_ uiView: PKCanvasView, context: Context) {
+        controller.canvasView = uiView
+        uiView.tool = currentTool()
+        if uiView.drawing.dataRepresentation() != drawing.dataRepresentation() {
+            uiView.drawing = drawing
+        }
+    }
+
+    private func currentTool() -> PKTool {
+        if isEraser {
+            return PKEraserTool(.vector)
+        }
+        return PKInkingTool(.pen, color: inkColor, width: strokeWidth)
+    }
+
+    final class Coordinator: NSObject, PKCanvasViewDelegate {
+        @Binding var drawing: PKDrawing
+        init(drawing: Binding<PKDrawing>) { _drawing = drawing }
+
+        func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+            drawing = canvasView.drawing
+        }
+    }
+}
+
+private enum SketchCompositor {
+    /// Computes aspect-fit image frame inside a given canvas viewport.
+    static func aspectFitRect(imageSize: CGSize, in bounds: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0, bounds.height > 0 else {
+            return CGRect(origin: .zero, size: bounds)
+        }
+        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
+    }
+
+    /// Pure in-memory compositing of optional base image + PencilKit strokes -> bounded JPEG (<= 4 MB).
+    static func compositeJPEG(
+        baseImage: UIImage?,
+        drawing: PKDrawing,
+        canvasSize: CGSize,
+        darkPaper: Bool
+    ) -> Data? {
+        let safeSize = CGSize(width: max(1, canvasSize.width), height: max(1, canvasSize.height))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+
+        if let baseImage {
+            let fitRect = aspectFitRect(imageSize: baseImage.size, in: safeSize)
+            let longest = max(baseImage.size.width, baseImage.size.height)
+            let outScale = longest > 1440 ? (1440.0 / longest) : 1.0
+            let outSize = CGSize(
+                width: max(1, (baseImage.size.width * outScale).rounded()),
+                height: max(1, (baseImage.size.height * outScale).rounded())
+            )
+            let strokeScale = max(1.0, outSize.width / max(1, fitRect.width))
+            let strokeImage = drawing.image(from: fitRect, scale: strokeScale)
+            let renderer = UIGraphicsImageRenderer(size: outSize, format: format)
+            let merged = renderer.image { _ in
+                baseImage.draw(in: CGRect(origin: .zero, size: outSize))
+                strokeImage.draw(in: CGRect(origin: .zero, size: outSize))
+            }
+            return PhoneImageCompressor.compressJPEG(merged, maxDimension: 1440, maxBytes: MediaAttachment.maxImageBytes)
+        }
+
+        // Blank sketchpad mode
+        let targetLongest: CGFloat = 1280
+        let scale = targetLongest / max(safeSize.width, safeSize.height)
+        let outSize = CGSize(
+            width: max(1, (safeSize.width * scale).rounded()),
+            height: max(1, (safeSize.height * scale).rounded())
+        )
+        let strokeImage = drawing.image(from: CGRect(origin: .zero, size: safeSize), scale: max(1.0, scale))
+        let renderer = UIGraphicsImageRenderer(size: outSize, format: format)
+        let merged = renderer.image { ctx in
+            let bgColor = darkPaper ? UIColor(red: 0.05, green: 0.09, blue: 0.14, alpha: 1.0) : UIColor.white
+            bgColor.setFill()
+            ctx.fill(CGRect(origin: .zero, size: outSize))
+            strokeImage.draw(in: CGRect(origin: .zero, size: outSize))
+        }
+        return PhoneImageCompressor.compressJPEG(merged, maxDimension: 1280, maxBytes: MediaAttachment.maxImageBytes)
+    }
+}
+
+struct SketchAnnotationSheet: View {
+    let baseImage: UIImage?
+    let onCancel: () -> Void
+    let onSend: (String, Data) -> Void
+
+    @State private var drawing = PKDrawing()
+    @State private var selectedColorIndex = 0
+    @State private var strokeWidth: CGFloat = 6
+    @State private var isEraser = false
+    @State private var darkPaper = true
+    @State private var note = ""
+    @State private var canvasSize: CGSize = CGSize(width: 360, height: 420)
+    @State private var controller = PencilKitCanvasController()
+
+    private let colorChoices: [(name: String, uiColor: UIColor, color: Color)] = [
+        ("红", .systemRed, .red),
+        ("青", UIColor(red: 0.39, green: 0.96, blue: 0.89, alpha: 1.0), Palette.aqua),
+        ("黄", .systemYellow, .yellow),
+        ("绿", .systemGreen, .green),
+        ("白", .white, .white),
+        ("黑", .black, .black)
+    ]
+
+    private let widthChoices: [(label: String, value: CGFloat)] = [
+        ("细", 3.5),
+        ("中", 6.5),
+        ("粗", 12.0)
+    ]
+
+    private var canSubmit: Bool {
+        baseImage != nil || !drawing.strokes.isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                GeometryReader { geo in
+                    ZStack {
+                        if let baseImage {
+                            Color.black
+                            Image(uiImage: baseImage)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: geo.size.width, height: geo.size.height)
+                        } else {
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(darkPaper ? Color(red: 0.05, green: 0.09, blue: 0.14) : Color.white)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                        .stroke(Palette.aqua.opacity(0.22), lineWidth: 1)
+                                )
+                        }
+
+                        PencilKitCanvasRepresentable(
+                            drawing: $drawing,
+                            inkColor: colorChoices[selectedColorIndex].uiColor,
+                            strokeWidth: strokeWidth,
+                            isEraser: isEraser,
+                            controller: controller
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: baseImage == nil ? 18 : 12, style: .continuous))
+                    }
+                    .onAppear { canvasSize = geo.size }
+                    .onChange(of: geo.size) { _, newSize in canvasSize = newSize }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                toolBar
+
+                TextField(
+                    baseImage != nil
+                        ? "可选说明（例如：红圈里的这是什么？）"
+                        : "可选说明（例如：帮我看看画的是什么，或直接投到 Mac 屏幕）",
+                    text: $note
+                )
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(Palette.panel, in: RoundedRectangle(cornerRadius: 14))
+
+                HStack(spacing: 10) {
+                    Button {
+                        submit(projectToMac: true)
+                    } label: {
+                        Label("投到 Mac 屏幕", systemImage: "macwindow.on.rectangle")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background(Palette.panel, in: Capsule())
+                            .overlay(Capsule().stroke(Palette.aqua.opacity(0.35), lineWidth: 1))
+                            .foregroundStyle(Palette.aqua)
+                    }
+                    .disabled(!canSubmit)
+
+                    Button {
+                        submit(projectToMac: false)
+                    } label: {
+                        Label("发给 Jarvis", systemImage: "paperplane.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background(Palette.aqua, in: Capsule())
+                            .foregroundStyle(Palette.ink)
+                    }
+                    .disabled(!canSubmit)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+            .background(Palette.ink.ignoresSafeArea())
+            .navigationTitle(baseImage != nil ? "涂鸦圈选批注" : "随手画板")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+                if baseImage == nil {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(darkPaper ? "白底" : "深色") {
+                            darkPaper.toggle()
+                        }
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(Palette.aqua)
+    }
+
+    private var toolBar: some View {
+        HStack(spacing: 8) {
+            ForEach(colorChoices.indices, id: \.self) { idx in
+                let choice = colorChoices[idx]
+                Button {
+                    isEraser = false
+                    selectedColorIndex = idx
+                } label: {
+                    Circle()
+                        .fill(choice.color)
+                        .frame(width: 24, height: 24)
+                        .overlay(
+                            Circle()
+                                .stroke(
+                                    (!isEraser && selectedColorIndex == idx) ? Palette.aqua : .white.opacity(0.35),
+                                    lineWidth: (!isEraser && selectedColorIndex == idx) ? 2.5 : 1
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("画笔颜色 \(choice.name)")
+            }
+
+            Spacer(minLength: 4)
+
+            ForEach(widthChoices, id: \.label) { item in
+                Button(item.label) {
+                    isEraser = false
+                    strokeWidth = item.value
+                }
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background((!isEraser && strokeWidth == item.value) ? Palette.aqua.opacity(0.25) : Palette.panel, in: Capsule())
+                .foregroundStyle((!isEraser && strokeWidth == item.value) ? Palette.aqua : .white)
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                isEraser.toggle()
+            } label: {
+                Image(systemName: "eraser.fill")
+                    .font(.callout)
+                    .foregroundStyle(isEraser ? Palette.ink : .white)
+                    .frame(width: 32, height: 32)
+                    .background(isEraser ? Palette.aqua : Palette.panel, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("橡皮擦")
+
+            Button {
+                controller.undo()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.callout)
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Palette.panel, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("撤销")
+
+            Button {
+                controller.clear()
+                drawing = PKDrawing()
+            } label: {
+                Image(systemName: "trash")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .frame(width: 32, height: 32)
+                    .background(Palette.panel, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("清空笔迹")
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private func submit(projectToMac: Bool) {
+        guard let jpeg = SketchCompositor.compositeJPEG(
+            baseImage: baseImage,
+            drawing: drawing,
+            canvasSize: canvasSize,
+            darkPaper: darkPaper
+        ) else { return }
+        let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt: String
+        if projectToMac {
+            prompt = trimmedNote.isEmpty ? "把这张涂鸦投到 Mac 屏幕" : "把这张涂鸦投到 Mac 屏幕：\(trimmedNote)"
+        } else if !trimmedNote.isEmpty {
+            prompt = trimmedNote
+        } else if baseImage != nil {
+            prompt = "请帮我看看图中标注或圈出来的位置是什么。"
+        } else {
+            prompt = "请帮我看看我画的这张涂鸦内容。"
+        }
+        onSend(prompt, jpeg)
     }
 }

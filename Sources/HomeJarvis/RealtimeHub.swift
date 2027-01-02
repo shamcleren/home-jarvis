@@ -340,6 +340,7 @@ final class RealtimeHub {
         var mediaCaps = [String]()
         if !controller.activeMemberRole.isRestricted {
             mediaCaps.append("截屏发手机调 \(CompatibleBrain.sendMacScreenToolName)")
+            mediaCaps.append("在 Mac 悬浮画板画矢量/写大字提醒/投屏/关画板调 \(CompatibleBrain.macCanvasToolName)")
             if !controller.librarySearchRoots.isEmpty {
                 mediaCaps.append("发白名单目录文件调 \(CompatibleBrain.sendLibraryFileToolName)")
             }
@@ -801,6 +802,43 @@ final class RealtimeHub {
             list.append(genImageTool)
         }
 
+        if let controller, !controller.activeMemberRole.isRestricted,
+           let canvasTool = try? RealtimeTool(
+            name: CompatibleBrain.macCanvasToolName,
+            description: "在 Mac 桌面轻量悬浮画板本地秒画矢量图形（star/heart/circle/rect/arrow/polyline/text）或中文大字提醒卡片（同时同步图片气泡给手机）、投屏最近图片（show_last）或关闭画板（close）。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": CanvasSketch.Action.allCases.map(\.rawValue),
+                        "description": "draw=绘制矢量/文字卡片，show_last=显示最近图片，close=关闭画板"
+                    ],
+                    "title": [
+                        "type": "string",
+                        "description": "可选中文大字标题"
+                    ],
+                    "body": [
+                        "type": "string",
+                        "description": "可选中文正文或提醒内容"
+                    ],
+                    "theme": [
+                        "type": "string",
+                        "enum": CanvasSketch.Theme.allCases.map(\.rawValue),
+                        "description": "画板主题：midnight/cream/paper/slate"
+                    ],
+                    "shapes": [
+                        "type": "array",
+                        "description": "可选图形数组，每项包含 kind(star/heart/circle/rect/arrow/polyline/line/text)、归一化坐标 x/y(0..1)、radius/color/fill 等",
+                        "items": ["type": "object"]
+                    ]
+                ] as [String: Any],
+                "required": ["action"]
+            ]
+           ) {
+            list.append(canvasTool)
+        }
+
         if let controller, !controller.effectiveAnnouncementSpeakerAliases.isEmpty {
             let defaultName = controller.resolvedDefaultAnnouncementSpeakerName
             let annotatedSpeakers = controller.effectiveAnnouncementSpeakerAliases.map { name in
@@ -1209,7 +1247,13 @@ final class RealtimeHub {
                 auditSource: .iphone
             )
             guard activeTurnID == turnID else { return }
-            let spokenAnswer = (reply.answer ?? reply.message).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let attachments = reply.attachments {
+                for attachment in attachments {
+                    _ = link.sendAttachment(turnID: turnID, attachment: attachment)
+                }
+            }
+            let cleanReply = reply.withoutAttachments()
+            let spokenAnswer = (cleanReply.answer ?? cleanReply.message).trimmingCharacters(in: .whitespacesAndNewlines)
             let userLabel = question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "拍图提问"
                 : "拍图提问：\(question.trimmingCharacters(in: .whitespacesAndNewlines))"
@@ -1217,7 +1261,7 @@ final class RealtimeHub {
             if isRealtimeReady, !spokenAnswer.isEmpty {
                 turnUserTranscript[turnID] = userLabel
                 turnAssistantTranscript[turnID] = ""
-                turnActions[turnID] = reply.actions ?? ["视觉识别"]
+                turnActions[turnID] = cleanReply.actions ?? ["视觉识别"]
                 turnUsage[turnID] = []
                 turnStartInstant[turnID] = .now
                 // VisionRouter already wrote the redacted audit entry inside controller.handle(.imageQuestion).
@@ -1236,7 +1280,7 @@ final class RealtimeHub {
                     responseInFlight = false
                     removeTurnCache(for: turnID)
                     activeTurnID = nil
-                    link.send(.turnDone(turnID: turnID, feedback: reply))
+                    link.send(.turnDone(turnID: turnID, feedback: cleanReply))
                     return
                 }
             }
@@ -1248,7 +1292,7 @@ final class RealtimeHub {
             }
 
             activeTurnID = nil
-            link.send(.turnDone(turnID: turnID, feedback: reply))
+            link.send(.turnDone(turnID: turnID, feedback: cleanReply))
         }
     }
 
@@ -1649,6 +1693,8 @@ final class RealtimeHub {
             return await executeSendLibraryFileTool(args: args, turnID: turnID)
         case CompatibleBrain.generateImageToolName:
             return await executeGenerateImageTool(args: args, turnID: turnID)
+        case CompatibleBrain.macCanvasToolName:
+            return await executeMacCanvasTool(args: args, turnID: turnID)
         case "vault_notes":
             return await executeVaultTool(args: args, turnID: turnID)
         case "mcp_tool":
@@ -1872,6 +1918,49 @@ final class RealtimeHub {
             emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .acting, completed: true)
             return Self.json(["ok": false, "error": error.localizedDescription])
         }
+    }
+
+    private func executeMacCanvasTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let rawAction = (args["action"] as? String ?? "draw").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let action = CanvasSketch.Action(rawValue: rawAction) else {
+            return Self.json(["ok": false, "error": "不支持的画板动作：\(rawAction)"])
+        }
+        let utterance = turnUserTranscript[turnID] ?? action.label
+        let spec: CanvasSketch.Spec?
+        if action == .draw {
+            var shapes: [CanvasSketch.Shape] = []
+            if let rawShapes = args["shapes"],
+               let shapeBytes = try? JSONSerialization.data(withJSONObject: rawShapes),
+               let decoded = try? JSONDecoder().decode([CanvasSketch.Shape].self, from: shapeBytes) {
+                shapes = decoded
+            }
+            spec = CanvasSketch.Spec(
+                title: args["title"] as? String,
+                body: args["body"] as? String,
+                theme: CanvasSketch.Theme.parse(args["theme"] as? String),
+                shapes: shapes
+            )
+        } else {
+            spec = nil
+        }
+        emitToolStatus(turnID: turnID, label: action == .close ? "正在关闭 Mac 悬浮画板…" : "正在更新 Mac 悬浮画板…", activity: .acting, completed: false)
+        turnDelegatedAuditTools[turnID, default: 0] += 1
+        let result = await controller.performMacCanvas(
+            action: action,
+            spec: spec,
+            utterance: utterance,
+            source: .iphone
+        )
+        if let attachment = result.attachment {
+            emitAttachment(turnID: turnID, attachment: attachment)
+        }
+        emitToolStatus(turnID: turnID, label: result.actionLabel, activity: .acting, completed: true)
+        return Self.json([
+            "ok": !result.warning,
+            "photo_sent": result.attachment != nil,
+            "spoken": result.answer
+        ])
     }
 
     private func emitAttachment(turnID: UUID, attachment: MediaAttachment) {

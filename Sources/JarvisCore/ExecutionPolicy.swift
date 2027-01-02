@@ -789,7 +789,7 @@ public enum ExecutionPolicy {
                 return .deny(message: "发送截屏、发文件或画画请一次说一项。")
             }
             switch only.action {
-            case .sendMacScreen, .sendLibraryFile:
+            case .sendMacScreen, .sendLibraryFile, .macCanvas:
                 if memberRole.isRestricted {
                     return .deny(message: FamilyRole.restrictedActionPrompt)
                 }
@@ -896,6 +896,50 @@ public enum ExecutionPolicy {
             return .deny(message: "文件路径包含越界访问或路径穿越，已安全拦截。")
         }
         return .allow
+    }
+
+    private static let canvasSuppressionMarkers = [
+        "先别", "别把", "不要把", "不用把", "千万别", "先不要", "先不用", "不必", "无需",
+        "别画", "不要画", "不用画", "别写", "不要写", "不用写", "别开", "不要开",
+        "别关", "不要关", "不用关", "别显示", "不要显示", "别投", "不要投",
+        "算了", "取消", "他说", "她说", "刚才说", "刚说", "转述", "引用",
+        "如果", "假如", "要是", "万一", "「", "」", "“", "”", "\""
+    ]
+
+    public static func isCanvasSuppressedByUtterance(_ raw: String) -> Bool {
+        let compact = raw.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return false }
+        return canvasSuppressionMarkers.contains(where: compact.contains)
+    }
+
+    /// Permission, utterance-suppression, and schema guardrail for `mac_canvas` (`draw` / `show_last` / `close`).
+    public static func evaluateMacCanvas(
+        action: CanvasSketch.Action,
+        spec: CanvasSketch.Spec?,
+        utterance: String,
+        memberRole: FamilyRole = .owner
+    ) -> MacCanvasDecision {
+        guard !memberRole.isRestricted else {
+            return .deny(message: FamilyRole.restrictedActionPrompt)
+        }
+        let cleanUtterance = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanUtterance.isEmpty, isCanvasSuppressedByUtterance(cleanUtterance) {
+            return .deny(message: "好的，那我先不动 Mac 画板。")
+        }
+        switch action {
+        case .close, .showLast:
+            return .allow(MacCanvasApproval(action: action, spec: nil, rawUtterance: cleanUtterance))
+        case .draw:
+            guard let spec else {
+                return .deny(message: "请告诉我要在画板上画什么图形或写什么字。")
+            }
+            do {
+                let validated = try spec.validated()
+                return .allow(MacCanvasApproval(action: .draw, spec: validated, rawUtterance: cleanUtterance))
+            } catch {
+                return .deny(message: error.localizedDescription)
+            }
+        }
     }
 
     /// Policy & utterance guardrail for `generate_image`, issuing an internal `ImageGenerationRequest` token.
