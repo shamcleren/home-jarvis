@@ -155,21 +155,28 @@ Scripts/acceptance.sh
 
 ## Documentation
 
+### Core Public Guides (English & Simplified Chinese)
+
 | Document | Description |
 | :--- | :--- |
-| [**Docs/Architecture.md**](Docs/Architecture.md) | Full five-senses architecture, Mermaid source diagrams, and `DataPolicy` / `ExecutionPolicy` boundaries |
-| [**Docs/BenchmarkReport.md**](Docs/BenchmarkReport.md) ([中文](Docs/BenchmarkReport.zh-CN.md)) | Complete Benchmark Suite v2 (8-model dual-leaderboard), failure audit, Build 15 Realtime baseline & MiniSkydive comparison |
-| [**Docs/ReproducibleEvaluation.md**](Docs/ReproducibleEvaluation.md) | Reproducible CLI commands, scoring metrics (`Pass@1`, `Pass^3`, `Critical`), and public dataset adapter |
-| [**Docs/AcceptanceChecklist.md**](Docs/AcceptanceChecklist.md) | End-to-end Mac mini + iPhone hardware acceptance checklist |
-| [**Docs/ProductMasterPlan.md**](Docs/ProductMasterPlan.md) | Roadmap & milestone status from v0.3.1 to v0.5.0 |
-| [**Docs/LocalFirstRoadmap.md**](Docs/LocalFirstRoadmap.md) | Local-first architecture evolution and design trade-offs |
-| [**Docs/RealtimeArchitecture.md**](Docs/RealtimeArchitecture.md) | Full-duplex Realtime audio protocol, barge-in isolation & prompt caching |
-| [**Docs/LocalTTSGuide.md**](Docs/LocalTTSGuide.md) | Local Chinese TTS engine selection and latency tuning (`Kokoro-FastAPI` / Apple TTS) |
+| [**Docs/Architecture.md**](Docs/Architecture.md) ([简体中文](Docs/Architecture.zh-CN.md)) | Full five-senses architecture, Mermaid source diagrams, and `DataPolicy` / `ExecutionPolicy` boundaries |
+| [**Docs/BenchmarkReport.md**](Docs/BenchmarkReport.md) ([简体中文](Docs/BenchmarkReport.zh-CN.md)) | Complete Benchmark Suite v2 (8-model dual-leaderboard), failure audit, Build 15 Realtime baseline & MiniSkydive comparison |
+| [**Docs/ReproducibleEvaluation.md**](Docs/ReproducibleEvaluation.md) ([简体中文](Docs/ReproducibleEvaluation.zh-CN.md)) | Reproducible CLI commands, scoring metrics (`Pass@1`, `Pass^3`, `Critical`), and public dataset adapter |
+
+### Reference & Community Docs
+
+| Document | Description |
+| :--- | :--- |
+| [**CONTRIBUTING.md**](CONTRIBUTING.md) | Core engineering principles, verification workflow, benchmark submission guide, and privacy hygiene |
+| [**SECURITY.md**](SECURITY.md) | Supported versions, private vulnerability reporting (GitHub Security Advisories), and security architecture |
+| [**Docs/LocalTTSGuide.md**](Docs/LocalTTSGuide.md) *(Chinese)* | Local Chinese TTS engine selection and 16 GiB Mac mini latency tuning (`Kokoro-FastAPI` / Apple TTS) |
+| [**Docs/ProductMasterPlan.md**](Docs/ProductMasterPlan.md) *(Chinese)* | Product master plan and milestone status from v0.3.1 to v0.5.0+ |
+| [**Docs/archive/**](Docs/archive/) *(Archived, Chinese)* | Historical design & internal process docs: [LocalFirstRoadmap.md](Docs/archive/LocalFirstRoadmap.md), [RealtimeArchitecture.md](Docs/archive/RealtimeArchitecture.md), [AcceptanceChecklist.md](Docs/archive/AcceptanceChecklist.md) |
 
 ---
 
 ## Contributing & License
 
-Issues, benchmark reproductions on additional Apple Silicon / local models, and pull requests are welcome! Please run `Scripts/check.sh` and `python3 -m unittest Tests/test_model_benchmark.py Tests/test_acceptance_report.py` before submitting changes, and never commit personal IPs, credentials, or local device identifiers.
+Issues, benchmark reproductions on additional Apple Silicon / local models, and pull requests are welcome! See [**CONTRIBUTING.md**](CONTRIBUTING.md) for development principles, test commands (`Scripts/check.sh` and `python3 -m unittest Tests/test_model_benchmark.py Tests/test_acceptance_report.py`), and privacy hygiene rules. For security or privacy vulnerabilities, please follow [**SECURITY.md**](SECURITY.md) instead of opening a public issue.
 
 Licensed under the **Apache License 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

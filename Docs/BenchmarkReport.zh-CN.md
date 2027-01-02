@@ -136,7 +136,7 @@ python3 Scripts/model_benchmark.py leaderboard \
   --include-public-refs --format markdown
 ```
 
-完整 CLI 参数、判分规则与指标定义见 [ReproducibleEvaluation.md](ReproducibleEvaluation.md)。
+完整 CLI 参数、判分规则与指标定义见 [ReproducibleEvaluation.zh-CN.md](ReproducibleEvaluation.zh-CN.md)。
 
 ---
 

@@ -9,8 +9,8 @@
 [![Swift 6.2](https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white)](Package.swift)
 [![Zero Dependencies](https://img.shields.io/badge/Swift%20%E7%AC%AC%E4%B8%89%E6%96%B9%E4%BE%9D%E8%B5%96-0-16a34a)](Package.swift)
 [![Platform](https://img.shields.io/badge/Platform-macOS%2026%20%7C%20iOS-0f172a?logo=apple&logoColor=white)](Package.swift)
-[![Local-First](https://img.shields.io/badge/%E6%9E%B6%E6%9E%84-%E6%9C%AC%E5%9C%B0%E4%BC%98%E5%85%88-2563eb)](Docs/Architecture.md)
-[![Home Assistant](https://img.shields.io/badge/Home%20Assistant-REST%20%2B%20WS-18bcf2?logo=homeassistant&logoColor=white)](Docs/Architecture.md)
+[![Local-First](https://img.shields.io/badge/%E6%9E%B6%E6%9E%84-%E6%9C%AC%E5%9C%B0%E4%BC%98%E5%85%88-2563eb)](Docs/Architecture.zh-CN.md)
+[![Home Assistant](https://img.shields.io/badge/Home%20Assistant-REST%20%2B%20WS-18bcf2?logo=homeassistant&logoColor=white)](Docs/Architecture.zh-CN.md)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 [核心优势](#为什么选择-home-jarvis) · [系统架构](#系统架构全景) · [基准横评](#基准评测一览) · [能力与验证矩阵](#核心能力与验证状态) · [快速开始](#快速开始) · [隐私与安全](#隐私与安全模型) · [文档导航](#文档导航)
@@ -37,7 +37,7 @@
 
 ![Home Jarvis Architecture](Docs/assets/architecture.svg)
 
-> **拓扑说明**：**Mac mini 中枢**承载纯 Swift 6 家庭大脑（`JarvisLink` TLS-PSK 24 kHz 加密语音通道、`DataPolicy` / `ExecutionPolicy` 安全闸门、本地/云端 AI 路由、`CameraGateway` 与 `LANAudioBroadcaster`），串联 **iPhone 与 Mac 入口**（耳）、**Home Assistant**（手脚）、**go2rtc / IP 摄像头**（眼）与 **AirPlay / HA 音箱**（口）。完整 Mermaid 源码与数据流详见 [Docs/Architecture.md](Docs/Architecture.md)。
+> **拓扑说明**：**Mac mini 中枢**承载纯 Swift 6 家庭大脑（`JarvisLink` TLS-PSK 24 kHz 加密语音通道、`DataPolicy` / `ExecutionPolicy` 安全闸门、本地/云端 AI 路由、`CameraGateway` 与 `LANAudioBroadcaster`），串联 **iPhone 与 Mac 入口**（耳）、**Home Assistant**（手脚）、**go2rtc / IP 摄像头**（眼）与 **AirPlay / HA 音箱**（口）。完整 Mermaid 源码与数据流详见 [Docs/Architecture.zh-CN.md](Docs/Architecture.zh-CN.md)。
 
 ---
 
@@ -155,21 +155,28 @@ Scripts/acceptance.sh
 
 ## 文档导航
 
+### 核心公开文档（中英双语）
+
 | 文档 | 内容说明 |
 | :--- | :--- |
-| [**Docs/Architecture.md**](Docs/Architecture.md) | 整体五官技术架构、Mermaid 源码与 `DataPolicy` / `ExecutionPolicy` 安全边界 |
+| [**Docs/Architecture.zh-CN.md**](Docs/Architecture.zh-CN.md) ([English](Docs/Architecture.md)) | 整体五官技术架构、Mermaid 源码与 `DataPolicy` / `ExecutionPolicy` 安全边界 |
 | [**Docs/BenchmarkReport.zh-CN.md**](Docs/BenchmarkReport.zh-CN.md) ([English](Docs/BenchmarkReport.md)) | 完整 Benchmark Suite v2（8 模型双榜横评）、失败审计、Build 15 真机语音基线与 MiniSkydive 对照 |
-| [**Docs/ReproducibleEvaluation.md**](Docs/ReproducibleEvaluation.md) | 可复现评测 CLI 命令、指标定义（`Pass@1` / `Pass^3` / `Critical`）与公开基准适配说明 |
-| [**Docs/AcceptanceChecklist.md**](Docs/AcceptanceChecklist.md) | Mac mini + iPhone 端到端真机终验清单 |
-| [**Docs/ProductMasterPlan.md**](Docs/ProductMasterPlan.md) | v0.3.1 → v0.5.0 产品演进与里程碑追踪 |
-| [**Docs/LocalFirstRoadmap.md**](Docs/LocalFirstRoadmap.md) | 本地优先路线图与架构权衡记录 |
-| [**Docs/RealtimeArchitecture.md**](Docs/RealtimeArchitecture.md) | 全双工 Realtime 语音协议、打断防串音与 Prompt 缓存设计 |
-| [**Docs/LocalTTSGuide.md**](Docs/LocalTTSGuide.md) | 本地中文 TTS 选型与低延迟调优指南（`Kokoro-FastAPI` / Apple TTS） |
+| [**Docs/ReproducibleEvaluation.zh-CN.md**](Docs/ReproducibleEvaluation.zh-CN.md) ([English](Docs/ReproducibleEvaluation.md)) | 可复现评测 CLI 命令、指标定义（`Pass@1` / `Pass^3` / `Critical`）与公开基准适配说明 |
+
+### 参考文档与社区指南
+
+| 文档 | 内容说明 |
+| :--- | :--- |
+| [**CONTRIBUTING.md**](CONTRIBUTING.md) | 工程原则、自动化校验流程、模型基准提交流程与隐私卫生红线 |
+| [**SECURITY.md**](SECURITY.md) | 支持版本、漏洞私密上报渠道（GitHub Security Advisories）与安全架构摘要 |
+| [**Docs/LocalTTSGuide.md**](Docs/LocalTTSGuide.md) | 本地中文 TTS 选型与 16 GiB Mac mini 低延迟调优指南（`Kokoro-FastAPI` / Apple TTS） |
+| [**Docs/ProductMasterPlan.md**](Docs/ProductMasterPlan.md) | v0.3.1 → v0.5.0+ 产品全量规划与里程碑追踪 |
+| [**Docs/archive/**](Docs/archive/)（历史归档） | 历史设计与内部验收文档：[LocalFirstRoadmap.md](Docs/archive/LocalFirstRoadmap.md)、[RealtimeArchitecture.md](Docs/archive/RealtimeArchitecture.md)、[AcceptanceChecklist.md](Docs/archive/AcceptanceChecklist.md) |
 
 ---
 
 ## 参与贡献与开源协议
 
-欢迎提交 Issue、补充更多 Apple Silicon / 本地模型的 Benchmark Suite v2 复测数据或发起 Pull Request！提交前请先运行 `Scripts/check.sh` 与 `python3 -m unittest Tests/test_model_benchmark.py Tests/test_acceptance_report.py`，切勿提交任何私网 IP、密钥或个人设备标识。
+欢迎提交 Issue、补充更多 Apple Silicon / 本地模型的 Benchmark Suite v2 复测数据或发起 Pull Request！详见 [**CONTRIBUTING.md**](CONTRIBUTING.md)（含 `Scripts/check.sh`、`python3 -m unittest Tests/test_model_benchmark.py Tests/test_acceptance_report.py` 回归要求与隐私自查规范）。如发现安全或隐私漏洞，请按 [**SECURITY.md**](SECURITY.md) 通过私密通道上报，切勿在公开 Issue 中披露。
 
 本项目以 **Apache License 2.0** 协议开源——详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

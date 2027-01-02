@@ -83,7 +83,7 @@ Scripts/doctor.sh
 
 ## 三、量化指标自动采集与通过门槛
 
-完成上方逐模块真机用例后，直接运行一键采集脚本，从统一日志（`local.homejarvis / voice-latency`）与脱敏审计台账（`~/Library/Application Support/HomeJarvis/audit-log.jsonl`）汇总实测数据并对照 [ProductMasterPlan](ProductMasterPlan.md) 的量化门槛：
+完成上方逐模块真机用例后，直接运行一键采集脚本，从统一日志（`local.homejarvis / voice-latency`）与脱敏审计台账（`~/Library/Application Support/HomeJarvis/audit-log.jsonl`）汇总实测数据并对照 [ProductMasterPlan](../ProductMasterPlan.md) 的量化门槛：
 
 ```sh
 # 完整执行：doctor.sh 体检 + JARVIS_REQUIRE_FIXTURES=1 check.sh 全量回归（自动隔离数据目录）+ 最近 2 小时指标汇总

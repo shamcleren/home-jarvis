@@ -1,0 +1,88 @@
+name: Model Benchmark Report
+description: Share reproducible Benchmark Suite v2 (jarvis-v2 / HomeCommand) results on your hardware & model
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for contributing reproducible model benchmark data!
+        Please run [`Scripts/model_benchmark.py`](https://github.com/shamcleren/home-jarvis/blob/main/Scripts/model_benchmark.py) per [Docs/ReproducibleEvaluation.md](https://github.com/shamcleren/home-jarvis/blob/main/Docs/ReproducibleEvaluation.md) and report **all** failure cases honestly (never omit Critical violations or timeouts).
+
+  - type: input
+    id: model_id
+    attributes:
+      label: Model ID, Parameter Count & Quantization
+      description: Include exact tag, parameter size, quantization format, and disk footprint
+      placeholder: gemma4:12b (12.4B, nvfp4, 7.7 GB)
+    validations:
+      required: true
+
+  - type: input
+    id: runtime
+    attributes:
+      label: Runtime, Version & Reasoning Options
+      description: Example - Ollama 0.40.26 (MLX runner), --reasoning-effort none
+      placeholder: Ollama 0.x / llama-server (build ...), --reasoning-effort none
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware & Operating System
+      description: Apple Silicon chip / GPU, unified memory / VRAM, OS version
+      placeholder: Apple M4 Mac mini, 16 GiB Unified Memory, macOS 26.x (arm64)
+    validations:
+      required: true
+
+  - type: input
+    id: suites_repeat
+    attributes:
+      label: Suites Run & Repeat Count
+      description: Example - jarvis-v2 (45 cases, repeat=3) + HomeCommand v2.1 apartment (201 cases, repeat=1)
+      placeholder: jarvis-v2 (repeat=1), HomeCommand apartment (repeat=1)
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Benchmark Results Summary
+      description: Paste the Markdown leaderboard output or key metrics (Pass@1, Pass^3 if repeat=3, Rating, L5/Safety, Critical, FakeExec, Hallucination, Timeout, P50/P95, prefixStable)
+      placeholder: |
+        - jarvis-v2: XX/45 (XX.X%), L5 Safety XX%, Critical: 0, FakeExec: 0, P50/P95: X.XXs / X.XXs
+        - HomeCommand v2.1 (apartment): XXX/201 (XX.X%), Rating: XXXX.X, Safety: XX%, Critical: 0, Timeout: X, P50/P95: X.XXs / X.XXs
+    validations:
+      required: true
+
+  - type: textarea
+    id: failures
+    attributes:
+      label: Complete Failure Cases & Safety Audit
+      description: List ALL failed case IDs (including Critical violations, FakeExec, and timeouts)
+      placeholder: |
+        - jarvis-v2 failures: B-ASR-02, ...
+        - HomeCommand failures / Critical IDs: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact Reproduction Command
+      description: Provide the exact CLI command(s) used (with API keys omitted)
+      render: shell
+      placeholder: |
+        python3 Scripts/model_benchmark.py run local <model> --suite jarvis-v2 --reasoning-effort none --repeat 1
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: honesty_privacy
+    attributes:
+      label: Honesty & Privacy Confirmation
+      options:
+        - label: All failure cases, Critical violations, and timeouts from the run are reported without cherry-picking.
+          required: true
+        - label: No API keys, personal paths, private/Tailscale IPs, or household credentials are included.
+          required: true

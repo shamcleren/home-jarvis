@@ -1,0 +1,45 @@
+name: Feature Request
+description: Propose a new capability, voice UX improvement, or smart-home/Mac integration
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Home Jarvis prioritizes **pure Swift 6 (zero third-party Swift deps)**, **local-first privacy**, and **safety-first home control**.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Household Scenario
+      description: What real household pain point or workflow does this solve?
+      placeholder: Describe the everyday scenario and why current behavior falls short.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed UX / Tool Behavior
+      description: Describe the desired voice interaction, UI, Home Assistant domain, or Mac/CLI behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: safety_privacy
+    attributes:
+      label: Safety & Privacy Considerations
+      description: How should this behave under DataPolicy.local, ExecutionPolicy confirmation tiers, and child/guest roles?
+      placeholder: |
+        - Does it require network access or work 100% offline?
+        - Is it read-only, reversible, or high-risk (confirmation required)?
+        - Should child/guest roles be blocked?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered & Additional Context
+      description: Any existing workarounds, protocol specs, or references
+    validations:
+      required: false

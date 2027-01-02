@@ -3,7 +3,7 @@
 > 权威分期规划文档 · 最后更新：2027-01-02 · 基线提交：`9406bc9`（`main`，v0.5.0 `8999365` 已合入，当前处于真机验收与工程收敛阶段）
 >
 > 定位：开源、本地优先（Local-First）的中文家庭 AI 助手（Mac mini 中枢 + iPhone 随身交互 + 可选 NAS 联动）。
-> 相关设计文档：[本地优先与开源路线图](LocalFirstRoadmap.md) · [Realtime 实时语音架构](RealtimeArchitecture.md) · [本地中文 TTS 选型指南](LocalTTSGuide.md) · [Benchmark 评测报告](BenchmarkReport.md) · [可复现评测说明](ReproducibleEvaluation.md) · [Mac mini 终验手册](AcceptanceChecklist.md)。
+> 相关设计文档：[整体技术架构](Architecture.zh-CN.md) · [本地优先与开源路线图（归档）](archive/LocalFirstRoadmap.md) · [Realtime 实时语音架构（归档）](archive/RealtimeArchitecture.md) · [本地中文 TTS 选型指南](LocalTTSGuide.md) · [Benchmark 评测报告](BenchmarkReport.zh-CN.md) · [可复现评测说明](ReproducibleEvaluation.zh-CN.md) · [Mac mini 终验手册（归档）](archive/AcceptanceChecklist.md)。
 
 ## 推进原则与状态口径
 
@@ -212,7 +212,7 @@
 - **状态**：已实现待真机验收（代码已合入 `e09bcc9` / `67c4311`）
 - **现状证据**：
   - [LocalVoicePipeline](../Sources/HomeJarvis/LocalVoicePipeline.swift) 已支持 LLM SSE 边吐字边按句送入 TTS、Ack-First 播报与中文音色预设；
-  - [Benchmark Suite v2](ReproducibleEvaluation.md)（`57e2128`）已建立多模型可复现文字评测与排行榜，[Scripts/acceptance.sh](../Scripts/acceptance.sh) 已可直接从 Mac mini 统一日志采集 `voice_turn` 首包 P50/P95；待在 16 GB Mac mini 真机跑完实测并归档。
+  - [Benchmark Suite v2](ReproducibleEvaluation.zh-CN.md)（`57e2128`）已建立多模型可复现文字评测与排行榜，[Scripts/acceptance.sh](../Scripts/acceptance.sh) 已可直接从 Mac mini 统一日志采集 `voice_turn` 首包 P50/P95；待在 16 GB Mac mini 真机跑完实测并归档。
 - **本期范围**：
   - LLM SSE 真流式推理：边吐字边按中文语义断句送入 TTS，显著降低长回复首包语音延迟；
   - 评估并接入流式 ASR（边说边识别，减少松手后的整段转写等待）；
@@ -252,7 +252,7 @@
 
 - **状态**：已实现待真机验收（代码已合入 `8999365`）
 - **现状证据**：
-  - 已完成 [Apache License 2.0](../LICENSE) + [NOTICE](../NOTICE)、设置页 6 项只读就绪度向导、`Scripts/doctor.sh` 纯只读体检、`Scripts/package-dmg.sh` 打包脚本、中英双语 README、[终验手册](AcceptanceChecklist.md)、[Scripts/acceptance.sh](../Scripts/acceptance.sh) 真机指标采集与 GitHub Actions CI（[.github/workflows/ci.yml](../.github/workflows/ci.yml)）；
+  - 已完成 [Apache License 2.0](../LICENSE) + [NOTICE](../NOTICE)、设置页 6 项只读就绪度向导、`Scripts/doctor.sh` 纯只读体检、`Scripts/package-dmg.sh` 打包脚本、中英双语 README、[终验手册](archive/AcceptanceChecklist.md)、[Scripts/acceptance.sh](../Scripts/acceptance.sh) 真机指标采集与 GitHub Actions CI（[.github/workflows/ci.yml](../.github/workflows/ci.yml)）；
   - 尚待在 Mac mini 完成统一真机终验后，再执行正式签名公证 DMG 与 TestFlight 分发。
 - **本期范围**：
   - 首次安装引导向导：自动检测本机推理运行时（如 Ollama）、推荐匹配内存档位的模型、下载前明示体积与模型许可，并保留手动端点配置；
@@ -275,7 +275,7 @@
 
 | 优先级 | 方向 | 当前进展 | 下一步动作 |
 | :---: | :--- | :--- | :--- |
-| **P0** | **清零 Mac mini 真机验收欠账** | 已补齐 `Scripts/acceptance.sh` + `Scripts/acceptance_report.py` 自动化量化采集、`JarvisStorage` 测试数据隔离与 GitHub Actions CI | 在目标 Mac mini + iPhone 上按 [AcceptanceChecklist](AcceptanceChecklist.md) 跑完真机用例，执行 `Scripts/acceptance.sh --expect-local`，依据实测门槛将能力矩阵逐项升级为「已真机验证」 |
+| **P0** | **清零 Mac mini 真机验收欠账** | 已补齐 `Scripts/acceptance.sh` + `Scripts/acceptance_report.py` 自动化量化采集、`JarvisStorage` 测试数据隔离与 GitHub Actions CI | 在目标 Mac mini + iPhone 上按 [AcceptanceChecklist](archive/AcceptanceChecklist.md) 跑完真机用例，执行 `Scripts/acceptance.sh --expect-local`，依据实测门槛将能力矩阵逐项升级为「已真机验证」 |
 | **P1** | **安全策略收口为唯一编译期执行入口** | 已将 `HomeResolvedStep.init` 收窄为 `internal`、`HomeHub.executeAndVerify(_:)` 强制接收审批令牌，并将 `isSensitiveDevice` 改为 HA 实体域优先 | 将 Mac 系统动作与记忆写入同样纳入统一 `ActionGateway`，消除跨入口分散传参 |
 | **P2** | **拆分超大核心类（Controller / BrainSettings / RealtimeHub）** | 待启动（`Controller.swift` ~3665 行、`BrainSettings.swift` ~2050 行、`RealtimeHub.swift` ~1790 行且反向持有 `Controller`） | 按职责拆出 `TurnOrchestrator`、三入口适配层与确认状态机并下沉至 `JarvisCore`；`RealtimeHub` 改为依赖协议接口 |
 | **P3** | **扩大 HA 设备域覆盖 + 延迟/定时控制** | `ExecutionPolicy.sensitiveEntityDomains` 已预置 `climate`/`cover`/`lock`/`alarm_control_panel` 等域的严格分级 | 扩展 `HomeHub` 支持 `climate`、`cover`、`sensor`/`binary_sensor`、`media_player` 及单次延迟/定时控制（复用 `FamilyTimerStore` 持久化思路），配齐状态回读 |
@@ -288,9 +288,10 @@
 | 文档 | 定位 |
 | :--- | :--- |
 | **[产品全量功能总规划](ProductMasterPlan.md)**（本文） | 面向全量功能落地的权威分期总规划（v0.3.1 → v0.5.0+），按阶段跟踪现状证据、范围边界与量化验收 |
-| [Mac mini 终验手册](AcceptanceChecklist.md) | Mac mini + iPhone 升级步骤、逐模块真机用例与 `Scripts/acceptance.sh` 自动化量化采集指引 |
-| [本地优先与开源路线图](LocalFirstRoadmap.md) | 本地优先架构原则、三类数据边界（Local/Hybrid/Realtime）与模型兼容设计提案 |
-| [Realtime 实时语音架构](RealtimeArchitecture.md) | Build 14/15 局域网持久 TLS-PSK 帧流、OpenAI Realtime GA 协议与混合中枢技术设计 |
-| [可复现评测说明](ReproducibleEvaluation.md) | Benchmark Suite v2 评测矩阵、多后端脚本与可复现排行口径 |
-| [Benchmark 评测报告](BenchmarkReport.md) | 端到端语音与文字基准评测方法、Build 15 实测数据及行业对照口径 |
+| [整体技术架构](Architecture.zh-CN.md) | 本地优先五官协同架构、Mermaid 源码与 `DataPolicy` / `ExecutionPolicy` 安全边界 |
+| [Mac mini 终验手册（归档）](archive/AcceptanceChecklist.md) | Mac mini + iPhone 升级步骤、逐模块真机用例与 `Scripts/acceptance.sh` 自动化量化采集指引 |
+| [本地优先与开源路线图（归档）](archive/LocalFirstRoadmap.md) | 本地优先架构原则、三类数据边界（Local/Hybrid/Realtime）与模型兼容设计提案 |
+| [Realtime 实时语音架构（归档）](archive/RealtimeArchitecture.md) | Build 14/15 局域网持久 TLS-PSK 帧流、OpenAI Realtime GA 协议与混合中枢技术设计 |
+| [可复现评测说明](ReproducibleEvaluation.zh-CN.md) | Benchmark Suite v2 评测矩阵、多后端脚本与可复现排行口径 |
+| [Benchmark 评测报告](BenchmarkReport.zh-CN.md) | 端到端语音与文字基准评测方法、Build 15 实测数据及行业对照口径 |
 | [本地中文 TTS 选型指南](LocalTTSGuide.md) | 16 GB Mac mini 开源中文 TTS 对比与部署建议 |

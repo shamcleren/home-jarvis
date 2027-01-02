@@ -1,6 +1,6 @@
 # Home Jarvis 本地优先与开源路线图
 
-> **最新权威分期总规划**：请优先查看 [产品全量功能总规划（v0.3.1 → v0.5.0）](ProductMasterPlan.md)（按 11 大能力板块与 10 个阶段持续推进）。
+> **最新权威分期总规划**：请优先查看 [产品全量功能总规划（v0.3.1 → v0.5.0）](../ProductMasterPlan.md)（按 11 大能力板块与 10 个阶段持续推进）。
 
 > 状态：设计提案，2027-01-01。现状基线为 v0.1 / Build 15（`a5a1aef`）。下文 v0.2–v0.5 是建议里程碑，不是已发布版本或交付日期。现有实时语音协议见 [Realtime 架构设计](RealtimeArchitecture.md)。
 
@@ -24,11 +24,11 @@
 
 | 能力 | 已有实现 | 距离目标还缺什么 |
 |---|---|---|
-| 语音和通信 | [iPhone 采集](../Phone/VoiceEngine.swift)、[持久连接](../Sources/JarvisLink/Link.swift)、[设备端听写](../Sources/JarvisLink/HandsFree.swift)、[系统播报](../Sources/HomeJarvis/MacSpeech.swift) | [按住说话](../Phone/Remote.swift)走持续音频链路；[RealtimeHub](../Sources/HomeJarvis/RealtimeHub.swift) 在实时服务未就绪时拒绝提交音频，文字回退不能替代本地语音 |
-| 规划和视觉 | [CloudBrain](../Sources/JarvisCore/Cloud.swift) 使用 OpenAI Responses 或 Gemini；[RealtimeClient](../Sources/JarvisCore/RealtimeClient.swift) 绑定 OpenAI；[LocalVision](../Sources/JarvisCore/LocalVision.swift) 使用 Ollama 和 `qwen3-vl:4b-instruct` 定位控件 | 本地视觉定位不等于本地通用规划。要允许自定义端点、不同任务选不同模型、无密钥启动 |
-| 动作执行 | [Controller](../Sources/HomeJarvis/Controller.swift) 有家庭确认流程，[HomeHub](../Sources/JarvisCore/HomeHub.swift) 支持状态回读；媒体和桌面由 Mac 执行 | 实时工具可以直接调用 `executeConfirmed`，与普通链路的确认、失败停止策略不一致。新模型接入不能复制这套差异 |
-| 记忆与扩展 | [MemoryStore 与本机知识库](../Sources/JarvisCore/MemoryStore.swift)、[MCP 客户端和注册表](../Sources/JarvisCore/MCPClient.swift) 已存在；实时会话可以使用记忆摘要和工具结果 | 本机存储不代表内容不出网。需按成员、端点和用途筛选上下文；本地模型也要复用工具和权限 |
-| 远程与远场 | 配对支持远程备选地址；[卫星音频](../Sources/JarvisLink/SatelliteAudio.swift)和[会话桥接](../Sources/JarvisLink/SatelliteBridge.swift)已有适配层 | 仍需在真实弱网、远场噪声和硬件上验证；有协议适配不等于硬件已即插即用 |
+| 语音和通信 | [iPhone 采集](../../Phone/VoiceEngine.swift)、[持久连接](../../Sources/JarvisLink/Link.swift)、[设备端听写](../../Sources/JarvisLink/HandsFree.swift)、[系统播报](../../Sources/HomeJarvis/MacSpeech.swift) | [按住说话](../../Phone/Remote.swift)走持续音频链路；[RealtimeHub](../../Sources/HomeJarvis/RealtimeHub.swift) 在实时服务未就绪时拒绝提交音频，文字回退不能替代本地语音 |
+| 规划和视觉 | [CloudBrain](../../Sources/JarvisCore/Cloud.swift) 使用 OpenAI Responses 或 Gemini；[RealtimeClient](../../Sources/JarvisCore/RealtimeClient.swift) 绑定 OpenAI；[LocalVision](../../Sources/JarvisCore/LocalVision.swift) 使用 Ollama 和 `qwen3-vl:4b-instruct` 定位控件 | 本地视觉定位不等于本地通用规划。要允许自定义端点、不同任务选不同模型、无密钥启动 |
+| 动作执行 | [Controller](../../Sources/HomeJarvis/Controller.swift) 有家庭确认流程，[HomeHub](../../Sources/JarvisCore/HomeHub.swift) 支持状态回读；媒体和桌面由 Mac 执行 | 实时工具可以直接调用 `executeConfirmed`，与普通链路的确认、失败停止策略不一致。新模型接入不能复制这套差异 |
+| 记忆与扩展 | [MemoryStore 与本机知识库](../../Sources/JarvisCore/MemoryStore.swift)、[MCP 客户端和注册表](../../Sources/JarvisCore/MCPClient.swift) 已存在；实时会话可以使用记忆摘要和工具结果 | 本机存储不代表内容不出网。需按成员、端点和用途筛选上下文；本地模型也要复用工具和权限 |
+| 远程与远场 | 配对支持远程备选地址；[卫星音频](../../Sources/JarvisLink/SatelliteAudio.swift)和[会话桥接](../../Sources/JarvisLink/SatelliteBridge.swift)已有适配层 | 仍需在真实弱网、远场噪声和硬件上验证；有协议适配不等于硬件已即插即用 |
 
 ## 3. 三种用户体验，两项独立选择
 
@@ -109,7 +109,7 @@
 | 32 GB 及以上 | 比较更大模型与本地语音、视觉并存的代价 |
 | 64 GB 及以上 | 评估多模型并发和多终端家庭服务器，不作为首发门槛 |
 
-[Build 15 基准报告](BenchmarkReport.md)记录了 5 组用例、984/1000 的程序评分、839 ms 平均首包和约 0.033 美元估算费用。[评测实现](../Sources/HomeJarvis/Benchmark.swift)中仅 R1、H1 可使用合成语音，C1、C2、D1 使用文字输入；[运行脚本](../Scripts/benchmark.sh)缺少 ffmpeg 时全部退回文字。部分判断依赖工具文案。该结果用于同口径回归，不是 98.4% 成功率、真人听感或跨项目排名。
+[Build 15 基准报告](../BenchmarkReport.zh-CN.md)记录了 5 组用例、984/1000 的程序评分、839 ms 平均首包和约 0.033 美元估算费用。[评测实现](../../Sources/HomeJarvis/Benchmark.swift)中仅 R1、H1 可使用合成语音，C1、C2、D1 使用文字输入；[运行脚本](../../Scripts/benchmark.sh)缺少 ffmpeg 时全部退回文字。部分判断依赖工具文案。该结果用于同口径回归，不是 98.4% 成功率、真人听感或跨项目排名。
 
 新版评测应在同一硬件和任务集上分别跑规则、本地、混合和云端路径。覆盖观影、媒体、照明、桌面、中文别名、否定、改口、电视噪声、断网、服务超时、模型切换和重连。写操作使用模拟设备，按实际请求和最终状态判分；真机写入另行授权。区分录音回放与真人、冷启动与预热，公布样本量、失败数、P50/P95/P99、峰值内存、交换空间和云端费用。
 
@@ -126,8 +126,8 @@
 ### v0.2 · 解除模型绑定
 
 - [x] 抽出文字规划协议，分离兼容端点和凭证；保留 GPT、Gemini 和旧版配置。
-- [x] 实现 Chat Completions、Ollama 本机模型发现、无密钥配置和 Mac / iPhone 文字路由。兼容模型仅可对话和查询明确匹配的灯具状态，已通过模拟传输与模拟 HA 测试。配置见 [README](../README.md)。
-- [x] 提供 [GPT 与本地模型的独立文字评测](BenchmarkReport.md)，可复用已保存的基线。判分与报告对比已通过离线测试，尚无真实模型对比结论。
+- [x] 实现 Chat Completions、Ollama 本机模型发现、无密钥配置和 Mac / iPhone 文字路由。兼容模型仅可对话和查询明确匹配的灯具状态，已通过模拟传输与模拟 HA 测试。配置见 [README](../../README.zh-CN.md)。
+- [x] 提供 [GPT 与本地模型的独立文字评测](../BenchmarkReport.zh-CN.md)，可复用已保存的基线。判分与报告对比已通过离线测试，尚无真实模型对比结论。
 - [ ] 分开验证对话、工具调用和中文指令表现，记录具体后端、模型版本和能力限制。试连成功不能作为工具能力证明。
 - [ ] **验收**：同一组中文文字任务能在两个兼容后端切换；错误输出不执行，不支持的能力明确提示。已有云端流程通过回归。
 
@@ -147,7 +147,7 @@
 
 - [ ] 提供签名、经公证的 Mac DMG 和 iPhone TestFlight 测试渠道；引导检测推理服务、选择模型、下载前确认体积及许可，并保留手动配置。
 - [ ] 发布中英文快速上手、60 秒演示、脱敏问题模板、贡献指南、模型适配样例和可复现的硬件评测矩阵。
-- [ ] 区分项目 [Apache-2.0 许可](../LICENSE)、系统组件、推理运行时和模型权重。逐项核对再分发、署名和商用限制，默认不打包未获许可的模型。
+- [ ] 区分项目 [Apache-2.0 许可](../../LICENSE)、系统组件、推理运行时和模型权重。逐项核对再分发、署名和商用限制，默认不打包未获许可的模型。
 - [ ] **验收**：新用户无需 Xcode 或云端账号即可安装 Mac 版并完成首个本地任务；外部贡献者能复现基准并提交一个兼容配置。公开未达标项和已知限制。
 
 首发后再评估事件驱动的主动协助、NAS 与日历等工具、更多卫星终端和场景分享。发布说明只有在对应离线测试通过后才使用「无需云端账号，核心任务可离线运行」。
