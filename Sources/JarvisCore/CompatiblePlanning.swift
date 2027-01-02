@@ -79,6 +79,10 @@ extension CompatibleBrain: TextPlanner {
     public static let assistantConfigToolName = "assistant_config"
     /// On-demand camera snapshot vision tool (only registered when cameras are configured).
     public static let cameraLookToolName = "camera_look"
+    /// Generic Home Assistant camera PTZ tool (only registered when cameras are configured).
+    public static let cameraPTZToolName = "camera_ptz"
+    /// Conversational family member profile tool (`list` / `upsert` / `switch_active` / `delete`).
+    public static let familyMemberToolName = "family_member"
     /// Home Assistant `media_player` TTS announcement tool (only registered when speakers are available).
     public static let speakerAnnounceToolName = "speaker_announce"
     /// Mac screenshot downlink delivery tool (registered when rich media delivery is enabled).
@@ -161,9 +165,9 @@ extension CompatibleBrain: TextPlanner {
         .assistantConfig
     ]
 
-    /// On-demand camera snapshot look & HA speaker announcement tools (gated by ExecutionPolicy approval tokens).
+    /// On-demand camera snapshot look, camera PTZ, family member profile & HA speaker announcement tools.
     public static let allowedCameraAndAnnounceTools: Set<Tool> = [
-        .cameraLook, .speakerAnnounce
+        .cameraLook, .cameraPTZ, .familyMember, .speakerAnnounce
     ]
 
     /// Rich-media downlink delivery & native Mac canvas tools.
@@ -259,7 +263,8 @@ extension CompatibleBrain: TextPlanner {
         speakerAliases: [String],
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
-        desktopControlEnabled: Bool = false
+        desktopControlEnabled: Bool = false,
+        familyMemberEnabled: Bool = false
     ) async throws -> Plan {
         try await planInternal(
             text,
@@ -274,6 +279,7 @@ extension CompatibleBrain: TextPlanner {
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
             desktopControlEnabled: desktopControlEnabled,
+            familyMemberEnabled: familyMemberEnabled,
             allowTools: true
         )
     }
@@ -316,6 +322,7 @@ extension CompatibleBrain: TextPlanner {
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
         desktopControlEnabled: Bool = false,
+        familyMemberEnabled: Bool = false,
         onContentDelta: (@Sendable (String) async -> Void)?
     ) async throws -> Plan {
         try await planStreamingInternal(
@@ -331,6 +338,7 @@ extension CompatibleBrain: TextPlanner {
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
             desktopControlEnabled: desktopControlEnabled,
+            familyMemberEnabled: familyMemberEnabled,
             allowTools: true,
             onContentDelta: onContentDelta
         )
@@ -348,7 +356,8 @@ extension CompatibleBrain: TextPlanner {
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
-        desktopControlEnabled: Bool = false
+        desktopControlEnabled: Bool = false,
+        familyMemberEnabled: Bool = false
     ) async throws {
         try Task.checkCancellation()
         let allowedFixtures = try Self.normalizedFixtures(fixtures)
@@ -360,7 +369,8 @@ extension CompatibleBrain: TextPlanner {
             speakerAliases: speakerAliases,
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
-            desktopControlEnabled: desktopControlEnabled
+            desktopControlEnabled: desktopControlEnabled,
+            familyMemberEnabled: familyMemberEnabled
         )
         _ = try await postChat(body)
     }
@@ -375,7 +385,8 @@ extension CompatibleBrain: TextPlanner {
         speakerAliases: [String] = [],
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
-        desktopControlEnabled: Bool = false
+        desktopControlEnabled: Bool = false,
+        familyMemberEnabled: Bool = false
     ) throws -> Data {
         let allowedFixtures = try Self.normalizedFixtures(fixtures)
         let (systemPrompt, tools) = Self.buildStableSystemAndTools(
@@ -387,6 +398,7 @@ extension CompatibleBrain: TextPlanner {
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
             desktopControlEnabled: desktopControlEnabled,
+            familyMemberEnabled: familyMemberEnabled,
             allowTools: true
         )
         var payload: [String: Any] = [
@@ -550,6 +562,7 @@ extension CompatibleBrain: TextPlanner {
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
         desktopControlEnabled: Bool = false,
+        familyMemberEnabled: Bool = false,
         allowTools: Bool
     ) async throws -> Plan {
         try Task.checkCancellation()
@@ -573,6 +586,7 @@ extension CompatibleBrain: TextPlanner {
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
             desktopControlEnabled: desktopControlEnabled,
+            familyMemberEnabled: familyMemberEnabled,
             allowTools: allowTools
         )
 
@@ -611,6 +625,7 @@ extension CompatibleBrain: TextPlanner {
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
         desktopControlEnabled: Bool = false,
+        familyMemberEnabled: Bool = false,
         allowTools: Bool,
         onContentDelta: (@Sendable (String) async -> Void)?
     ) async throws -> Plan {
@@ -635,6 +650,7 @@ extension CompatibleBrain: TextPlanner {
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
             desktopControlEnabled: desktopControlEnabled,
+            familyMemberEnabled: familyMemberEnabled,
             allowTools: allowTools,
             stream: true
         )
@@ -837,6 +853,7 @@ extension CompatibleBrain: TextPlanner {
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
         desktopControlEnabled: Bool = false,
+        familyMemberEnabled: Bool = false,
         allowTools: Bool
     ) -> (systemPrompt: String, tools: [[String: Any]]?) {
         guard allowTools else {
@@ -851,7 +868,10 @@ extension CompatibleBrain: TextPlanner {
             sections.append(Self.homeToolsSystemSuffix + "\n已绑定设备：" + Self.compactFixtureInventory(fixtures))
         }
         if !cleanCameras.isEmpty {
-            sections.append("你的「眼睛」是已接入的家用摄像头（\(cleanCameras.joined(separator: "、"))）：凡涉及看家里现场、现在怎么样、有没有人/都有谁在、茶几桌上有什么、门口快递等（即使没说「摄像头」），必须主动用眼睛调用\(cameraLookToolName)实拍查看，严禁瞎猜或改查灯敷衍。")
+            sections.append("你的「眼睛」是已接入的家用摄像头（\(cleanCameras.joined(separator: "、"))）：凡涉及看家里现场、现在怎么样、有没有人/都有谁在、茶几桌上有什么、门口快递等（即使没说「摄像头」），必须主动用眼睛调用\(cameraLookToolName)实拍查看，严禁瞎猜或改查灯敷衍。云台控制（查常看位置/切换常看位置/开启停止巡航/云台校准）调\(cameraPTZToolName)（问句仅查不写，不支持自由四向微调）。")
+        }
+        if familyMemberEnabled {
+            sections.append("家庭成员档案：查询/新增更新成员称呼、关系、偏好习惯、文字外貌特征与视觉识人开关，或切换/删除成员调\(familyMemberToolName)（否定/问句禁写）。")
         }
         if !cleanSpeakers.isEmpty {
             let speakerLabels = cleanSpeakers.map { name -> String in
@@ -1067,6 +1087,51 @@ extension CompatibleBrain: TextPlanner {
                     "parameters": cameraLookParameters
                 ]
             ])
+
+            let cameraPTZParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": [
+                    "camera": ["type": "string"],
+                    "action": ["type": "string", "enum": CameraPTZAction.allCases.map(\.rawValue)],
+                    "preset": ["type": "string", "description": "goto_preset 时的常看位置名称或编号"],
+                    "mode": ["type": "string", "description": "start_cruise 时的巡航模式（如全景巡航/定点巡航）"]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.cameraPTZToolName,
+                    "description": "通用摄像头云台控制（status/list_presets 只读查常看位置与巡航状态；goto_preset 切换已核验常看位置；start_cruise/stop_cruise 启停巡航；calibrate 仅显式说校准时触发）",
+                    "parameters": cameraPTZParameters
+                ]
+            ])
+        }
+        if familyMemberEnabled {
+            let familyMemberParameters: [String: Any] = [
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": [
+                    "action": ["type": "string", "enum": FamilyMemberAction.allCases.map(\.rawValue)],
+                    "name": ["type": "string"],
+                    "aliases": ["type": "array", "items": ["type": "string"]],
+                    "relationship": ["type": "string"],
+                    "role": ["type": "string", "enum": FamilyRole.allCases.map(\.rawValue)],
+                    "preferences": ["type": "array", "items": ["type": "string"]],
+                    "visual_traits": ["type": "string"],
+                    "visual_recognition_opt_in": ["type": "boolean"]
+                ]
+            ]
+            tools.append([
+                "type": "function",
+                "function": [
+                    "name": Self.familyMemberToolName,
+                    "description": "管理家庭成员档案（list 查询；upsert 新增或更新称呼/关系/角色/偏好/纯文字外貌特征/视觉识人开关；switch_active 切换身份；delete 移除成员）",
+                    "parameters": familyMemberParameters
+                ]
+            ])
         }
         if !cleanSpeakers.isEmpty {
             let speakerAnnounceParameters: [String: Any] = [
@@ -1205,6 +1270,7 @@ extension CompatibleBrain: TextPlanner {
         defaultSpeakerAlias: String? = nil,
         richMedia: RichMediaCapabilities = .none,
         desktopControlEnabled: Bool = false,
+        familyMemberEnabled: Bool = false,
         allowTools: Bool,
         stream: Bool = false
     ) throws -> Data {
@@ -1217,6 +1283,7 @@ extension CompatibleBrain: TextPlanner {
             defaultSpeakerAlias: defaultSpeakerAlias,
             richMedia: richMedia,
             desktopControlEnabled: desktopControlEnabled,
+            familyMemberEnabled: familyMemberEnabled,
             allowTools: allowTools
         )
 
@@ -1368,6 +1435,24 @@ extension CompatibleBrain: TextPlanner {
         let camera: String?
         let question: String?
         let send_photo: Bool?
+    }
+
+    private struct CameraPTZArguments: Decodable {
+        let camera: String?
+        let action: String
+        let preset: String?
+        let mode: String?
+    }
+
+    private struct FamilyMemberArguments: Decodable {
+        let action: String
+        let name: String?
+        let aliases: [String]?
+        let relationship: String?
+        let role: String?
+        let preferences: [String]?
+        let visual_traits: String?
+        let visual_recognition_opt_in: Bool?
     }
 
     private struct SpeakerAnnounceArguments: Decodable {
@@ -1567,6 +1652,12 @@ extension CompatibleBrain: TextPlanner {
         case cameraLookToolName:
             let step = try parseCameraLookArguments(argumentsText)
             return ([step], defaultCameraLookReply(for: step))
+        case cameraPTZToolName:
+            let step = try parseCameraPTZArguments(argumentsText)
+            return ([step], defaultCameraPTZReply(for: step))
+        case familyMemberToolName:
+            let step = try parseFamilyMemberArguments(argumentsText)
+            return ([step], defaultFamilyMemberReply(for: step))
         case speakerAnnounceToolName:
             let step = try parseSpeakerAnnounceArguments(argumentsText)
             return ([step], defaultSpeakerAnnounceReply(for: step))
@@ -2199,6 +2290,69 @@ extension CompatibleBrain: TextPlanner {
         return step
     }
 
+    private static func parseCameraPTZArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        let allowedKeys: Set<String> = ["camera", "action", "preset", "mode"]
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["action"] is String,
+              Set(rawObject.keys).isSubset(of: allowedKeys),
+              let decoded = try? JSONDecoder().decode(CameraPTZArguments.self, from: argumentsData),
+              let action = CameraPTZAction(rawValue: decoded.action.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw Problem.message("没太听明白要怎么控制摄像头云台，麻烦再说一遍。")
+        }
+        let camera = decoded.camera?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preset = decoded.preset?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mode = decoded.mode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        for field in [camera, preset, mode].compactMap({ $0 }) {
+            guard field.count <= 64, !containsIllegalControlCharacter(field) else {
+                throw Problem.message("摄像头云台参数格式不太对，麻烦再说一遍。")
+            }
+        }
+        let payload = CameraPTZPayload(
+            camera: camera,
+            action: action,
+            preset: preset,
+            mode: mode
+        )
+        let encoded = try payload.encodedText()
+        let step = ToolCall(.cameraPTZ, value: 0, text: encoded, scope: action.rawValue)
+        guard step.valid else {
+            throw Problem.message("摄像头云台参数不太对，麻烦再说一遍。")
+        }
+        return step
+    }
+
+    private static func parseFamilyMemberArguments(_ argumentsText: String) throws -> ToolCall {
+        let argumentsData = Data(argumentsText.utf8)
+        let allowedKeys: Set<String> = [
+            "action", "name", "aliases", "relationship", "role",
+            "preferences", "visual_traits", "visual_recognition_opt_in"
+        ]
+        guard let rawObject = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+              rawObject["action"] is String,
+              Set(rawObject.keys).isSubset(of: allowedKeys),
+              let decoded = try? JSONDecoder().decode(FamilyMemberArguments.self, from: argumentsData),
+              let action = FamilyMemberAction(rawValue: decoded.action.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw Problem.message("没太听明白要怎么管理家庭成员档案，麻烦再说一遍。")
+        }
+        let payload = FamilyMemberPayload(
+            action: action,
+            name: decoded.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+            aliases: decoded.aliases,
+            relationship: decoded.relationship?.trimmingCharacters(in: .whitespacesAndNewlines),
+            role: decoded.role?.trimmingCharacters(in: .whitespacesAndNewlines),
+            preferences: decoded.preferences,
+            visualTraits: decoded.visual_traits?.trimmingCharacters(in: .whitespacesAndNewlines),
+            visualRecognitionOptIn: decoded.visual_recognition_opt_in
+        )
+        let encoded = try payload.encodedText()
+        let step = ToolCall(.familyMember, value: 0, text: encoded, scope: action.rawValue)
+        guard step.valid else {
+            throw Problem.message("家庭成员档案参数不太对，麻烦再说一遍。")
+        }
+        return step
+    }
+
     private static func parseSendMacScreenArguments(_ argumentsText: String) throws -> ToolCall {
         let trimmed = argumentsText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == "{}" {
@@ -2515,6 +2669,20 @@ extension CompatibleBrain: TextPlanner {
             return "好的，我来看看「\(cam)」的画面。"
         }
         return "好的，我来看看摄像头画面。"
+    }
+
+    private static func defaultCameraPTZReply(for step: ToolCall) -> String {
+        if let scope = step.scope, let action = CameraPTZAction(rawValue: scope) {
+            return "好的，我来\(action.label)。"
+        }
+        return "好的，我来处理摄像头云台操作。"
+    }
+
+    private static func defaultFamilyMemberReply(for step: ToolCall) -> String {
+        if let scope = step.scope, let action = FamilyMemberAction(rawValue: scope) {
+            return "好的，我来\(action.label)。"
+        }
+        return "好的，我来处理家庭成员档案。"
     }
 
     private static func defaultSpeakerAnnounceReply(for step: ToolCall) -> String {

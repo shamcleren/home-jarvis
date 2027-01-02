@@ -96,6 +96,9 @@ public struct VisionResult: Equatable, Sendable {
     public let snapshotJPEG: Data?
     public let snapshotWidth: Int?
     public let snapshotHeight: Int?
+    /// True when opted-in family member text traits were injected into a LOCAL vision model prompt.
+    /// Always `false` for cloud vision and for `child`/`guest` callers.
+    public let usedMemberVisualReference: Bool
 
     public init(
         answer: String,
@@ -108,7 +111,8 @@ public struct VisionResult: Equatable, Sendable {
         visionLatencyMs: Int? = nil,
         snapshotJPEG: Data? = nil,
         snapshotWidth: Int? = nil,
-        snapshotHeight: Int? = nil
+        snapshotHeight: Int? = nil,
+        usedMemberVisualReference: Bool = false
     ) {
         self.answer = answer
         self.route = route
@@ -121,6 +125,7 @@ public struct VisionResult: Equatable, Sendable {
         self.snapshotJPEG = snapshotJPEG
         self.snapshotWidth = snapshotWidth
         self.snapshotHeight = snapshotHeight
+        self.usedMemberVisualReference = usedMemberVisualReference
     }
 }
 
@@ -269,7 +274,9 @@ public struct VisionRouter: Sendable {
     ]
 
     private static let cameraConfigExclusionMarkers = [
-        "隐私区", "设为", "设置", "配置", "关闭播报", "取消隐私"
+        "隐私区", "设为", "设置", "配置", "关闭播报", "取消隐私",
+        "云台", "巡航", "常看位置", "常看点位", "校准", "复位校准",
+        "能转吗", "能旋转吗", "可以转吗", "360度", "360°", "转摄像头", "转动摄像头", "先别转", "别转"
     ]
 
     private static let cameraLookExplicitNouns = [
@@ -466,7 +473,9 @@ public struct VisionRouter: Sendable {
         auditQuestion: String? = nil,
         auditStore: AuditLogStore? = nil,
         captureLatencyMs: Int? = nil,
-        maxImageBytes: Int = VisionRouter.maxImageBytes
+        maxImageBytes: Int = VisionRouter.maxImageBytes,
+        localVisionSystemPrompt: String? = nil,
+        usedMemberVisualReferenceOnLocal: Bool = false
     ) async throws -> VisionResult {
         let started = ContinuousClock.now
         let cleanQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -489,7 +498,8 @@ public struct VisionRouter: Sendable {
             outbound: AuditOutbound,
             provider: String,
             warning: Bool = false,
-            actionsExecuted: [String]? = nil
+            actionsExecuted: [String]? = nil,
+            usedMemberVisualReference: Bool = false
         ) async -> VisionResult {
             let visionElapsed = Self.elapsedMs(since: started)
             let totalElapsed = (captureLatencyMs ?? 0) + visionElapsed
@@ -501,13 +511,19 @@ public struct VisionRouter: Sendable {
                 warning: warning,
                 latencyMs: totalElapsed,
                 captureLatencyMs: captureLatencyMs,
-                visionLatencyMs: visionElapsed
+                visionLatencyMs: visionElapsed,
+                usedMemberVisualReference: usedMemberVisualReference
             )
             if let auditStore {
                 let recordedActions = actionsExecuted ?? [scene.label]
                 let timingTag = captureLatencyMs.map { "（抓帧 \($0)ms + 识图 \(visionElapsed)ms）" } ?? ""
-                // Strictly log scene label + original question + answer text + timing; NEVER log raw image bytes or base64 data.
-                let safeSummary = "[\(scene.label)]\(timingTag) \(effectiveAuditQuestion) → \(answer)"
+                let memberRefTag: String = {
+                    guard scene.isCameraSnapshot else { return "" }
+                    return usedMemberVisualReference ? " [已启用成员视觉特征参考]" : " [未启用成员视觉特征参考]"
+                }()
+                // Strictly log scene label + original question + answer text + timing + member-ref flag;
+                // NEVER log raw image bytes, base64 data, or raw member appearance traits.
+                let safeSummary = "[\(scene.label)]\(timingTag)\(memberRefTag) \(effectiveAuditQuestion) → \(answer)"
                 await auditStore.record(AuditLogEntry(
                     memberName: memberName.isEmpty ? "默认成员" : memberName,
                     source: effectiveSource,
@@ -534,19 +550,32 @@ public struct VisionRouter: Sendable {
                 allowLAN: allowLAN,
                 transport: transport
             )
+            let isTrulyLocal = endpoint.isLoopback || endpoint.isLAN
+            // Strictly inject member visual traits ONLY when endpoint is truly local (loopback/LAN), NEVER to cloud!
+            let effectiveSystemPrompt: String
+            let actuallyUsedMemberRef: Bool
+            if isTrulyLocal, let localVisionSystemPrompt, !localVisionSystemPrompt.isEmpty {
+                effectiveSystemPrompt = localVisionSystemPrompt
+                actuallyUsedMemberRef = usedMemberVisualReferenceOnLocal
+            } else {
+                effectiveSystemPrompt = CompatibleBrain.defaultVisionSystemPrompt
+                actuallyUsedMemberRef = false
+            }
             let answer = try await brain.askVision(
                 question: effectiveQuestion,
                 jpeg: jpeg,
+                systemPrompt: effectiveSystemPrompt,
                 maxImageBytes: maxImageBytes
             )
             let localOutbound: AuditOutbound = scene.isCameraSnapshot ? .lanCamera : .none
-            let outbound: AuditOutbound = (endpoint.isLoopback || endpoint.isLAN) ? localOutbound : .cloud
+            let outbound: AuditOutbound = isTrulyLocal ? localOutbound : .cloud
             let route: AuditRoute = outbound == .cloud ? .cloud : .localLLM
             return await recordAndReturn(
                 answer: answer,
                 route: route,
                 outbound: outbound,
-                provider: "本地视觉 · \(brain.model)"
+                provider: "本地视觉 · \(brain.model)",
+                usedMemberVisualReference: actuallyUsedMemberRef
             )
         }
 
@@ -554,6 +583,7 @@ public struct VisionRouter: Sendable {
             guard policy.allowsCloudModels else {
                 throw Problem.message("当前为本地数据策略（Local），严禁向公网视觉服务发送图片。")
             }
+            // Member visual traits are NEVER sent to cloud models; always pass clean `effectiveQuestion`.
             let answer: String
             let label: String
             if let override = cloudVisionOverride {
@@ -569,7 +599,8 @@ public struct VisionRouter: Sendable {
                 answer: answer,
                 route: .cloud,
                 outbound: .cloud,
-                provider: label
+                provider: label,
+                usedMemberVisualReference: false
             )
         }
 
@@ -730,6 +761,8 @@ public struct VisionRouter: Sendable {
     public func inspectCamera(
         _ approved: CameraResolvedLook,
         memberName: String = "默认成员",
+        memberRole: FamilyRole = .owner,
+        memberProfiles: [FamilyMember] = [],
         policy: DataPolicy,
         allowLAN: Bool = false,
         localSettings: LocalVisionSettings,
@@ -892,13 +925,21 @@ public struct VisionRouter: Sendable {
         }
 
         // 4. Analyze via unified DataPolicy-gated VisionRouter (zero base64 in audit log).
-        // Explicitly frame the prompt so the vision model NEVER contradicts the already-sent original photo
-        // with refusals like "我无法拍照或发送图片".
+        // Member visual recognition traits are injected ONLY when:
+        //   (a) caller role is `.owner` or `.member` (`child`/`guest` NEVER inject),
+        //   (b) at least one member has `visualRecognitionOptIn == true` and non-empty `visualTraits`,
+        //   (c) the vision request executes on a truly local loopback/LAN endpoint (NEVER leaked to cloud!).
         let normalizedQuestion = SpokenChineseNormalizer.normalize(approved.question)
         let visionPrompt = Self.buildCameraVisionPrompt(
             question: normalizedQuestion,
             sendPhoto: approved.sendPhoto
         )
+        let memberVisualTable: String? = memberRole.isRestricted
+            ? nil
+            : FamilyMember.visualRecognitionTable(from: memberProfiles)
+        let localSystemPrompt: String? = memberVisualTable.map {
+            Self.buildCameraMemberRecognitionSystemPrompt(memberVisualTable: $0)
+        }
         let analyzed = try await analyze(
             question: visionPrompt,
             jpeg: snapshot.jpegData,
@@ -912,7 +953,9 @@ public struct VisionRouter: Sendable {
             auditSource: auditSource,
             auditQuestion: summaryQuestion,
             auditStore: auditStore,
-            captureLatencyMs: snapshot.latencyMs
+            captureLatencyMs: snapshot.latencyMs,
+            localVisionSystemPrompt: localSystemPrompt,
+            usedMemberVisualReferenceOnLocal: localSystemPrompt != nil
         )
         let sanitizedAnswer = Self.sanitizeCameraVisionAnswer(analyzed.answer, sendPhoto: approved.sendPhoto)
         return VisionResult(
@@ -926,19 +969,51 @@ public struct VisionRouter: Sendable {
             visionLatencyMs: analyzed.visionLatencyMs,
             snapshotJPEG: approved.sendPhoto ? snapshot.jpegData : nil,
             snapshotWidth: approved.sendPhoto ? snapshot.width : nil,
-            snapshotHeight: approved.sendPhoto ? snapshot.height : nil
+            snapshotHeight: approved.sendPhoto ? snapshot.height : nil,
+            usedMemberVisualReference: analyzed.usedMemberVisualReference
         )
+    }
+
+    /// Hard anti-misidentification guardrails appended to local vision prompts when opted-in member traits are provided.
+    public static let memberVisualRecognitionGuardrail = """
+    【家庭成员视觉参考与严格防误认规则】
+    1. 仅当画面中人物正面或清晰外貌/穿着特征与下方某位成员的多项描述高度吻合时，才可谨慎表述为「看起来可能是<称呼>」；
+    2. 遇到背影、遮挡、远距离、模糊、光线暗或特征存在歧义时，严禁猜测或硬认人名，必须明确说明「画面较模糊/仅见背影，无法确认具体是哪位家庭成员」；
+    3. 严禁捏造未出现在下方成员特征表中的人名。
+    """
+
+    /// Builds the local-only system prompt combining base vision safety rules, hard anti-misidentification guardrails,
+    /// and the sanitized opt-in member traits table. NEVER sent to cloud vision endpoints.
+    public static func buildCameraMemberRecognitionSystemPrompt(memberVisualTable: String) -> String {
+        let cleanTable = memberVisualTable.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTable.isEmpty else { return CompatibleBrain.defaultVisionSystemPrompt }
+        return """
+        \(CompatibleBrain.defaultVisionSystemPrompt)
+        \(memberVisualRecognitionGuardrail)
+        已授权参考的家庭成员文字特征（仅本地参考）：
+        \(cleanTable)
+        """
     }
 
     /// Frames camera snapshot prompts so the multimodal model knows the camera frame was already captured
     /// (and original photo will be attached automatically when `sendPhoto == true`) and never claims it cannot take/send photos.
-    public static func buildCameraVisionPrompt(question: String, sendPhoto: Bool) -> String {
+    public static func buildCameraVisionPrompt(
+        question: String,
+        sendPhoto: Bool,
+        memberVisualTable: String? = nil
+    ) -> String {
         let clean = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let core = clean.isEmpty ? "请描述画面中的关键情况。" : clean
+        let base: String
         if sendPhoto {
-            return "【系统将自动附带原图发送给用户（原图发送给用户）。请直接客观描述画面里的真实情况，严禁回复或在文本中出现「照片尚未发送」「图片尚未发送」「照片未发送」「照片还没发」「无法发图」「不能发送照片」「我无法拍照」「我无法发送图片」等任何矛盾或拒绝措辞】\(core)"
+            base = "【系统将自动附带原图发送给用户（原图发送给用户）。请直接客观描述画面里的真实情况，严禁回复或在文本中出现「照片尚未发送」「图片尚未发送」「照片未发送」「照片还没发」「无法发图」「不能发送照片」「我无法拍照」「我无法发送图片」等任何矛盾或拒绝措辞】\(core)"
+        } else {
+            base = "【以下是家庭摄像头刚拍摄的实时画面。请直接客观描述画面内容，切勿说无法拍照、无法发图、照片尚未发送或无法查看画面】\(core)"
         }
-        return "【以下是家庭摄像头刚拍摄的实时画面。请直接客观描述画面内容，切勿说无法拍照、无法发图、照片尚未发送或无法查看画面】\(core)"
+        guard let table = memberVisualTable?.trimmingCharacters(in: .whitespacesAndNewlines), !table.isEmpty else {
+            return base
+        }
+        return "\(base)\n\(memberVisualRecognitionGuardrail)\n已授权参考的家庭成员文字特征：\n\(table)"
     }
 
     private static let contradictoryPhotoClauses: [NSRegularExpression] = {

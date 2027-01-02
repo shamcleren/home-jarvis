@@ -71,8 +71,10 @@ public enum Tool: String, Codable, CaseIterable, Sendable {
     public var isFamilyScene: Bool { self == .familySceneRun }
     case assistantConfig
     public var isAssistantConfig: Bool { self == .assistantConfig }
-    case cameraLook, speakerAnnounce
+    case cameraLook, cameraPTZ, familyMember, speakerAnnounce
     public var isCameraLook: Bool { self == .cameraLook }
+    public var isCameraPTZ: Bool { self == .cameraPTZ }
+    public var isFamilyMember: Bool { self == .familyMember }
     public var isSpeakerAnnounce: Bool { self == .speakerAnnounce }
     case sendMacScreen, sendLibraryFile, generateImage, macCanvas
     public var isRichMediaDelivery: Bool {
@@ -110,7 +112,7 @@ public struct ToolCall: Codable, Equatable, Sendable {
     }
 
     var valid: Bool {
-        let maxTextLength = action == .macCanvas ? 1200 : (action == .assistantConfig ? 600 : 200)
+        let maxTextLength = action == .macCanvas ? 1200 : ((action == .assistantConfig || action == .cameraPTZ || action == .familyMember) ? 600 : 200)
         guard text.count <= maxTextLength, !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
         let maxScopeLength = action == .generateImage ? 120 : 40
         if let scope, scope.count > maxScopeLength || scope.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) { return false }
@@ -144,6 +146,20 @@ public struct ToolCall: Codable, Equatable, Sendable {
             return true
         case .cameraLook:
             return value == 0 || value == 1
+        case .cameraPTZ:
+            guard value == 0, !text.isEmpty,
+                  let payload = try? CameraPTZPayload.decode(from: text) else { return false }
+            if let scope {
+                return CameraPTZAction(rawValue: scope) == payload.action
+            }
+            return true
+        case .familyMember:
+            guard value == 0, !text.isEmpty,
+                  let payload = try? FamilyMemberPayload.decode(from: text) else { return false }
+            if let scope {
+                return FamilyMemberAction(rawValue: scope) == payload.action
+            }
+            return true
         case .speakerAnnounce:
             let msg = text.trimmingCharacters(in: .whitespacesAndNewlines)
             return value == 0 && !msg.isEmpty && msg.count <= SpeakerAnnouncementSettings.maxMessageLength
@@ -208,8 +224,8 @@ public struct Plan: Codable, Sendable {
         if steps.contains(where: { $0.action.isAssistantConfig }), steps.count > 1 {
             throw Problem.message("修改助手配置请一次说一条。")
         }
-        if steps.contains(where: { $0.action.isCameraLook || $0.action.isSpeakerAnnounce }), steps.count > 1 {
-            throw Problem.message("查看摄像头画面或音箱播报请单独说。")
+        if steps.contains(where: { $0.action.isCameraLook || $0.action.isCameraPTZ || $0.action.isFamilyMember || $0.action.isSpeakerAnnounce }), steps.count > 1 {
+            throw Problem.message("查看摄像头画面、云台控制、家庭成员档案管理或音箱播报请单独说。")
         }
         if steps.contains(where: { $0.action.isRichMediaDelivery }), steps.count > 1 {
             throw Problem.message("发送截屏、发文件或画画请单独说。")
@@ -452,7 +468,7 @@ public struct CloudBrain: Sendable {
         本机运维与文件检索：查 Mac mini 磁盘/内存/服务健康用 macSystemStatus（text=""，value=0）；打开常用观影或系统应用（如 Infuse、IINA、Safari、Chrome、音乐、电视、访达、系统设置）优先用 macOpenApp（text 填应用名，value=0）；搜索已添加的 NAS/影音/文档目录用 librarySearch（text 填关键词，value=0）；遇到关机、重启、睡眠、强制退出进程或删文件等高危要求时只能提案 macDangerousAction（text 填 shutdown/restart/sleep/force_quit/delete_file，value=0），严禁声称已执行。
         家庭日常与复合情景：设提醒/倒计时用 familyTimerAdd（value 填秒数，text 填提醒内容如关火/喝水），查提醒用 familyTimerList，取消提醒用 familyTimerCancel（text 填标签或空串取消全部）；采购清单/待办/备忘增删改查用 familyListAdd/familyListRead/familyListComplete/familyListRemove/familyListClearCompleted（text 填条目，scope 可选列表名）；家庭早安/家居简报用 familyBriefing；触发复合情景（如看电影、晚安）用 familySceneRun（text 填情景名）。
         助手配置管理：用户查询当前设置或修改人设、运行模式（local/hybrid/realtime）、确认严格度、语音音色、唤醒词、房间设备归属、家庭成员或情景配置时，单步调用 assistantConfig（value=0，text 填紧凑 JSON，如 {"action":"get_summary"}、{"action":"set_persona","style":"butler","user_title":"主人"}、{"action":"set_policy","dataPolicy":"local","confirmationMode":"strict","wakeWordEnabled":false}、{"action":"set_voice","voicePreset":"kokoro_zf_xiaoxiao"}）。切勿索要或输出任何 API Key。
-        家用摄像头与音箱播报：当用户要求查看家里某台摄像头实时画面时，单步调用 cameraLook（value=0，若明确要求拍图发到手机则 value=1，scope 填摄像头别名或空串，text 填用户具体问题）；当用户要求通过家里音箱/HomePod 播报或全屋广播一段语音时，单步调用 speakerAnnounce（value=0，scope 填目标音箱别名/全屋/空串，text 填播报内容，不超过 80 字）。否定或转述句严禁调用。
+        家用摄像头与音箱播报：当用户要求查看家里某台摄像头实时画面时，单步调用 cameraLook（value=0，若明确要求拍图发到手机则 value=1，scope 填摄像头别名或空串，text 填用户具体问题）；当用户询问摄像头云台能力/常看位置或要求切换常看位置、开启/停止全景或定点巡航、云台校准时，单步调用 cameraPTZ（value=0，scope 填 status/list_presets/goto_preset/start_cruise/stop_cruise/calibrate，text 填紧凑 JSON 如 {"action":"start_cruise","mode":"全景巡航"}）；当用户查询、新增/更新家庭成员档案（称呼/关系/习惯偏好/外貌文字特征/视觉识人开关）、切换当前成员或删除成员时，单步调用 familyMember（value=0，scope 填 list/upsert/switch_active/delete，text 填紧凑 JSON）；当用户要求通过家里音箱/HomePod 播报或全屋广播一段语音时，单步调用 speakerAnnounce（value=0，scope 填目标音箱别名/全屋/空串，text 填播报内容，不超过 80 字）。否定或转述句严禁调用写操作。
         富媒体下行发送与画图：当用户明确要求把 Mac 当前屏幕截屏发到手机时单步调用 sendMacScreen（value=0，text=""）；要求把白名单 NAS/文档目录中的文件发到手机时单步调用 sendLibraryFile（value=0，text 填文件名或相对路径）；要求 AI 画图生成图片时单步调用 generateImage（value=0，若要上 Mac 画板则 value=1，text 填画面描述，scope 可选 1024x1024/1024x1536/1536x1024 或 size=...;quality=low|medium|high|auto;model=...）；要求在 Mac 悬浮画板上画本地矢量图形/写大字提醒、投屏最近图片或关闭画板时单步调用 macCanvas（value=0，scope 填 draw/show_last/close，draw 时 text 填紧凑 CanvasSketch.Spec JSON）。否定或转述句严禁调用。
         家电只用家庭工具。每个设备单独一个 step，text 必须精确复制一个「」内的别名，去掉括号，禁止包括类别或合并多个名字。查询多个设备必须分别生成多个 homeStatus。控制用 homeOn、homeOff、homeBrightness（仅调光灯，1到100）、homeTemperature（仅空调，value=16到30整数摄氏度）、homeClimateMode（仅空调，value=0，scope=cool/heat/dry/fan_only/auto）、homePosition（仅窗帘，value=0到100百分比）、homeStop（仅窗帘停止，value=0）、homeFanSpeed（仅风扇，value=0到100百分比）、homeMediaPlayPause（仅媒体播放器，value=0，scope=play/pause）、homeMediaVolume（仅媒体播放器，value=0到100）。传感器（温度/湿度/PM2.5等）仅支持 homeStatus 只读查询，严禁下发控制动作。查询与控制分开。已有场景 homeScene 必须单独调用。组和组内左右键不要重复操作。问哪些灯亮着时查询已配置的灯和照明开关。只执行明确要求的范围，纠正口误后每个目标最多一次，否定的动作不要调用。缺少范围时先追问，未配置的设备提示到「米家」添加，禁止代换、桌面操作或声称已执行。
         通用窗口和导航用 macAction，text 只填以下一个英文操作名：\(MacAction.names)。操作指定应用时先 openApp；还原最小化用 restore，最大化用 maximize。切回上一个应用只用 previousApp。用户纠正窗口位置时只用 leftHalf 或 rightHalf，不重复打开应用。切换标签是 nextTab 或 previousTab，翻页用 pageDown 或 pageUp。读前台应用用 frontApp。不要用键盘输入模拟快捷键。
@@ -669,7 +685,8 @@ public struct CloudBrain: Sendable {
             "打开", "启动", "关闭", "关掉", "关上", "调到", "调亮", "调暗", "窗口", "全屏", "屏幕", "腾讯视频", "优酷", "爱奇艺", "哔哩哔哩", "b站", "播放历史", "观看历史", "历史记录", "点开", "点击", "重播", "搜一下", "搜索",
             "记住", "忘掉", "忘记", "记忆", "提醒", "倒计时", "闹钟", "清单", "待办", "备忘", "简报", "情景",
             "设置", "模式", "人设", "音色", "唤醒词", "tailscale", "远程", "关机", "重启", "睡眠", "删除", "文件", "磁盘", "内存",
-            "摄像头", "摄像机", "监控", "播报", "广播", "喊话", "喊一声", "音箱", "音响", "homepod",
+            "摄像头", "摄像机", "监控", "云台", "巡航", "常看位置", "常看点位", "校准", "播报", "广播", "喊话", "喊一声", "音箱", "音响", "homepod",
+            "家庭成员", "成员档案", "切换身份", "外貌特征", "视觉识人",
             "画一张", "画一幅", "画一只", "画一个", "画个", "帮我画", "给我画", "截屏", "截图", "发我", "发给我", "发手机", "发到手机",
             "画板", "悬浮画板", "小星星", "爱心", "笑脸", "写大字", "投到", "投屏"
         ]

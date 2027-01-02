@@ -75,6 +75,12 @@ public enum CameraLookDecision: Equatable, Sendable {
     case deny(message: String)
 }
 
+/// Outcome of the unified pre-execution safety and permission check for Home Assistant camera PTZ control.
+public enum CameraPTZDecision: Equatable, Sendable {
+    case allow(CameraResolvedPTZ)
+    case deny(message: String)
+}
+
 /// Outcome of the unified pre-execution safety and permission check for HA `media_player` TTS announcements.
 public enum SpeakerAnnounceDecision: Equatable, Sendable {
     case allow(risk: ExecutionRiskLevel, resolved: SpeakerResolvedAnnouncement)
@@ -845,13 +851,37 @@ public enum ExecutionPolicy {
             }
         }
 
-        // 5b. Camera look & speaker announce (generic evaluate guardrail; dedicated `evaluateCameraLook` /
-        //     `evaluateSpeakerAnnounce` issue the compile-time approval tokens).
+        // 5b. Camera look, camera PTZ, family member profile & speaker announce (generic evaluate guardrail;
+        //     dedicated `evaluateCameraLook` / `evaluateCameraPTZ` / `evaluateFamilyMember` / `evaluateSpeakerAnnounce`
+        //     issue the compile-time approval tokens).
         if steps.allSatisfy({ $0.action.isCameraLook }) {
             guard steps.count == 1 else {
                 return .deny(message: "查看摄像头画面请一次说一台。")
             }
             return .allow(risk: .readOnly, resolvedHome: [])
+        }
+        if steps.allSatisfy({ $0.action.isCameraPTZ }) {
+            guard steps.count == 1, let only = steps.first,
+                  let payload = try? CameraPTZPayload.decode(from: only.text) else {
+                return .deny(message: "控制摄像头云台请一次说清楚一项操作。")
+            }
+            if payload.action.isWrite && memberRole.isRestricted {
+                return .deny(message: FamilyRole.restrictedActionPrompt)
+            }
+            return .allow(risk: payload.action.isReadOnly ? .readOnly : .standardWrite, resolvedHome: [])
+        }
+        if steps.allSatisfy({ $0.action.isFamilyMember }) {
+            guard steps.count == 1, let only = steps.first,
+                  let payload = try? FamilyMemberPayload.decode(from: only.text) else {
+                return .deny(message: "管理家庭成员档案请一次说清楚一项。")
+            }
+            if payload.action.isReadOnly {
+                return .allow(risk: .readOnly, resolvedHome: [])
+            }
+            if memberRole.isRestricted {
+                return .deny(message: FamilyRole.restrictedActionPrompt)
+            }
+            return .allow(risk: .lowRisk, resolvedHome: [])
         }
         if steps.allSatisfy({ $0.action.isSpeakerAnnounce }) {
             if memberRole.isRestricted {
@@ -1108,6 +1138,360 @@ public enum ExecutionPolicy {
             rawUtterance: utterance.trimmingCharacters(in: .whitespacesAndNewlines),
             sendPhoto: sendPhoto
         ))
+    }
+
+    // MARK: - Camera PTZ Guardrails (`camera_ptz`)
+
+    private static let cameraPTZSuppressionMarkers = [
+        "别转", "不要转", "不用转", "先别转", "千万别转",
+        "别动", "不要动", "不用动", "先别动",
+        "别巡航", "不要巡航", "不用巡航", "先别巡航",
+        "别校准", "不要校准", "不用校准", "先别校准",
+        "别切", "不要切", "先别切", "别换", "不要换",
+        "别旋转", "不要旋转", "先别旋转",
+        "算了", "取消", "他说", "她说", "刚才说", "刚说", "转述", "引用",
+        "如果", "假如", "要是", "万一", "假设", "「", "」", "“", "”", "\""
+    ]
+
+    private static let cameraPTZPureQuestionMarkers = [
+        "能转吗", "能转动吗", "能旋转吗", "可以转吗", "可以转动吗", "可以旋转吗",
+        "360度", "360°", "能不能转", "会不会转", "会转吗", "支持转动", "支持旋转",
+        "支持云台", "有云台吗", "能左右转", "能上下转", "能抬头", "能低头",
+        "怎么转", "如何转", "能巡航吗", "可以巡航吗", "支持巡航吗",
+        "有哪些常看", "有什么常看", "常看位置有哪些", "常看点位有哪些", "有几个常看"
+    ]
+
+    private static let cameraPTZExplicitCommandVerbs = [
+        "帮我开", "帮我关", "帮我停", "帮我切", "帮我转到", "帮我校准",
+        "给我开", "给我切", "给我转到", "请开启", "请打开", "请停止", "请切换", "请校准",
+        "开启巡航", "打开巡航", "开始巡航", "开启全景巡航", "打开全景巡航", "开始全景巡航",
+        "开启定点巡航", "打开定点巡航", "开始定点巡航", "停止巡航", "关闭巡航", "结束巡航",
+        "切到", "切换到", "转到", "转向", "看点位", "去点位", "复位校准", "云台校准"
+    ]
+
+    private static let cameraPTZCalibrateExplicitMarkers = [
+        "云台校准", "复位校准", "校准"
+    ]
+
+    public static func isCameraPTZWriteSuppressedByUtterance(_ raw: String) -> Bool {
+        let compact = raw.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return false }
+        if parseConfirmationIntent(raw) == .cancel {
+            return true
+        }
+        return cameraPTZSuppressionMarkers.contains(where: compact.contains)
+    }
+
+    public static func isPureCameraPTZQuestionUtterance(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = SpokenChineseNormalizer.normalize(trimmed)
+        let compactRaw = trimmed.lowercased().filter { !$0.isWhitespace }
+        let compactNorm = normalized.lowercased().filter { !$0.isWhitespace }
+
+        for candidate in [compactRaw, compactNorm] {
+            if cameraPTZExplicitCommandVerbs.contains(where: candidate.contains) {
+                return false
+            }
+        }
+        for candidate in [compactRaw, compactNorm] {
+            if cameraPTZPureQuestionMarkers.contains(where: candidate.contains) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Evaluates a Home Assistant camera PTZ request and issues an internal `CameraResolvedPTZ` approval token.
+    /// Enforces:
+    /// 1. Restricted role block (`child`/`guest` strictly denied all PTZ writes -> 0 HA writes).
+    /// 2. Negation / conditional / quote suppression -> 0 HA writes.
+    /// 3. Pure capability/question utterances -> auto-downgrade to read-only `.status` (0 HA writes).
+    /// 4. High-disturbance `calibrate` requires explicit "校准 / 云台校准 / 复位校准" in user's utterance.
+    public static func evaluateCameraPTZ(
+        cameraQuery: String,
+        action: CameraPTZAction,
+        preset: String? = nil,
+        mode: String? = nil,
+        utterance: String,
+        bindings: [CameraBinding],
+        memberRole: FamilyRole = .owner
+    ) -> CameraPTZDecision {
+        let cleanUtterance = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Restricted roles (`child`/`guest`) strictly denied all PTZ write operations.
+        if memberRole.isRestricted && action.isWrite {
+            return .deny(message: FamilyRole.restrictedActionPrompt)
+        }
+
+        // 2. Negation / conditional / quoted utterances -> 0 writes!
+        if action.isWrite && isCameraPTZWriteSuppressedByUtterance(cleanUtterance) {
+            return .deny(message: "好的，这次先不动摄像头云台。")
+        }
+
+        // 3. Resolve camera binding strictly against configured bindings.
+        guard !bindings.isEmpty else {
+            return .deny(message: "还没有配置家用摄像头，可以在 Mac 高级设置里添加摄像头。")
+        }
+        guard let matched = CameraSettings.findBinding(cameraQuery, in: bindings) else {
+            let names = bindings.map(\.alias).joined(separator: "、")
+            let raw = cameraQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if raw.isEmpty {
+                return .deny(message: "家里有多台摄像头（\(names)），请告诉我要操作哪一台。")
+            }
+            return .deny(message: "家里没找到「\(raw)」这台摄像头，目前可用的有：\(names)。")
+        }
+
+        // Restricted role read-only check respects privacy zones.
+        if memberRole.isRestricted && matched.privacyZone {
+            return .deny(message: FamilyRole.restrictedActionPrompt)
+        }
+
+        // 4. Pure capability / ability question (e.g. "摄像头能转吗？", "可以360度旋转吗？") -> auto-downgrade to read-only status!
+        let isPureQuestion = isPureCameraPTZQuestionUtterance(cleanUtterance)
+        if action.isWrite && isPureQuestion {
+            return .allow(CameraResolvedPTZ(
+                binding: matched,
+                action: .status,
+                preset: nil,
+                mode: nil,
+                rawUtterance: cleanUtterance,
+                downgradedFromQuestion: true
+            ))
+        }
+
+        // 5. High-disturbance `calibrate` requires explicit user utterance containing "校准 / 云台校准 / 复位校准".
+        if action == .calibrate {
+            let compact = cleanUtterance.filter { !$0.isWhitespace }
+            guard cameraPTZCalibrateExplicitMarkers.contains(where: compact.contains) else {
+                return .deny(message: "云台校准会让摄像头完整转动复位，仅在您明确说出「校准 / 云台校准 / 复位校准」时才会执行。")
+            }
+        }
+
+        // 6. `goto_preset` requires a non-empty preset query (live existence is verified in HomeHub against fav_area).
+        let cleanPreset = preset?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if action == .gotoPreset, (cleanPreset?.isEmpty ?? true) {
+            return .deny(message: "请告诉我要切换到哪个常看位置（名称或编号）。")
+        }
+
+        let cleanMode = mode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .allow(CameraResolvedPTZ(
+            binding: matched,
+            action: action,
+            preset: (cleanPreset?.isEmpty == false) ? cleanPreset : nil,
+            mode: (cleanMode?.isEmpty == false) ? cleanMode : nil,
+            rawUtterance: cleanUtterance,
+            downgradedFromQuestion: isPureQuestion
+        ))
+    }
+
+    // MARK: - Family Member Profile Guardrails (`family_member`)
+
+    private static let familyMemberWriteSuppressionMarkers = [
+        "别改", "不要改", "不用改", "先别改", "别删", "不要删", "不用删", "先别删",
+        "别切", "不要切", "不用切", "先别切", "别换", "不要换", "别加", "不要加",
+        "别保存", "不要保存", "别记", "不要记", "先别记",
+        "算了", "取消", "他说", "她说", "刚才说", "刚说", "转述", "引用",
+        "如果", "假如", "要是", "万一", "假设", "「", "」", "“", "”", "\""
+    ]
+
+    private static let familyMemberPureQueryMarkers = [
+        "家里有几个人", "有几位家庭成员", "有哪些家庭成员", "家庭成员有哪些",
+        "登记了哪些", "成员列表", "谁的档案", "当前是谁", "现在是谁的身份",
+        "我是什么角色", "查看家庭成员", "看看家庭成员"
+    ]
+
+    private static let familyMemberExplicitWriteMarkers = [
+        "添加", "新增", "新建", "录入", "登记", "改成", "改为", "设为", "修改", "更新",
+        "删除", "移除", "删掉", "切换成", "切换到", "切换为", "换回", "我是"
+    ]
+
+    public static func isFamilyMemberWriteSuppressedByUtterance(_ raw: String) -> Bool {
+        let compact = raw.filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return false }
+        if parseConfirmationIntent(raw) == .cancel {
+            return true
+        }
+        return familyMemberWriteSuppressionMarkers.contains(where: compact.contains)
+    }
+
+    public static func isPureFamilyMemberQueryUtterance(_ raw: String) -> Bool {
+        let compact = raw.trimmingCharacters(in: .whitespacesAndNewlines).filter { !$0.isWhitespace }
+        guard !compact.isEmpty else { return false }
+        if familyMemberExplicitWriteMarkers.contains(where: compact.contains) {
+            return false
+        }
+        return familyMemberPureQueryMarkers.contains(where: compact.contains)
+    }
+
+    /// Evaluates a conversational family member profile operation (`list` / `upsert` / `switch_active` / `delete`).
+    /// Enforces strict anti-privilege-escalation guardrails:
+    /// - Negation/conditional utterances -> 0 writes.
+    /// - Pure query questions -> auto-downgrade to read-only `.list`.
+    /// - Restricted roles (`child` / `guest`):
+    ///   - Strictly forbidden from escalating self or others to `owner` / `member`.
+    ///   - Strictly forbidden from switching active identity back to `owner` / `member` by voice.
+    ///   - Strictly forbidden from modifying/deleting other members or enabling visual recognition.
+    /// - Non-owner adults (`member`) cannot escalate anyone to `owner` or delete an `owner`.
+    /// - Deleting the last remaining `owner` is strictly forbidden.
+    public static func evaluateFamilyMember(
+        payload: FamilyMemberPayload,
+        utterance: String,
+        activeRole: FamilyRole,
+        activeMember: FamilyMember?,
+        allMembers: [FamilyMember]
+    ) -> FamilyMemberDecision {
+        let cleanUtterance = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Read-only list is always safe (output itself is sanitized in Controller).
+        if payload.action == .list {
+            return .allow(FamilyMemberResolvedAction(
+                action: .list,
+                payload: payload,
+                rawUtterance: cleanUtterance
+            ))
+        }
+
+        // 2. Negation / conditional / quote suppression -> 0 writes!
+        if isFamilyMemberWriteSuppressedByUtterance(cleanUtterance) {
+            return .deny(message: "好的，这次先不修改家庭成员档案。")
+        }
+
+        // 3. Pure query questions (e.g. "家里有几个人？") -> downgrade to read-only `.list`!
+        if isPureFamilyMemberQueryUtterance(cleanUtterance) {
+            return .allow(FamilyMemberResolvedAction(
+                action: .list,
+                payload: FamilyMemberPayload(action: .list),
+                rawUtterance: cleanUtterance,
+                downgradedFromQuestion: true
+            ))
+        }
+
+        let targetQuery = payload.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let matchedTarget: FamilyMember? = {
+            guard !targetQuery.isEmpty else { return nil }
+            if let exact = allMembers.first(where: { $0.name.caseInsensitiveCompare(targetQuery) == .orderedSame }) {
+                return exact
+            }
+            return allMembers.first(where: { $0.matchesNameOrAlias(targetQuery) })
+        }()
+        let requestedRole = AssistantConfigPayload.parseFamilyRole(payload.role)
+
+        switch payload.action {
+        case .list:
+            return .allow(FamilyMemberResolvedAction(action: .list, payload: payload, rawUtterance: cleanUtterance))
+
+        case .switchActive:
+            guard !targetQuery.isEmpty else {
+                return .deny(message: "请告诉我要切换到哪位家庭成员的身份。")
+            }
+            // Restricted role (`child` / `guest`): strictly forbid switching back to `owner` or `member` by voice!
+            if activeRole.isRestricted {
+                if let matchedTarget {
+                    if !matchedTarget.role.isRestricted {
+                        return .deny(message: "当前为\(activeRole.shortLabel)身份，不能通过口令切回「\(matchedTarget.name)」（\(matchedTarget.role.shortLabel)），请由家长主人在 Mac 控制台或主人身份下切换。")
+                    }
+                } else {
+                    // Even if target name looks like owner/parent ("爸爸"/"妈妈"/"主人"/"家长") or unknown, fail closed!
+                    return .deny(message: "当前为\(activeRole.shortLabel)身份，不能通过口令切换至主人或未登记身份，请由家长主人在 Mac 控制台或主人身份下切换。")
+                }
+            }
+            guard let target = matchedTarget else {
+                let names = allMembers.map(\.name).joined(separator: "、")
+                if names.isEmpty {
+                    return .deny(message: "目前还没有登记家庭成员档案。")
+                }
+                return .deny(message: "家庭成员档案里没找到「\(targetQuery)」，目前已登记的有：\(names)。")
+            }
+            // Non-owner adult (`member`) also cannot voice-escalate to `owner`.
+            if activeRole == .member && target.role == .owner {
+                return .deny(message: "当前为普通成员身份，不能直接通过口令切换到家长主人身份，请在 Mac 控制台或主人设备上切换。")
+            }
+            return .allow(FamilyMemberResolvedAction(
+                action: .switchActive,
+                payload: payload,
+                targetMember: target,
+                resolvedRole: target.role,
+                rawUtterance: cleanUtterance
+            ))
+
+        case .delete:
+            if activeRole.isRestricted {
+                return .deny(message: "当前为\(activeRole.shortLabel)身份，不能删除家庭成员档案，请由家长主人操作。")
+            }
+            guard !targetQuery.isEmpty else {
+                return .deny(message: "请告诉我要移除哪位家庭成员。")
+            }
+            guard let target = matchedTarget else {
+                return .deny(message: "家庭成员档案里没找到「\(targetQuery)」。")
+            }
+            if activeRole != .owner && target.role == .owner {
+                return .deny(message: "只有家长主人可以管理主人档案。")
+            }
+            if target.role == .owner {
+                let ownerCount = allMembers.filter { $0.role == .owner }.count
+                if ownerCount <= 1 {
+                    return .deny(message: "至少需要保留一位家长主人，不能删除最后一位主人档案。")
+                }
+            }
+            return .allow(FamilyMemberResolvedAction(
+                action: .delete,
+                payload: payload,
+                targetMember: target,
+                resolvedRole: target.role,
+                rawUtterance: cleanUtterance
+            ))
+
+        case .upsert:
+            // Strict anti-privilege-escalation for `child` / `guest`:
+            if activeRole.isRestricted {
+                if let requestedRole, !requestedRole.isRestricted {
+                    return .deny(message: "当前为\(activeRole.shortLabel)身份，不能将自己或他人提权为\(requestedRole.label)，请由家长主人在 Mac 控制台操作。")
+                }
+                if payload.visualRecognitionOptIn == true || !(payload.visualTraits?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                    return .deny(message: "当前为\(activeRole.shortLabel)身份，不能开启视觉识人或修改外貌特征，请由家长主人操作。")
+                }
+                // Restricted member cannot create or edit someone else's profile!
+                let isTargetingSelf: Bool = {
+                    guard let activeMember else { return false }
+                    if targetQuery.isEmpty { return true }
+                    if let matchedTarget { return matchedTarget.id == activeMember.id }
+                    return activeMember.matchesNameOrAlias(targetQuery)
+                }()
+                guard isTargetingSelf, let selfProfile = activeMember else {
+                    return .deny(message: "当前为\(activeRole.shortLabel)身份，不能新增或修改其他家庭成员的档案。")
+                }
+                return .allow(FamilyMemberResolvedAction(
+                    action: .upsert,
+                    payload: payload,
+                    targetMember: selfProfile,
+                    resolvedRole: selfProfile.role,
+                    rawUtterance: cleanUtterance
+                ))
+            }
+
+            // Non-owner adult (`member`) cannot escalate self or others to `.owner`, nor modify an `.owner` role.
+            if activeRole == .member {
+                if requestedRole == .owner {
+                    return .deny(message: "只有家长主人可以设置或提权为家长主人身份。")
+                }
+                if let matchedTarget, matchedTarget.role == .owner, requestedRole != nil && requestedRole != .owner {
+                    return .deny(message: "只有家长主人可以修改主人的角色权限。")
+                }
+            }
+
+            let effectiveTarget = matchedTarget ?? (targetQuery.isEmpty ? activeMember : nil)
+            if effectiveTarget == nil && targetQuery.isEmpty {
+                return .deny(message: "请告诉我要新增或更新哪位家庭成员的档案。")
+            }
+            return .allow(FamilyMemberResolvedAction(
+                action: .upsert,
+                payload: payload,
+                targetMember: effectiveTarget,
+                resolvedRole: requestedRole,
+                rawUtterance: cleanUtterance
+            ))
+        }
     }
 
     private static let broadcastSpeakerPhrases: Set<String> = [

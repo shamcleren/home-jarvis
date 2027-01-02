@@ -109,6 +109,16 @@ public struct CameraGatewayEndpoint: Equatable, Sendable {
         return trimmed.range(of: #"^(switch|binary_sensor|input_boolean)\.[a-z0-9_]{1,128}$"#, options: .regularExpression) != nil
     }
 
+    public static func isValidPTZEntityID(_ raw: String, allowedDomains: Set<String> = ["text", "number", "switch", "select", "button"]) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(where: \.isNewline),
+              trimmed.range(of: #"^[a-z_]+\.[a-z0-9_]{1,128}$"#, options: .regularExpression) != nil,
+              let domain = trimmed.split(separator: ".", maxSplits: 1).first else {
+            return false
+        }
+        return allowedDomains.contains(String(domain))
+    }
+
     private static func isTraversalSegment(_ segment: Substring) -> Bool {
         segment == "." || segment == ".."
             || segment == "%2e" || segment == "%2e%2e"
@@ -144,6 +154,19 @@ public struct CameraBinding: Codable, Identifiable, Equatable, Sendable {
     /// - `true` (default, e.g. Xiaomi Camera 4 `switch.*_on_p_2_1`): `"off"` means camera is sleeping/masked -> refuse snapshot.
     /// - `false` (dedicated privacy-mask switch): `"on"` means privacy mask is enabled -> refuse snapshot.
     public var privacySwitchMeansCameraOn: Bool
+    /// Optional explicit HA PTZ entities (auto-discovered from `privacySwitchEntityID` / `haCameraEntityID` prefix when omitted).
+    public var ptzFavAreaEntityID: String?
+    public var ptzActiveFavAreaEntityID: String?
+    public var ptzCruiseSwitchEntityID: String?
+    public var ptzCruiseModeEntityID: String?
+    public var ptzCalibrateButtonEntityID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, alias, streamName, room, privacyZone, allowRestrictedLook, canLook
+        case haCameraEntityID, privacySwitchEntityID, privacySwitchMeansCameraOn
+        case ptzFavAreaEntityID, ptzActiveFavAreaEntityID, ptzCruiseSwitchEntityID
+        case ptzCruiseModeEntityID, ptzCalibrateButtonEntityID
+    }
 
     public init(
         id: String = UUID().uuidString,
@@ -155,7 +178,12 @@ public struct CameraBinding: Codable, Identifiable, Equatable, Sendable {
         canLook: Bool = true,
         haCameraEntityID: String? = nil,
         privacySwitchEntityID: String? = nil,
-        privacySwitchMeansCameraOn: Bool = true
+        privacySwitchMeansCameraOn: Bool = true,
+        ptzFavAreaEntityID: String? = nil,
+        ptzActiveFavAreaEntityID: String? = nil,
+        ptzCruiseSwitchEntityID: String? = nil,
+        ptzCruiseModeEntityID: String? = nil,
+        ptzCalibrateButtonEntityID: String? = nil
     ) {
         self.id = id
         self.alias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -169,6 +197,38 @@ public struct CameraBinding: Codable, Identifiable, Equatable, Sendable {
         let cleanPriv = privacySwitchEntityID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.privacySwitchEntityID = (cleanPriv?.isEmpty == false) ? cleanPriv : nil
         self.privacySwitchMeansCameraOn = privacySwitchMeansCameraOn
+        func cleanOpt(_ raw: String?) -> String? {
+            let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (t?.isEmpty == false) ? t : nil
+        }
+        self.ptzFavAreaEntityID = cleanOpt(ptzFavAreaEntityID)
+        self.ptzActiveFavAreaEntityID = cleanOpt(ptzActiveFavAreaEntityID)
+        self.ptzCruiseSwitchEntityID = cleanOpt(ptzCruiseSwitchEntityID)
+        self.ptzCruiseModeEntityID = cleanOpt(ptzCruiseModeEntityID)
+        self.ptzCalibrateButtonEntityID = cleanOpt(ptzCalibrateButtonEntityID)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        alias = try c.decode(String.self, forKey: .alias).trimmingCharacters(in: .whitespacesAndNewlines)
+        streamName = (try c.decodeIfPresent(String.self, forKey: .streamName) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        room = (try c.decodeIfPresent(String.self, forKey: .room) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        privacyZone = try c.decodeIfPresent(Bool.self, forKey: .privacyZone) ?? false
+        allowRestrictedLook = try c.decodeIfPresent(Bool.self, forKey: .allowRestrictedLook) ?? false
+        canLook = try c.decodeIfPresent(Bool.self, forKey: .canLook) ?? true
+        func cleanOpt(_ raw: String?) -> String? {
+            let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (t?.isEmpty == false) ? t : nil
+        }
+        haCameraEntityID = cleanOpt(try c.decodeIfPresent(String.self, forKey: .haCameraEntityID))
+        privacySwitchEntityID = cleanOpt(try c.decodeIfPresent(String.self, forKey: .privacySwitchEntityID))
+        privacySwitchMeansCameraOn = try c.decodeIfPresent(Bool.self, forKey: .privacySwitchMeansCameraOn) ?? true
+        ptzFavAreaEntityID = cleanOpt(try c.decodeIfPresent(String.self, forKey: .ptzFavAreaEntityID))
+        ptzActiveFavAreaEntityID = cleanOpt(try c.decodeIfPresent(String.self, forKey: .ptzActiveFavAreaEntityID))
+        ptzCruiseSwitchEntityID = cleanOpt(try c.decodeIfPresent(String.self, forKey: .ptzCruiseSwitchEntityID))
+        ptzCruiseModeEntityID = cleanOpt(try c.decodeIfPresent(String.self, forKey: .ptzCruiseModeEntityID))
+        ptzCalibrateButtonEntityID = cleanOpt(try c.decodeIfPresent(String.self, forKey: .ptzCalibrateButtonEntityID))
     }
 
     public var isValid: Bool {
@@ -189,6 +249,21 @@ public struct CameraBinding: Codable, Identifiable, Equatable, Sendable {
         }
         guard hasStream || hasHA else { return false }
         if let priv = privacySwitchEntityID, !CameraGatewayEndpoint.isValidPrivacySwitchEntityID(priv) {
+            return false
+        }
+        if let fav = ptzFavAreaEntityID, !CameraGatewayEndpoint.isValidPTZEntityID(fav, allowedDomains: ["text"]) {
+            return false
+        }
+        if let active = ptzActiveFavAreaEntityID, !CameraGatewayEndpoint.isValidPTZEntityID(active, allowedDomains: ["number"]) {
+            return false
+        }
+        if let cruise = ptzCruiseSwitchEntityID, !CameraGatewayEndpoint.isValidPTZEntityID(cruise, allowedDomains: ["switch"]) {
+            return false
+        }
+        if let mode = ptzCruiseModeEntityID, !CameraGatewayEndpoint.isValidPTZEntityID(mode, allowedDomains: ["select"]) {
+            return false
+        }
+        if let cal = ptzCalibrateButtonEntityID, !CameraGatewayEndpoint.isValidPTZEntityID(cal, allowedDomains: ["button"]) {
             return false
         }
         return true
@@ -416,6 +491,593 @@ public struct CameraResolvedLook: Equatable, Sendable {
         self.question = question
         self.rawUtterance = rawUtterance
         self.sendPhoto = sendPhoto
+    }
+}
+
+// MARK: - Generic Home Assistant Camera PTZ Protocol (Zero Hardcoded Device IDs)
+
+/// Sanitized Home Assistant `/api/states` snapshot entry used for generic PTZ capability discovery & readback.
+public struct HAEntityStateSnapshot: Equatable, Sendable {
+    public let entityID: String
+    public let state: String
+    public let options: [String]
+    public let minValue: Double?
+    public let maxValue: Double?
+    public let friendlyName: String?
+
+    public init(
+        entityID: String,
+        state: String,
+        options: [String] = [],
+        minValue: Double? = nil,
+        maxValue: Double? = nil,
+        friendlyName: String? = nil
+    ) {
+        self.entityID = entityID.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.state = state.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.options = options
+        self.minValue = minValue
+        self.maxValue = maxValue
+        self.friendlyName = friendlyName
+    }
+}
+
+extension HAEntityStateSnapshot: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case entity_id
+        case state
+        case attributes
+    }
+
+    private struct Attributes: Decodable {
+        let options: [String]?
+        let min: Double?
+        let max: Double?
+        let friendly_name: String?
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .entity_id)
+        let st = try c.decode(String.self, forKey: .state)
+        let attrs = try c.decodeIfPresent(Attributes.self, forKey: .attributes)
+        self.init(
+            entityID: id,
+            state: st,
+            options: attrs?.options ?? [],
+            minValue: attrs?.min,
+            maxValue: attrs?.max,
+            friendlyName: attrs?.friendly_name
+        )
+    }
+}
+
+/// Discovered or explicitly configured HA PTZ entities for a bound camera.
+public struct CameraPTZCapabilities: Equatable, Sendable {
+    public let devicePrefix: String?
+    public let favAreaEntityID: String?
+    public let activeFavAreaEntityID: String?
+    public let cruiseSwitchEntityID: String?
+    public let cruiseModeEntityID: String?
+    public let calibrateButtonEntityID: String?
+
+    public init(
+        devicePrefix: String? = nil,
+        favAreaEntityID: String? = nil,
+        activeFavAreaEntityID: String? = nil,
+        cruiseSwitchEntityID: String? = nil,
+        cruiseModeEntityID: String? = nil,
+        calibrateButtonEntityID: String? = nil
+    ) {
+        self.devicePrefix = devicePrefix
+        self.favAreaEntityID = favAreaEntityID
+        self.activeFavAreaEntityID = activeFavAreaEntityID
+        self.cruiseSwitchEntityID = cruiseSwitchEntityID
+        self.cruiseModeEntityID = cruiseModeEntityID
+        self.calibrateButtonEntityID = calibrateButtonEntityID
+    }
+
+    public var hasAnyCapability: Bool {
+        favAreaEntityID != nil
+            || activeFavAreaEntityID != nil
+            || cruiseSwitchEntityID != nil
+            || cruiseModeEntityID != nil
+            || calibrateButtonEntityID != nil
+    }
+}
+
+public enum CameraPTZAction: String, CaseIterable, Codable, Sendable {
+    case status
+    case listPresets = "list_presets"
+    case gotoPreset = "goto_preset"
+    case startCruise = "start_cruise"
+    case stopCruise = "stop_cruise"
+    case calibrate
+
+    public var isReadOnly: Bool {
+        self == .status || self == .listPresets
+    }
+
+    public var isWrite: Bool {
+        !isReadOnly
+    }
+
+    public var label: String {
+        switch self {
+        case .status: "查询云台状态"
+        case .listPresets: "查询常看位置"
+        case .gotoPreset: "切换常看位置"
+        case .startCruise: "开启云台巡航"
+        case .stopCruise: "停止云台巡航"
+        case .calibrate: "云台校准"
+        }
+    }
+}
+
+public struct CameraPTZPreset: Equatable, Sendable {
+    public let id: Int
+    public let name: String
+
+    public init(id: Int, name: String) {
+        self.id = id
+        self.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public var displayLabel: String {
+        name.isEmpty ? "\(id)号位置" : "\(id)号\(name)"
+    }
+}
+
+public struct CameraPTZPayload: Codable, Equatable, Sendable {
+    public let camera: String?
+    public let action: CameraPTZAction
+    public let preset: String?
+    public let mode: String?
+
+    public init(
+        camera: String? = nil,
+        action: CameraPTZAction,
+        preset: String? = nil,
+        mode: String? = nil
+    ) {
+        let cleanCam = camera?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.camera = (cleanCam?.isEmpty == false) ? cleanCam : nil
+        self.action = action
+        let cleanPreset = preset?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.preset = (cleanPreset?.isEmpty == false) ? cleanPreset : nil
+        let cleanMode = mode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.mode = (cleanMode?.isEmpty == false) ? cleanMode : nil
+    }
+
+    public func encodedText() throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(self)
+        guard let text = String(data: data, encoding: .utf8), text.count <= 600 else {
+            throw Problem.message("云台控制参数过长，请重试。")
+        }
+        return text
+    }
+
+    public static func decode(from text: String) throws -> CameraPTZPayload {
+        guard let data = text.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(CameraPTZPayload.self, from: data) else {
+            throw Problem.message("没太听明白要怎么控制摄像头云台，麻烦再说一遍。")
+        }
+        return decoded
+    }
+}
+
+/// Compile-time approval token for Home Assistant camera PTZ actions (`camera_ptz`).
+/// Initializer is strictly `internal` so external modules cannot control camera PTZ without `ExecutionPolicy`.
+public struct CameraResolvedPTZ: Equatable, Sendable {
+    public let binding: CameraBinding
+    public let action: CameraPTZAction
+    public let preset: String?
+    public let mode: String?
+    public let rawUtterance: String
+    public let downgradedFromQuestion: Bool
+
+    init(
+        binding: CameraBinding,
+        action: CameraPTZAction,
+        preset: String? = nil,
+        mode: String? = nil,
+        rawUtterance: String = "",
+        downgradedFromQuestion: Bool = false
+    ) {
+        self.binding = binding
+        self.action = action
+        self.preset = preset
+        self.mode = mode
+        self.rawUtterance = rawUtterance
+        self.downgradedFromQuestion = downgradedFromQuestion
+    }
+}
+
+public struct CameraPTZResult: Equatable, Sendable {
+    public let verified: Bool
+    public let denied: Bool
+    public let action: CameraPTZAction
+    public let cameraAlias: String
+    public let spokenReply: String
+    public let detail: String
+    public let presets: [CameraPTZPreset]
+    public let activePresetID: Int?
+    public let cruiseEnabled: Bool?
+    public let cruiseMode: String?
+    public let availableCruiseModes: [String]
+    public let capabilities: CameraPTZCapabilities
+
+    public init(
+        verified: Bool,
+        denied: Bool = false,
+        action: CameraPTZAction,
+        cameraAlias: String,
+        spokenReply: String,
+        detail: String,
+        presets: [CameraPTZPreset] = [],
+        activePresetID: Int? = nil,
+        cruiseEnabled: Bool? = nil,
+        cruiseMode: String? = nil,
+        availableCruiseModes: [String] = [],
+        capabilities: CameraPTZCapabilities = CameraPTZCapabilities()
+    ) {
+        self.verified = verified
+        self.denied = denied
+        self.action = action
+        self.cameraAlias = cameraAlias
+        self.spokenReply = spokenReply
+        self.detail = detail
+        self.presets = presets
+        self.activePresetID = activePresetID
+        self.cruiseEnabled = cruiseEnabled
+        self.cruiseMode = cruiseMode
+        self.availableCruiseModes = availableCruiseModes
+        self.capabilities = capabilities
+    }
+}
+
+/// Generic, vendor-agnostic Home Assistant PTZ capability discovery and preset parser.
+/// Derives `<prefix>` dynamically from `CameraBinding.privacySwitchEntityID` (or `haCameraEntityID`)
+/// and matches HA `/api/states` snapshots with zero hardcoded device IDs.
+public enum CameraPTZDiscovery {
+    public static let emptyPresetsGuidance = "尚未设置常看位置，可在米家 App 添加常用角度，或让我直接开启全景巡航。"
+
+    private static let privacySuffixRegexes: [NSRegularExpression] = {
+        let patterns = [
+            #"_on_p_\d+_\d+$"#,
+            #"_power_p_\d+_\d+$"#,
+            #"_privacy_p_\d+_\d+$"#,
+            #"_privacy_switch$"#,
+            #"_privacy_mask$"#,
+            #"_privacy$"#,
+            #"_power$"#,
+            #"_on$"#
+        ]
+        return patterns.compactMap { try? NSRegularExpression(pattern: $0) }
+    }()
+
+    private static let cameraSuffixRegexes: [NSRegularExpression] = {
+        let patterns = [
+            #"_camera_control$"#,
+            #"_main_stream$"#,
+            #"_sub_stream$"#,
+            #"_main$"#,
+            #"_sub$"#,
+            #"_camera$"#
+        ]
+        return patterns.compactMap { try? NSRegularExpression(pattern: $0) }
+    }()
+
+    /// Extracts `<prefix>` dynamically from a `CameraBinding`'s `privacySwitchEntityID` (e.g.
+    /// `switch.<prefix>_on_p_2_1` -> `<prefix>`) or falls back to `haCameraEntityID`.
+    public static func extractDevicePrefix(from binding: CameraBinding) -> String? {
+        if let priv = binding.privacySwitchEntityID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           let dotIdx = priv.firstIndex(of: ".") {
+            let objectID = String(priv[priv.index(after: dotIdx)...])
+            for regex in privacySuffixRegexes {
+                let range = NSRange(objectID.startIndex..<objectID.endIndex, in: objectID)
+                if let match = regex.firstMatch(in: objectID, range: range),
+                   let swiftRange = Range(match.range, in: objectID) {
+                    let stripped = String(objectID[..<swiftRange.lowerBound])
+                    if !stripped.isEmpty { return stripped }
+                }
+            }
+            if !objectID.isEmpty { return objectID }
+        }
+        if let haCam = binding.haCameraEntityID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           let dotIdx = haCam.firstIndex(of: ".") {
+            let objectID = String(haCam[haCam.index(after: dotIdx)...])
+            for regex in cameraSuffixRegexes {
+                let range = NSRange(objectID.startIndex..<objectID.endIndex, in: objectID)
+                if let match = regex.firstMatch(in: objectID, range: range),
+                   let swiftRange = Range(match.range, in: objectID) {
+                    let stripped = String(objectID[..<swiftRange.lowerBound])
+                    if !stripped.isEmpty { return stripped }
+                }
+            }
+            if !objectID.isEmpty { return objectID }
+        }
+        return nil
+    }
+
+    /// Discovers PTZ entities from a Home Assistant `/api/states` snapshot for `binding`.
+    /// Explicit entity IDs on `binding` always take priority over auto-discovered ones.
+    public static func discoverPTZCapabilities(
+        for binding: CameraBinding,
+        states: [HAEntityStateSnapshot]
+    ) -> CameraPTZCapabilities {
+        let prefix = extractDevicePrefix(from: binding)
+        let idsByLower = Dictionary(uniqueKeysWithValues: states.map { ($0.entityID.lowercased(), $0.entityID) })
+        let allIDs = states.map { $0.entityID.lowercased() }.sorted()
+
+        func matchEntity(explicit: String?, domain: String, exactSuffix: String, keywords: [String]) -> String? {
+            if let explicit, CameraGatewayEndpoint.isValidPTZEntityID(explicit, allowedDomains: [domain]) {
+                return explicit
+            }
+            guard let prefix, !prefix.isEmpty else { return nil }
+            let exact = "\(domain).\(prefix)\(exactSuffix)"
+            if let found = idsByLower[exact] {
+                return found
+            }
+            let head = "\(domain).\(prefix)_"
+            for candidate in allIDs where candidate.hasPrefix(head) {
+                let tail = String(candidate.dropFirst(head.count))
+                if keywords.contains(where: { tail.contains($0) }) {
+                    return idsByLower[candidate]
+                }
+            }
+            return nil
+        }
+
+        let favArea = matchEntity(
+            explicit: binding.ptzFavAreaEntityID,
+            domain: "text",
+            exactSuffix: "_fav_area_p_10_1",
+            keywords: ["fav_area", "preset", "bookmark"]
+        )
+        let activeFavArea = matchEntity(
+            explicit: binding.ptzActiveFavAreaEntityID,
+            domain: "number",
+            exactSuffix: "_active_fav_area_p_10_2",
+            keywords: ["active_fav_area", "fav_area", "preset"]
+        )
+        let cruiseSwitch = matchEntity(
+            explicit: binding.ptzCruiseSwitchEntityID,
+            domain: "switch",
+            exactSuffix: "_cruise_switch_p_11_1",
+            keywords: ["cruise_switch", "cruise", "patrol"]
+        )
+        let cruiseMode = matchEntity(
+            explicit: binding.ptzCruiseModeEntityID,
+            domain: "select",
+            exactSuffix: "_cruise_mode_p_11_6",
+            keywords: ["cruise_mode", "cruise", "patrol_mode"]
+        )
+        let calibrate = matchEntity(
+            explicit: binding.ptzCalibrateButtonEntityID,
+            domain: "button",
+            exactSuffix: "_ptz_calibrate_a_2_1",
+            keywords: ["ptz_calibrate", "calibrate", "reset_ptz"]
+        )
+
+        return CameraPTZCapabilities(
+            devicePrefix: prefix,
+            favAreaEntityID: favArea,
+            activeFavAreaEntityID: activeFavArea,
+            cruiseSwitchEntityID: cruiseSwitch,
+            cruiseModeEntityID: cruiseMode,
+            calibrateButtonEntityID: calibrate
+        )
+    }
+
+    /// Parses HA `fav_area` text into validated presets (`id` in 0...64).
+    /// Supports JSON arrays of objects, JSON object wrappers/maps, JSON string arrays, and delimited text.
+    public static func parsePresets(from raw: String) -> [CameraPTZPreset] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard !trimmed.isEmpty,
+              lower != "unknown",
+              lower != "unavailable",
+              lower != "none",
+              lower != "null",
+              trimmed != "[]",
+              trimmed != "{}" else {
+            return []
+        }
+
+        var parsed = [CameraPTZPreset]()
+
+        func parseInt(_ value: Any?) -> Int? {
+            if let i = value as? Int { return i }
+            if let d = value as? Double, d.rounded() == d { return Int(d) }
+            if let s = value as? String {
+                let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let i = Int(clean) { return i }
+                if let d = Double(clean), d.rounded() == d { return Int(d) }
+            }
+            return nil
+        }
+
+        func appendFromDictArray(_ items: [[String: Any]]) {
+            for (idx, item) in items.enumerated() {
+                let rawID = parseInt(item["id"])
+                    ?? parseInt(item["index"])
+                    ?? parseInt(item["area_id"])
+                    ?? parseInt(item["fav_id"])
+                    ?? parseInt(item["pos"])
+                    ?? (idx + 1)
+                let rawName = (item["name"] as? String)
+                    ?? (item["label"] as? String)
+                    ?? (item["title"] as? String)
+                    ?? (item["desc"] as? String)
+                    ?? ""
+                let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if (0...64).contains(rawID) {
+                    parsed.append(CameraPTZPreset(id: rawID, name: cleanName.isEmpty ? "\(rawID)号位置" : cleanName))
+                }
+            }
+        }
+
+        func parseDelimitedToken(_ token: String, fallbackIndex: Int) -> CameraPTZPreset? {
+            let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return nil }
+            let separators: [Character] = [":", "：", "=", "-", "."]
+            for sep in separators {
+                if let sepIdx = clean.firstIndex(of: sep) {
+                    let left = String(clean[..<sepIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let right = String(clean[clean.index(after: sepIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let id = Int(left), (0...64).contains(id), !right.isEmpty {
+                        return CameraPTZPreset(id: id, name: right)
+                    }
+                }
+            }
+            guard (0...64).contains(fallbackIndex) else { return nil }
+            return CameraPTZPreset(id: fallbackIndex, name: clean)
+        }
+
+        if let data = trimmed.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            if let dictArray = json as? [[String: Any]] {
+                appendFromDictArray(dictArray)
+            } else if let strArray = json as? [String] {
+                for (idx, item) in strArray.enumerated() {
+                    if let p = parseDelimitedToken(item, fallbackIndex: idx + 1) {
+                        parsed.append(p)
+                    }
+                }
+            } else if let dict = json as? [String: Any] {
+                if let nested = (dict["areas"] ?? dict["list"] ?? dict["presets"] ?? dict["data"] ?? dict["items"]) as? [[String: Any]] {
+                    appendFromDictArray(nested)
+                } else if let nestedStr = (dict["areas"] ?? dict["list"] ?? dict["presets"] ?? dict["data"] ?? dict["items"]) as? [String] {
+                    for (idx, item) in nestedStr.enumerated() {
+                        if let p = parseDelimitedToken(item, fallbackIndex: idx + 1) {
+                            parsed.append(p)
+                        }
+                    }
+                } else {
+                    for (k, v) in dict {
+                        if let id = Int(k.trimmingCharacters(in: .whitespacesAndNewlines)),
+                           (0...64).contains(id) {
+                            if let name = v as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                parsed.append(CameraPTZPreset(id: id, name: name))
+                            } else if let sub = v as? [String: Any],
+                                      let name = (sub["name"] as? String ?? sub["label"] as? String),
+                                      !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                parsed.append(CameraPTZPreset(id: id, name: name))
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let delimiters = CharacterSet(charactersIn: ",，;；|\n\r")
+            let tokens = trimmed.components(separatedBy: delimiters)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            for (idx, token) in tokens.enumerated() {
+                if let p = parseDelimitedToken(token, fallbackIndex: idx + 1) {
+                    parsed.append(p)
+                }
+            }
+        }
+
+        // Deduplicate by preset ID and sort ascending.
+        var byID = [Int: CameraPTZPreset]()
+        for item in parsed where (0...64).contains(item.id) {
+            if byID[item.id] == nil {
+                byID[item.id] = item
+            }
+        }
+        return byID.values.sorted { $0.id < $1.id }
+    }
+
+    /// Matches a user-requested preset name or numeric ID strictly against the live `presets` list.
+    /// Never invents or accepts a preset ID that is not present in `presets`.
+    public static func matchPreset(_ rawQuery: String, in presets: [CameraPTZPreset]) -> CameraPTZPreset? {
+        guard !presets.isEmpty else { return nil }
+        let cleaned = rawQuery
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "「", with: "")
+            .replacingOccurrences(of: "」", with: "")
+        guard !cleaned.isEmpty else { return nil }
+        let compact = cleaned.filter { !$0.isWhitespace }
+
+        // 1. Numeric ID match (e.g. "1", "1号", "位置1", "点位1", "常看位置2").
+        if let directID = Int(compact), let found = presets.first(where: { $0.id == directID }) {
+            return found
+        }
+        let strippedNumber = compact
+            .replacingOccurrences(of: "常看位置", with: "")
+            .replacingOccurrences(of: "常看点位", with: "")
+            .replacingOccurrences(of: "位置", with: "")
+            .replacingOccurrences(of: "点位", with: "")
+            .replacingOccurrences(of: "号", with: "")
+        if let numID = Int(strippedNumber), let found = presets.first(where: { $0.id == numID }) {
+            return found
+        }
+
+        // 2. Exact name match (case-insensitive).
+        if let exact = presets.first(where: {
+            $0.name.caseInsensitiveCompare(cleaned) == .orderedSame
+                || $0.name.filter({ !$0.isWhitespace }).caseInsensitiveCompare(compact) == .orderedSame
+        }) {
+            return exact
+        }
+
+        // 3. Unique substring match (e.g. "沙发" -> "客厅沙发").
+        let lowerCompact = compact.lowercased()
+        let partial = presets.filter { preset in
+            let p = preset.name.filter { !$0.isWhitespace }.lowercased()
+            return !p.isEmpty && (p.contains(lowerCompact) || lowerCompact.contains(p))
+        }
+        if partial.count == 1 {
+            return partial[0]
+        }
+        return nil
+    }
+
+    /// Dynamically matches a requested cruise mode against the real `attributes.options` exposed by HA `select`.
+    public static func matchCruiseMode(_ rawMode: String, in options: [String]) -> String? {
+        guard !options.isEmpty else { return nil }
+        let cleaned = rawMode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let compact = cleaned.filter { !$0.isWhitespace }.lowercased()
+
+        if let exact = options.first(where: {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == compact
+        }) {
+            return exact
+        }
+        let containsMatches = options.filter { opt in
+            let o = opt.filter { !$0.isWhitespace }.lowercased()
+            return o.contains(compact) || compact.contains(o)
+        }
+        if containsMatches.count == 1 {
+            return containsMatches[0]
+        }
+
+        // Semantic Chinese/English hints against live HA options.
+        let panoramicHints = ["全景", "360", "panoramic", "all", "full", "horizontal"]
+        let favoriteHints = ["定点", "常看", "收藏", "点位", "favorite", "fav", "preset", "bookmark"]
+        if panoramicHints.contains(where: compact.contains) {
+            if let hit = options.first(where: { opt in
+                let o = opt.lowercased()
+                return panoramicHints.contains(where: o.contains)
+            }) {
+                return hit
+            }
+        }
+        if favoriteHints.contains(where: compact.contains) {
+            if let hit = options.first(where: { opt in
+                let o = opt.lowercased()
+                return favoriteHints.contains(where: o.contains)
+            }) {
+                return hit
+            }
+        }
+        return nil
     }
 }
 

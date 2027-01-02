@@ -52,6 +52,7 @@ final class RealtimeHub {
 
     // Cached extension summaries so buildInstructions()/buildTools() stay synchronous & token-bounded
     private var cachedMemoryPrompt = ""
+    private var cachedMemberProfilePrompt = ""
     private var cachedVaultReadable = false
     private var cachedVaultWritable = false
     private var cachedMCPServerNames = [String]()
@@ -101,6 +102,7 @@ final class RealtimeHub {
         guard let controller else { return }
         let member = controller.memberName.isEmpty ? nil : controller.memberName
         cachedMemoryPrompt = await controller.memoryStore.promptContext(member: member, maxItems: 10, maxChars: 600)
+        cachedMemberProfilePrompt = controller.activeMember?.conversationProfileContext(maxChars: 220) ?? ""
         cachedVaultReadable = await controller.knowledgeVault.isReadable()
         cachedVaultWritable = await controller.knowledgeVault.isWritable()
         cachedMCPServerNames = await controller.mcpRegistry.enabledServers().map(\.name)
@@ -335,8 +337,9 @@ final class RealtimeHub {
         parts.append("家庭工具与情景：设/查/取消计时器提醒、管理采购清单/待办/备忘录、播报家居简报，或执行自定义复合情景（如看电影、晚安）调用 family_utility。")
         let cameraLabels = controller.effectiveCameraPromptLabels
         if !cameraLabels.isEmpty {
-            parts.append("你的「眼睛」是已接入的家用摄像头（\(cameraLabels.joined(separator: "、"))）：凡涉及看家里现场、现在怎么样、有没有人/都有谁在、茶几/桌上有什么、门口有没有快递等情况（即使没说「摄像头」三字），必须主动用眼睛调用 \(CompatibleBrain.cameraLookToolName) 实拍查看（要求发照片到手机时 send_photo=true），严禁瞎猜或拿查灯光敷衍。")
+            parts.append("你的「眼睛」是已接入的家用摄像头（\(cameraLabels.joined(separator: "、"))）：凡涉及看家里现场、现在怎么样、有没有人/都有谁在、茶几/桌上有什么、门口有没有快递等情况（即使没说「摄像头」三字），必须主动用眼睛调用 \(CompatibleBrain.cameraLookToolName) 实拍查看（要求发照片到手机时 send_photo=true），严禁瞎猜或拿查灯光敷衍。摄像头云台控制（查询常看点位/状态、切换常看位置、开启或停止全景/定点巡航、云台校准）调用 \(CompatibleBrain.cameraPTZToolName)（纯问句如「能转吗」仅只读查询，不支持自由任意角度四向微调）。")
         }
+        parts.append("家庭成员档案：用户查询、新增/更新家庭成员称呼、关系、习惯偏好、纯文字外貌特征与本地视觉识人开关，或切换/移除成员时，调用 \(CompatibleBrain.familyMemberToolName)（否定/问句禁写；儿童/访客受限身份不可提权或通过口令切回主人）。")
         var mediaCaps = [String]()
         if !controller.activeMemberRole.isRestricted {
             mediaCaps.append("截屏发手机调 \(CompatibleBrain.sendMacScreenToolName)")
@@ -363,6 +366,9 @@ final class RealtimeHub {
             }
             let mouthLabel = defaultName.map { "「\($0)」" } ?? ""
             parts.append("你向空间/家人喊话的「嘴巴」是默认播报音箱\(mouthLabel)（可用：\(annotatedSpeakers.joined(separator: "、"))）：仅当用户明确要求向客厅/房间播报、喊人、广播提醒或定时提醒到点时，才调用 \(CompatibleBrain.speakerAnnounceToolName)（单次最多80字；说「默认音箱」或未指定具体音箱时 target 留空；若返回 requires_confirmation=true，请简短复述并询问确认后调用 confirm_pending）。播报完成后直接自然告知结果即可，严禁提及或输出任何音频链接或 URL。注意：默认哪里问、哪里答，日常问答、拍照识图、涂鸦投屏、桌面操控失败一律通过当前语音直接回复，不要误广播。")
+        }
+        if !cachedMemberProfilePrompt.isEmpty {
+            parts.append("家庭成员上下文：\n" + cachedMemberProfilePrompt)
         }
         if !cachedMemoryPrompt.isEmpty {
             parts.append("已记住的长期信息：\n" + cachedMemoryPrompt)
@@ -775,6 +781,86 @@ final class RealtimeHub {
             list.append(cameraTool)
         }
 
+        if let controller, !controller.effectiveCameraPromptLabels.isEmpty,
+           let ptzTool = try? RealtimeTool(
+            name: CompatibleBrain.cameraPTZToolName,
+            description: "通用 Home Assistant 摄像头云台控制（status/list_presets 只读查询常看位置与巡航状态；goto_preset 切换已核验的常看点位；start_cruise/stop_cruise 启停全景或定点巡航；calibrate 仅在用户显式说出「校准/云台校准/复位校准」时触发）。纯问句与否定句绝不写入。可用摄像头：" + controller.effectiveCameraPromptLabels.joined(separator: "、"),
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "camera": [
+                        "type": "string",
+                        "description": "目标摄像头别名或房间名（单台摄像头时可留空）"
+                    ],
+                    "action": [
+                        "type": "string",
+                        "enum": CameraPTZAction.allCases.map(\.rawValue),
+                        "description": "云台动作：status / list_presets / goto_preset / start_cruise / stop_cruise / calibrate"
+                    ],
+                    "preset": [
+                        "type": "string",
+                        "description": "action=goto_preset 时的常看位置名称或编号（需先核验在常看列表中存在）"
+                    ],
+                    "mode": [
+                        "type": "string",
+                        "description": "action=start_cruise 时可选的巡航模式，如「全景巡航」「定点巡航」"
+                    ]
+                ] as [String: Any],
+                "required": ["action"]
+            ]
+           ) {
+            list.append(ptzTool)
+        }
+
+        if let memberTool = try? RealtimeTool(
+            name: CompatibleBrain.familyMemberToolName,
+            description: "管理家庭成员档案记忆（list 查看已登记成员与当前身份；upsert 新增或更新姓名/称呼别名/家庭关系/角色/偏好习惯/纯文字外貌特征/本地视觉识人开关；switch_active 切换当前活跃身份；delete 移除成员，禁止删除最后一位主人）。严格遵守防提权护栏，儿童/访客不可提权或口令切回主人。",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": FamilyMemberAction.allCases.map(\.rawValue),
+                        "description": "list / upsert / switch_active / delete"
+                    ],
+                    "name": [
+                        "type": "string",
+                        "description": "成员姓名或称呼别名"
+                    ],
+                    "aliases": [
+                        "type": "array",
+                        "items": ["type": "string"],
+                        "description": "称呼/昵称列表，如 [\"爸爸\", \"老爸\"]"
+                    ],
+                    "relationship": [
+                        "type": "string",
+                        "description": "家庭关系或身份说明"
+                    ],
+                    "role": [
+                        "type": "string",
+                        "enum": FamilyRole.allCases.map(\.rawValue),
+                        "description": "成员角色：owner / member / child / guest"
+                    ],
+                    "preferences": [
+                        "type": "array",
+                        "items": ["type": "string"],
+                        "description": "日常习惯与偏好列表"
+                    ],
+                    "visual_traits": [
+                        "type": "string",
+                        "description": "可选纯文字外貌/常穿特征描述（严禁存人脸照片或生物特征）"
+                    ],
+                    "visual_recognition_opt_in": [
+                        "type": "boolean",
+                        "description": "是否允许在本地 camera_look 时注入该成员文字外貌特征供参考（默认 false）"
+                    ]
+                ] as [String: Any],
+                "required": ["action"]
+            ]
+        ) {
+            list.append(memberTool)
+        }
+
         if let controller, !controller.activeMemberRole.isRestricted,
            let macScreenTool = try? RealtimeTool(
             name: CompatibleBrain.sendMacScreenToolName,
@@ -1023,7 +1109,8 @@ final class RealtimeHub {
             rooms: controller.rooms
         )
         let currentMember = controller.activeMember?.memoryMemberKey ?? (controller.memberName.isEmpty ? nil : controller.memberName)
-        let memoryContext = await controller.memoryStore.promptContext(member: currentMember, maxItems: 6, maxChars: 360)
+        let rawMemoryContext = await controller.memoryStore.promptContext(member: currentMember, maxItems: 6, maxChars: 360)
+        let memoryContext = controller.combinedMemoryAndMemberContext(memoryContext: rawMemoryContext)
         guard !Task.isCancelled, !localVoicePipeline.isActive, !controller.busy else {
             return false
         }
@@ -1037,7 +1124,8 @@ final class RealtimeHub {
                 speakerAliases: controller.effectiveAnnouncementSpeakerAliases,
                 defaultSpeakerAlias: controller.resolvedDefaultAnnouncementSpeakerName,
                 richMedia: controller.effectiveRichMediaCapabilities,
-                desktopControlEnabled: controller.effectiveDesktopAgentCapable
+                desktopControlEnabled: controller.effectiveDesktopAgentCapable,
+                familyMemberEnabled: controller.effectiveFamilyMemberToolEnabled
             )
             controller.markCompatibleLLMActiveNow()
             return true
@@ -1820,6 +1908,10 @@ final class RealtimeHub {
             return await executeAssistantConfigTool(args: args, turnID: turnID)
         case CompatibleBrain.cameraLookToolName:
             return await executeCameraLookTool(args: args, turnID: turnID)
+        case CompatibleBrain.cameraPTZToolName:
+            return await executeCameraPTZTool(args: args, turnID: turnID)
+        case CompatibleBrain.familyMemberToolName:
+            return await executeFamilyMemberTool(args: args, turnID: turnID)
         case CompatibleBrain.speakerAnnounceToolName:
             return await executeSpeakerAnnounceTool(args: args, turnID: turnID)
         case CompatibleBrain.sendMacScreenToolName:
@@ -1992,6 +2084,95 @@ final class RealtimeHub {
             }
             emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .looking, completed: true)
             return Self.json(["ok": false, "running_in_background": false, "error": error.localizedDescription])
+        }
+    }
+
+    private func executeCameraPTZTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let rawAction = (args["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let action = CameraPTZAction(rawValue: rawAction) else {
+            return Self.json(["ok": false, "error": "不支持的云台动作：\(rawAction)"])
+        }
+        let payload = CameraPTZPayload(
+            camera: args["camera"] as? String,
+            action: action,
+            preset: args["preset"] as? String,
+            mode: args["mode"] as? String
+        )
+        let utterance = turnUserTranscript[turnID] ?? action.label
+        emitToolStatus(
+            turnID: turnID,
+            label: action.isReadOnly ? "正在查询摄像头云台状态…" : "正在执行摄像头云台操作…",
+            activity: action.isReadOnly ? .looking : .acting,
+            completed: false
+        )
+        do {
+            turnDelegatedAuditTools[turnID, default: 0] += 1
+            let outcome = try await controller.performCameraPTZ(
+                payload,
+                utterance: utterance,
+                source: .iphone
+            )
+            emitToolStatus(
+                turnID: turnID,
+                label: outcome.actionLabel,
+                activity: action.isReadOnly ? .looking : .acting,
+                completed: true
+            )
+            return Self.json([
+                "ok": !outcome.warning,
+                "verified": outcome.verified,
+                "spoken": outcome.answer
+            ])
+        } catch {
+            emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .acting, completed: true)
+            return Self.json(["ok": false, "verified": false, "error": error.localizedDescription])
+        }
+    }
+
+    private func executeFamilyMemberTool(args: [String: Any], turnID: UUID) async -> String {
+        guard let controller else { return Self.json(["ok": false, "error": "中枢未就绪"]) }
+        let rawAction = (args["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let action = FamilyMemberAction(rawValue: rawAction) else {
+            return Self.json(["ok": false, "error": "不支持的成员档案操作：\(rawAction)"])
+        }
+        let payload = FamilyMemberPayload(
+            action: action,
+            name: args["name"] as? String,
+            aliases: args["aliases"] as? [String],
+            relationship: args["relationship"] as? String,
+            role: args["role"] as? String,
+            preferences: args["preferences"] as? [String],
+            visualTraits: args["visual_traits"] as? String,
+            visualRecognitionOptIn: args["visual_recognition_opt_in"] as? Bool
+        )
+        let utterance = turnUserTranscript[turnID] ?? action.label
+        emitToolStatus(
+            turnID: turnID,
+            label: "正在\(action.label)…",
+            activity: action.isReadOnly ? .looking : .acting,
+            completed: false
+        )
+        do {
+            turnDelegatedAuditTools[turnID, default: 0] += 1
+            let outcome = try await controller.performFamilyMember(
+                payload,
+                utterance: utterance,
+                source: .iphone
+            )
+            emitToolStatus(
+                turnID: turnID,
+                label: outcome.actionLabel,
+                activity: action.isReadOnly ? .looking : .acting,
+                completed: true
+            )
+            return Self.json([
+                "ok": !outcome.warning,
+                "spoken": outcome.answer
+            ])
+        } catch {
+            emitToolStatus(turnID: turnID, label: error.localizedDescription, activity: .acting, completed: true)
+            return Self.json(["ok": false, "error": error.localizedDescription])
         }
     }
 

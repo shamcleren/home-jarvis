@@ -1319,4 +1319,473 @@ extension HomeHub {
             return first
         }
     }
+
+    // MARK: - Generic Home Assistant Camera PTZ Execution & Readback Verification
+
+    /// Fetches all Home Assistant `/api/states` snapshots (used for generic camera PTZ discovery).
+    public func fetchAllEntityStates() async throws -> [HAEntityStateSnapshot] {
+        let data = try await request("states")
+        guard let decoded = try? JSONDecoder().decode([HAEntityStateSnapshot].self, from: data) else {
+            throw Problem.message("无法读取 Home Assistant 实体状态快照")
+        }
+        return decoded
+    }
+
+    /// Reads a single validated Home Assistant entity snapshot including `attributes.options`.
+    public func readEntityStateSnapshot(_ entityID: String) async throws -> HAEntityStateSnapshot {
+        let clean = entityID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CameraGatewayEndpoint.isValidPrivacySwitchEntityID(clean)
+            || CameraGatewayEndpoint.isValidHACameraEntityID(clean)
+            || CameraGatewayEndpoint.isValidPTZEntityID(clean)
+            || HomeBinding.validID(clean) else {
+            throw Problem.message("无效的 Home Assistant 实体标识")
+        }
+        let data = try await request("states/" + clean)
+        guard let snapshot = try? JSONDecoder().decode(HAEntityStateSnapshot.self, from: data),
+              snapshot.entityID == clean else {
+            throw Problem.message("无法核对 Home Assistant 实体状态")
+        }
+        return snapshot
+    }
+
+    /// Discovers generic HA PTZ capabilities for a bound camera (zero hardcoded device IDs).
+    public func discoverPTZCapabilities(
+        for binding: CameraBinding,
+        states: [HAEntityStateSnapshot]? = nil
+    ) async throws -> CameraPTZCapabilities {
+        let snapshotStates: [HAEntityStateSnapshot]
+        if let states {
+            snapshotStates = states
+        } else {
+            snapshotStates = try await fetchAllEntityStates()
+        }
+        return CameraPTZDiscovery.discoverPTZCapabilities(for: binding, states: snapshotStates)
+    }
+
+    /// Executes an `ExecutionPolicy`-authorized camera PTZ action against Home Assistant with:
+    /// - strict privacy switch enforcement (0 writes when camera is sleeping/masked/unavailable),
+    /// - dynamic entity discovery from `/api/states` (zero hardcoded device IDs),
+    /// - live `fav_area` preset existence verification before any `number/set_value`,
+    /// - live `cruise_mode` option matching before `select/select_option` + `switch/turn_on`,
+    /// - post-write state readback verification.
+    public func executeCameraPTZ(
+        _ approved: CameraResolvedPTZ,
+        cachedStates: [HAEntityStateSnapshot]? = nil
+    ) async throws -> CameraPTZResult {
+        let binding = approved.binding
+        let alias = binding.alias
+
+        // 1. Fetch fresh `/api/states` snapshot (or use injected snapshot) for privacy check + PTZ discovery.
+        let states: [HAEntityStateSnapshot]
+        if let cachedStates {
+            states = cachedStates
+        } else {
+            states = try await fetchAllEntityStates()
+        }
+        let stateByID = Dictionary(uniqueKeysWithValues: states.map { ($0.entityID.lowercased(), $0) })
+
+        // 2. Respect privacy/power switch strictly: NEVER move/cruise/calibrate a masked or sleeping camera!
+        var privacyState: CameraPrivacyState = .open
+        if let privID = binding.privacySwitchEntityID {
+            let rawPriv: String?
+            if let snap = stateByID[privID.lowercased()] {
+                rawPriv = snap.state
+            } else {
+                rawPriv = try? await readEntityStateRaw(privID)
+            }
+            privacyState = rawPriv.map { binding.privacyState(forHAState: $0) } ?? .unavailable
+
+            if approved.action.isWrite {
+                switch privacyState {
+                case .open:
+                    break
+                case .masked:
+                    let msg = "「\(alias)」当前处于休眠或物理隐私关闭状态，为保护隐私未转动云台；如需操作请先手动开启摄像头。"
+                    return CameraPTZResult(
+                        verified: false,
+                        denied: true,
+                        action: approved.action,
+                        cameraAlias: alias,
+                        spokenReply: msg,
+                        detail: "隐私开关关闭，已拦截云台写入"
+                    )
+                case .unavailable:
+                    let msg = "无法核对「\(alias)」的隐私/电源状态，为安全起见未转动云台。"
+                    return CameraPTZResult(
+                        verified: false,
+                        denied: true,
+                        action: approved.action,
+                        cameraAlias: alias,
+                        spokenReply: msg,
+                        detail: "隐私状态不可用，已拦截云台写入"
+                    )
+                }
+            }
+        }
+
+        // 3. Generic PTZ capability discovery.
+        let caps = CameraPTZDiscovery.discoverPTZCapabilities(for: binding, states: states)
+        guard caps.hasAnyCapability else {
+            let msg = "「\(alias)」暂未在 Home Assistant 中发现可用的云台控制实体。"
+            return CameraPTZResult(
+                verified: false,
+                denied: false,
+                action: approved.action,
+                cameraAlias: alias,
+                spokenReply: msg,
+                detail: msg,
+                capabilities: caps
+            )
+        }
+
+        let favAreaRaw = caps.favAreaEntityID.flatMap { stateByID[$0.lowercased()]?.state } ?? ""
+        let presets = CameraPTZDiscovery.parsePresets(from: favAreaRaw)
+        let activePresetID: Int? = {
+            guard let id = caps.activeFavAreaEntityID,
+                  let raw = stateByID[id.lowercased()]?.state,
+                  let val = Double(raw), val.isFinite else { return nil }
+            let intVal = Int(val.rounded())
+            return (0...64).contains(intVal) ? intVal : nil
+        }()
+        let cruiseEnabled: Bool? = caps.cruiseSwitchEntityID.flatMap { id -> Bool? in
+            guard let st = stateByID[id.lowercased()]?.state.lowercased() else { return nil }
+            if st == "on" { return true }
+            if st == "off" { return false }
+            return nil
+        }
+        let cruiseModeSnap = caps.cruiseModeEntityID.flatMap { stateByID[$0.lowercased()] }
+        let cruiseMode: String? = {
+            guard let st = cruiseModeSnap?.state,
+                  !st.isEmpty,
+                  st.lowercased() != "unknown",
+                  st.lowercased() != "unavailable" else { return nil }
+            return st
+        }()
+        let availableCruiseModes = cruiseModeSnap?.options ?? []
+
+        func callService(_ domain: String, _ service: String, body: [String: Any]) async throws {
+            _ = try await request("services/\(domain)/\(service)", body: body)
+        }
+
+        func verifyState(_ entityID: String, predicate: (HAEntityStateSnapshot) -> Bool) async -> HAEntityStateSnapshot? {
+            var last: HAEntityStateSnapshot?
+            for delayMs in verificationDelaysMs {
+                if delayMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                }
+                if let snap = try? await readEntityStateSnapshot(entityID) {
+                    last = snap
+                    if predicate(snap) {
+                        return snap
+                    }
+                }
+            }
+            return last
+        }
+
+        switch approved.action {
+        case .status, .listPresets:
+            var sentences = [String]()
+            if approved.downgradedFromQuestion {
+                sentences.append("「\(alias)」目前支持常看点位切换和全景/定点巡航，暂不支持自由任意角度的四向微调。")
+            }
+            if presets.isEmpty {
+                sentences.append("「\(alias)」\(CameraPTZDiscovery.emptyPresetsGuidance)")
+            } else {
+                let presetList = presets.map(\.displayLabel).joined(separator: "、")
+                var presetText = "「\(alias)」当前可用常看位置有：\(presetList)"
+                if let activePresetID,
+                   let current = presets.first(where: { $0.id == activePresetID }) {
+                    presetText += "（当前在\(current.displayLabel)）"
+                }
+                sentences.append(presetText + "。")
+            }
+            if let cruiseEnabled {
+                let modeLabel = cruiseMode.map { "（\($0)）" } ?? ""
+                if cruiseEnabled {
+                    sentences.append("巡航已开启\(modeLabel)。")
+                } else if !availableCruiseModes.isEmpty {
+                    sentences.append("巡航当前关闭，可选模式：\(availableCruiseModes.joined(separator: "、"))。")
+                } else {
+                    sentences.append("巡航当前关闭。")
+                }
+            }
+            if privacyState == .masked {
+                sentences.append("目前摄像头处于休眠或隐私关闭状态。")
+            }
+            let spoken = sentences.joined(separator: "")
+            return CameraPTZResult(
+                verified: true,
+                denied: false,
+                action: approved.action,
+                cameraAlias: alias,
+                spokenReply: spoken,
+                detail: "已查询「\(alias)」云台状态与常看位置",
+                presets: presets,
+                activePresetID: activePresetID,
+                cruiseEnabled: cruiseEnabled,
+                cruiseMode: cruiseMode,
+                availableCruiseModes: availableCruiseModes,
+                capabilities: caps
+            )
+
+        case .gotoPreset:
+            guard let activeEntityID = caps.activeFavAreaEntityID else {
+                let msg = "「\(alias)」没有发现可切换常看位置的 Home Assistant 实体。"
+                return CameraPTZResult(
+                    verified: false,
+                    denied: false,
+                    action: .gotoPreset,
+                    cameraAlias: alias,
+                    spokenReply: msg,
+                    detail: msg,
+                    presets: presets,
+                    activePresetID: activePresetID,
+                    cruiseEnabled: cruiseEnabled,
+                    cruiseMode: cruiseMode,
+                    availableCruiseModes: availableCruiseModes,
+                    capabilities: caps
+                )
+            }
+            // Strict pre-check: MUST verify against live `fav_area` list — NEVER blindly write an unverified number!
+            guard !presets.isEmpty else {
+                let msg = "「\(alias)」\(CameraPTZDiscovery.emptyPresetsGuidance)"
+                return CameraPTZResult(
+                    verified: false,
+                    denied: true,
+                    action: .gotoPreset,
+                    cameraAlias: alias,
+                    spokenReply: msg,
+                    detail: "未设置常看位置，已拒绝盲写点位编号",
+                    presets: [],
+                    activePresetID: activePresetID,
+                    cruiseEnabled: cruiseEnabled,
+                    cruiseMode: cruiseMode,
+                    availableCruiseModes: availableCruiseModes,
+                    capabilities: caps
+                )
+            }
+            let query = (approved.preset ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let targetPreset = CameraPTZDiscovery.matchPreset(query, in: presets) else {
+                let availableText = presets.map(\.displayLabel).joined(separator: "、")
+                let msg = "「\(alias)」的常看位置里没有找到「\(query)」，目前可用的有：\(availableText)。"
+                return CameraPTZResult(
+                    verified: false,
+                    denied: true,
+                    action: .gotoPreset,
+                    cameraAlias: alias,
+                    spokenReply: msg,
+                    detail: "常看位置「\(query)」不存在，已拒绝盲写",
+                    presets: presets,
+                    activePresetID: activePresetID,
+                    cruiseEnabled: cruiseEnabled,
+                    cruiseMode: cruiseMode,
+                    availableCruiseModes: availableCruiseModes,
+                    capabilities: caps
+                )
+            }
+
+            try await callService("number", "set_value", body: [
+                "entity_id": activeEntityID,
+                "value": targetPreset.id
+            ])
+            let verifiedSnap = await verifyState(activeEntityID) { snap in
+                guard let val = Double(snap.state), val.isFinite else { return false }
+                return Int(val.rounded()) == targetPreset.id
+            }
+            let observedID: Int? = verifiedSnap.flatMap { snap in
+                guard let val = Double(snap.state), val.isFinite else { return nil }
+                return Int(val.rounded())
+            }
+            let ok = observedID == targetPreset.id
+            let spoken = ok
+                ? "已将「\(alias)」切换到常看位置「\(targetPreset.displayLabel)」。"
+                : "已向「\(alias)」发送切换到「\(targetPreset.displayLabel)」的指令，但暂未确认回读位置已更新，请稍后核对。"
+            return CameraPTZResult(
+                verified: ok,
+                denied: false,
+                action: .gotoPreset,
+                cameraAlias: alias,
+                spokenReply: spoken,
+                detail: ok ? "已切换至\(targetPreset.displayLabel)（已核验）" : "已下发切换至\(targetPreset.displayLabel)（未确认回读）",
+                presets: presets,
+                activePresetID: observedID ?? activePresetID,
+                cruiseEnabled: cruiseEnabled,
+                cruiseMode: cruiseMode,
+                availableCruiseModes: availableCruiseModes,
+                capabilities: caps
+            )
+
+        case .startCruise:
+            guard let switchID = caps.cruiseSwitchEntityID else {
+                let msg = "「\(alias)」没有发现可用的云台巡航开关实体。"
+                return CameraPTZResult(
+                    verified: false,
+                    denied: false,
+                    action: .startCruise,
+                    cameraAlias: alias,
+                    spokenReply: msg,
+                    detail: msg,
+                    presets: presets,
+                    activePresetID: activePresetID,
+                    cruiseEnabled: cruiseEnabled,
+                    cruiseMode: cruiseMode,
+                    availableCruiseModes: availableCruiseModes,
+                    capabilities: caps
+                )
+            }
+
+            var selectedMode: String?
+            if let rawMode = approved.mode?.trimmingCharacters(in: .whitespacesAndNewlines), !rawMode.isEmpty {
+                guard let modeID = caps.cruiseModeEntityID else {
+                    let msg = "「\(alias)」不支持切换巡航模式，未开启巡航。"
+                    return CameraPTZResult(
+                        verified: false,
+                        denied: true,
+                        action: .startCruise,
+                        cameraAlias: alias,
+                        spokenReply: msg,
+                        detail: msg,
+                        presets: presets,
+                        activePresetID: activePresetID,
+                        cruiseEnabled: cruiseEnabled,
+                        cruiseMode: cruiseMode,
+                        availableCruiseModes: availableCruiseModes,
+                        capabilities: caps
+                    )
+                }
+                guard let matchedOption = CameraPTZDiscovery.matchCruiseMode(rawMode, in: availableCruiseModes) else {
+                    let optDesc = availableCruiseModes.isEmpty
+                        ? "当前未读取到可选巡航模式"
+                        : "目前可选模式有：\(availableCruiseModes.joined(separator: "、"))"
+                    let msg = "「\(alias)」不支持「\(rawMode)」巡航模式，\(optDesc)。"
+                    return CameraPTZResult(
+                        verified: false,
+                        denied: true,
+                        action: .startCruise,
+                        cameraAlias: alias,
+                        spokenReply: msg,
+                        detail: "巡航模式「\(rawMode)」不在实体选项中，未写入",
+                        presets: presets,
+                        activePresetID: activePresetID,
+                        cruiseEnabled: cruiseEnabled,
+                        cruiseMode: cruiseMode,
+                        availableCruiseModes: availableCruiseModes,
+                        capabilities: caps
+                    )
+                }
+                selectedMode = matchedOption
+                try await callService("select", "select_option", body: [
+                    "entity_id": modeID,
+                    "option": matchedOption
+                ])
+            }
+
+            try await callService("switch", "turn_on", body: ["entity_id": switchID])
+            let verifiedSwitch = await verifyState(switchID) { $0.state.lowercased() == "on" }
+            let switchOK = verifiedSwitch?.state.lowercased() == "on"
+
+            var modeOK = true
+            var observedMode = cruiseMode
+            if let selectedMode, let modeID = caps.cruiseModeEntityID {
+                let verifiedMode = await verifyState(modeID) { $0.state == selectedMode }
+                observedMode = verifiedMode?.state ?? selectedMode
+                modeOK = verifiedMode?.state == selectedMode
+            }
+
+            let allOK = switchOK && modeOK
+            let modeTag = (selectedMode ?? observedMode).map { "（\($0)）" } ?? ""
+            let spoken = allOK
+                ? "已为「\(alias)」开启云台巡航\(modeTag)。"
+                : "已向「\(alias)」发送开启巡航指令，但状态暂未确认完全更新，请稍后检查。"
+            return CameraPTZResult(
+                verified: allOK,
+                denied: false,
+                action: .startCruise,
+                cameraAlias: alias,
+                spokenReply: spoken,
+                detail: allOK ? "已开启巡航\(modeTag)（已核验）" : "已下发开启巡航（未完全核验）",
+                presets: presets,
+                activePresetID: activePresetID,
+                cruiseEnabled: switchOK ? true : cruiseEnabled,
+                cruiseMode: observedMode,
+                availableCruiseModes: availableCruiseModes,
+                capabilities: caps
+            )
+
+        case .stopCruise:
+            guard let switchID = caps.cruiseSwitchEntityID else {
+                let msg = "「\(alias)」没有发现可用的云台巡航开关实体。"
+                return CameraPTZResult(
+                    verified: false,
+                    denied: false,
+                    action: .stopCruise,
+                    cameraAlias: alias,
+                    spokenReply: msg,
+                    detail: msg,
+                    presets: presets,
+                    activePresetID: activePresetID,
+                    cruiseEnabled: cruiseEnabled,
+                    cruiseMode: cruiseMode,
+                    availableCruiseModes: availableCruiseModes,
+                    capabilities: caps
+                )
+            }
+            try await callService("switch", "turn_off", body: ["entity_id": switchID])
+            let verifiedSwitch = await verifyState(switchID) { $0.state.lowercased() == "off" }
+            let ok = verifiedSwitch?.state.lowercased() == "off"
+            let spoken = ok
+                ? "已停止「\(alias)」的云台巡航。"
+                : "已向「\(alias)」发送停止巡航指令，但暂未确认巡航开关已关闭。"
+            return CameraPTZResult(
+                verified: ok,
+                denied: false,
+                action: .stopCruise,
+                cameraAlias: alias,
+                spokenReply: spoken,
+                detail: ok ? "已停止巡航（已核验）" : "已下发停止巡航（未确认回读）",
+                presets: presets,
+                activePresetID: activePresetID,
+                cruiseEnabled: ok ? false : cruiseEnabled,
+                cruiseMode: cruiseMode,
+                availableCruiseModes: availableCruiseModes,
+                capabilities: caps
+            )
+
+        case .calibrate:
+            guard let buttonID = caps.calibrateButtonEntityID else {
+                let msg = "「\(alias)」没有发现可用的云台校准按钮实体。"
+                return CameraPTZResult(
+                    verified: false,
+                    denied: false,
+                    action: .calibrate,
+                    cameraAlias: alias,
+                    spokenReply: msg,
+                    detail: msg,
+                    presets: presets,
+                    activePresetID: activePresetID,
+                    cruiseEnabled: cruiseEnabled,
+                    cruiseMode: cruiseMode,
+                    availableCruiseModes: availableCruiseModes,
+                    capabilities: caps
+                )
+            }
+            try await callService("button", "press", body: ["entity_id": buttonID])
+            let spoken = "已触发「\(alias)」云台校准，摄像头将自动转动复位。"
+            return CameraPTZResult(
+                verified: true,
+                denied: false,
+                action: .calibrate,
+                cameraAlias: alias,
+                spokenReply: spoken,
+                detail: "已触发云台校准",
+                presets: presets,
+                activePresetID: activePresetID,
+                cruiseEnabled: cruiseEnabled,
+                cruiseMode: cruiseMode,
+                availableCruiseModes: availableCruiseModes,
+                capabilities: caps
+            )
+        }
+    }
 }

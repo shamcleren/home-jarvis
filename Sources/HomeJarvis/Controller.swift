@@ -209,6 +209,12 @@ final class Controller {
         desktopEnabled && !activeMemberRole.isRestricted && hasDesktopAgentVisionReady
     }
 
+    /// Exposes the dedicated `family_member` tool in `CompatibleBrain` whenever an active member or camera is
+    /// configured (preserving the minimal 8-tool KV prefix when neither is configured).
+    var effectiveFamilyMemberToolEnabled: Bool {
+        activeMember != nil || !cameraBindings.isEmpty
+    }
+
     func updateWakeWordConfig(_ next: WakeWordConfig, defaults: UserDefaults? = nil) {
         wakeWordConfig = next
         next.save(to: defaults ?? defaultsStore)
@@ -376,6 +382,16 @@ final class Controller {
         let cleanName = member?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         defaultsStore.set(cleanName, forKey: "jarvis.memberName")
         Task { @MainActor in await realtimeHub.reloadExtensionContext() }
+    }
+
+    /// Combines the active family member's profile context (aliases, relationship, preferences) with long-term memory
+    /// while strictly bounding length to prevent prompt bloat.
+    func combinedMemoryAndMemberContext(memoryContext: String) -> String {
+        let memberSnippet = activeMember?.conversationProfileContext(maxChars: 220) ?? ""
+        let cleanMem = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        if memberSnippet.isEmpty { return cleanMem }
+        if cleanMem.isEmpty { return memberSnippet }
+        return memberSnippet + "\n" + cleanMem
     }
 
     /// Identifies a connected iPhone client from `.identify(memberName:deviceID:)`.
@@ -2399,6 +2415,44 @@ final class Controller {
             let attachments = outcome.attachment.map { [$0] }
             return reply(outcome.answer, warning: outcome.warning, attachments: attachments)
         }
+        func executeCameraPTZStep(_ step: ToolCall, sentence: String) async throws -> Feedback {
+            guard !shortcut else { throw Problem.message("请改用语音或手机遥控器控制摄像头云台。") }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            let payload = try CameraPTZPayload.decode(from: step.text)
+            reportStep("正在处理摄像头云台（\(payload.action.label)）…", activity: payload.action.isReadOnly ? .looking : .acting)
+            let outcome = try await performCameraPTZ(
+                payload,
+                utterance: sentence,
+                source: auditSource
+            )
+            visionAuditRecordedThisTurn = true
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            if !outcome.warning {
+                reportStep(outcome.actionLabel, true, activity: payload.action.isReadOnly ? .looking : .acting)
+                remember(sentence + " → " + outcome.answer, channel: channel)
+            }
+            return reply(outcome.answer, warning: outcome.warning)
+        }
+        func executeFamilyMemberStep(_ step: ToolCall, sentence: String) async throws -> Feedback {
+            guard !shortcut else { throw Problem.message("请改用语音或手机遥控器管理家庭成员档案。") }
+            try Task.checkCancellation()
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            let payload = try FamilyMemberPayload.decode(from: step.text)
+            reportStep("正在\(payload.action.label)…", activity: payload.action.isReadOnly ? .looking : .acting)
+            let outcome = try await performFamilyMember(
+                payload,
+                utterance: sentence,
+                source: auditSource
+            )
+            configAuditRecordedThisTurn = true
+            guard session == generation else { return Feedback("已停止", warning: true) }
+            if !outcome.warning {
+                reportStep(outcome.actionLabel, true, activity: payload.action.isReadOnly ? .looking : .acting)
+                remember(sentence + " → " + outcome.answer, channel: channel)
+            }
+            return reply(outcome.answer, warning: outcome.warning)
+        }
         func executeRichMediaStep(_ step: ToolCall, sentence: String) async throws -> Feedback {
             guard !shortcut else { throw Problem.message("请改用语音或手机遥控器发送图片或文件。") }
             try Task.checkCancellation()
@@ -2990,7 +3044,8 @@ final class Controller {
                         guard shouldFetchSnapshot, let activeHub else { return nil }
                         return await activeHub.fetchLiveSnapshotLine(for: activeBindings, timeoutMs: 250)
                     }()
-                    let memoryContext = await memoryTask
+                    let rawMemoryContext = await memoryTask
+                    let memoryContext = combinedMemoryAndMemberContext(memoryContext: rawMemoryContext)
                     let liveSnapshotLine = await snapshotTask
                     let state: String
                     if let liveSnapshotLine, !liveSnapshotLine.isEmpty {
@@ -3200,6 +3255,14 @@ final class Controller {
                         _ = try validatedProposal.checked(mediaOnly: false, desktop: false)
                         return try await executeCameraLookStep(only, sentence: sentence)
                     }
+                    if validatedProposal.steps.allSatisfy({ $0.action.isCameraPTZ }), let only = validatedProposal.steps.first {
+                        _ = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        return try await executeCameraPTZStep(only, sentence: sentence)
+                    }
+                    if validatedProposal.steps.allSatisfy({ $0.action.isFamilyMember }), let only = validatedProposal.steps.first {
+                        _ = try validatedProposal.checked(mediaOnly: false, desktop: false)
+                        return try await executeFamilyMemberStep(only, sentence: sentence)
+                    }
                     if validatedProposal.steps.allSatisfy({ $0.action.isSpeakerAnnounce }), let only = validatedProposal.steps.first {
                         _ = try validatedProposal.checked(mediaOnly: false, desktop: false)
                         return try await executeSpeakerAnnounceStep(only, sentence: sentence)
@@ -3329,7 +3392,8 @@ final class Controller {
                     }
                     if let opened = live.opened { state += " · 已提前打开" + (opened.localizedName ?? "播放器") + "，仍需返回完整动作" }
                     let currentMember = activeMember?.memoryMemberKey ?? (memberName.isEmpty ? nil : memberName)
-                    let memoryContext = shortcut ? "" : await memoryStore.promptContext(member: currentMember, maxItems: 10, maxChars: 600)
+                    let rawMemoryContext = shortcut ? "" : await memoryStore.promptContext(member: currentMember, maxItems: 10, maxChars: 600)
+                    let memoryContext = shortcut ? "" : combinedMemoryAndMemberContext(memoryContext: rawMemoryContext)
                     let naturalCameraIntent = shortcut ? nil : VisionRouter.detectCameraLookIntent(sentence, bindings: cameraBindings)
                     lastTurnRoute = .cloud
                     // Hybrid SSE streaming fast path: for pure conversational Q&A when a voice pipeline
@@ -3370,6 +3434,12 @@ final class Controller {
                     }
                     if plan.steps.allSatisfy({ $0.action.isCameraLook }), let only = plan.steps.first {
                         return try await executeCameraLookStep(only, sentence: sentence)
+                    }
+                    if plan.steps.allSatisfy({ $0.action.isCameraPTZ }), let only = plan.steps.first {
+                        return try await executeCameraPTZStep(only, sentence: sentence)
+                    }
+                    if plan.steps.allSatisfy({ $0.action.isFamilyMember }), let only = plan.steps.first {
+                        return try await executeFamilyMemberStep(only, sentence: sentence)
                     }
                     if plan.steps.allSatisfy({ $0.action.isSpeakerAnnounce }), let only = plan.steps.first {
                         return try await executeSpeakerAnnounceStep(only, sentence: sentence)
@@ -3553,6 +3623,7 @@ final class Controller {
             let defaultSpeaker = resolvedDefaultAnnouncementSpeakerName
             let richMedia = effectiveRichMediaCapabilities
             let desktopAgentReady = effectiveDesktopAgentCapable
+            let familyMemberReady = effectiveFamilyMemberToolEnabled
             if useStreaming || onContentDelta != nil {
                 return try await compatible.planStreaming(
                     text,
@@ -3567,6 +3638,7 @@ final class Controller {
                     defaultSpeakerAlias: defaultSpeaker,
                     richMedia: richMedia,
                     desktopControlEnabled: desktopAgentReady,
+                    familyMemberEnabled: familyMemberReady,
                     onContentDelta: onContentDelta
                 )
             }
@@ -3582,7 +3654,8 @@ final class Controller {
                 speakerAliases: speakerAliases,
                 defaultSpeakerAlias: defaultSpeaker,
                 richMedia: richMedia,
-                desktopControlEnabled: desktopAgentReady
+                desktopControlEnabled: desktopAgentReady,
+                familyMemberEnabled: familyMemberReady
             )
         }
         if useStreaming || onContentDelta != nil {
@@ -4798,9 +4871,12 @@ final class Controller {
                 }
             }
 
+            let memberProfiles = await familyMemberStore.list()
             let result = try await visionRouter.inspectCamera(
                 approved,
                 memberName: actor,
+                memberRole: activeMemberRole,
+                memberProfiles: memberProfiles,
                 policy: activePolicy,
                 allowLAN: activeAllowLAN,
                 localSettings: visionSettings,
@@ -4846,6 +4922,253 @@ final class Controller {
             }
             let label = "\(VisionScene.cameraSnapshot(approved.binding.alias).label)（\(result.provider)）"
             return (result.answer, result.warning, result.route, label, attachment)
+        }
+    }
+
+    /// Unified single entry point for generic Home Assistant camera PTZ (`camera_ptz`) across
+    /// Compatible, Standard, and Realtime paths.
+    func performCameraPTZ(
+        _ payload: CameraPTZPayload,
+        utterance: String,
+        source: AuditSource
+    ) async throws -> (answer: String, warning: Bool, verified: Bool, actionLabel: String, result: CameraPTZResult?) {
+        let actor = memberName.isEmpty ? "默认成员" : memberName
+        let started = ContinuousClock.now
+        let decision = ExecutionPolicy.evaluateCameraPTZ(
+            cameraQuery: payload.camera ?? "",
+            action: payload.action,
+            preset: payload.preset,
+            mode: payload.mode,
+            utterance: utterance,
+            bindings: cameraBindings,
+            memberRole: activeMemberRole
+        )
+        switch decision {
+        case .deny(let message):
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: lastTurnRoute,
+                outbound: .none,
+                summary: "[摄像头云台] 拦截（\(payload.action.rawValue)）· \(AuditRedactor.redact(utterance)) → \(message)",
+                actionsExecuted: [],
+                verified: false
+            ))
+            return (message, true, false, "云台操作已拦截", nil)
+
+        case .allow(let approved):
+            guard let currentHub = hub else {
+                let msg = "尚未连接 Home Assistant，无法控制「\(approved.binding.alias)」云台。"
+                await auditLogStore.record(AuditLogEntry(
+                    memberName: actor,
+                    source: source,
+                    route: lastTurnRoute,
+                    outbound: .none,
+                    summary: "[摄像头云台 · \(approved.binding.alias)] 未连接 HA（\(approved.action.rawValue)）",
+                    actionsExecuted: [],
+                    verified: false
+                ))
+                return (msg, true, false, "未连接 Home Assistant", nil)
+            }
+            let ptzResult: CameraPTZResult
+            do {
+                ptzResult = try await currentHub.executeCameraPTZ(approved)
+            } catch {
+                let comps = started.duration(to: .now).components
+                let elapsedMs = Int(max(0, comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000))
+                await auditLogStore.record(AuditLogEntry(
+                    memberName: actor,
+                    source: source,
+                    route: lastTurnRoute,
+                    outbound: .lanHomeAssistant,
+                    summary: "[摄像头云台 · \(approved.binding.alias)] \(approved.action.rawValue) 失败 → \(AuditRedactor.redact(error.localizedDescription))",
+                    actionsExecuted: [],
+                    verified: false,
+                    latencyMs: elapsedMs
+                ))
+                throw error
+            }
+            let comps = started.duration(to: .now).components
+            let elapsedMs = Int(max(0, comps.seconds * 1000 + comps.attoseconds / 1_000_000_000_000_000))
+            let actionTag = "摄像头云台 · \(approved.binding.alias) · \(approved.action.label)"
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: lastTurnRoute,
+                outbound: .lanHomeAssistant,
+                summary: "[摄像头云台 · \(approved.binding.alias)] \(approved.action.rawValue) → \(ptzResult.detail)",
+                actionsExecuted: ptzResult.denied ? [] : [actionTag],
+                verified: ptzResult.verified,
+                latencyMs: elapsedMs
+            ))
+            return (ptzResult.spokenReply, ptzResult.denied || !ptzResult.verified, ptzResult.verified, actionTag, ptzResult)
+        }
+    }
+
+    /// Unified single entry point for conversational family member profile management (`family_member`)
+    /// across Compatible, Standard, and Realtime paths.
+    func performFamilyMember(
+        _ payload: FamilyMemberPayload,
+        utterance: String,
+        source: AuditSource
+    ) async throws -> (answer: String, warning: Bool, actionLabel: String) {
+        let actor = memberName.isEmpty ? "默认成员" : memberName
+        let allMembers = await familyMemberStore.list()
+        let decision = ExecutionPolicy.evaluateFamilyMember(
+            payload: payload,
+            utterance: utterance,
+            activeRole: activeMemberRole,
+            activeMember: activeMember,
+            allMembers: allMembers
+        )
+        switch decision {
+        case .deny(let message):
+            await auditLogStore.record(AuditLogEntry(
+                memberName: actor,
+                source: source,
+                route: lastTurnRoute,
+                outbound: .none,
+                summary: "[家庭成员档案] 拦截（\(payload.action.rawValue)）· \(AuditRedactor.redact(utterance)) → \(message)",
+                actionsExecuted: [],
+                verified: false
+            ))
+            return (message, true, "家庭成员档案操作已拦截")
+
+        case .allow(let resolved):
+            switch resolved.action {
+            case .list:
+                let currentLabel = activeMember.map { "\($0.name)（\($0.role.shortLabel)）" } ?? "\(actor)（\(activeMemberRole.shortLabel)）"
+                let spoken: String
+                if allMembers.isEmpty {
+                    spoken = "目前还没有登记家庭成员档案，当前身份是\(currentLabel)。"
+                } else {
+                    let rows = allMembers.map { m -> String in
+                        let aliasPart = m.aliases.isEmpty ? "" : "（称呼：\(m.aliases.joined(separator: "/"))）"
+                        let relPart = m.relationship.map { "，\($0)" } ?? ""
+                        let visPart: String
+                        if !activeMemberRole.isRestricted && m.visualRecognitionOptIn && !(m.visualTraits?.isEmpty ?? true) {
+                            visPart = "，已开启视觉识人"
+                        } else {
+                            visPart = ""
+                        }
+                        return "\(m.name)\(aliasPart)[\(m.role.shortLabel)\(relPart)\(visPart)]"
+                    }
+                    spoken = "当前身份是\(currentLabel)。已登记 \(allMembers.count) 位家庭成员：\(rows.joined(separator: "；"))。"
+                }
+                await auditLogStore.record(AuditLogEntry(
+                    memberName: actor,
+                    source: source,
+                    route: lastTurnRoute,
+                    outbound: .none,
+                    summary: "[家庭成员档案] 查询列表（共 \(allMembers.count) 人）",
+                    actionsExecuted: ["家庭成员档案 · 查询"],
+                    verified: true
+                ))
+                return (spoken, false, "家庭成员档案 · 查询")
+
+            case .switchActive:
+                guard let target = resolved.targetMember else {
+                    return ("没找到目标家庭成员。", true, "切换成员失败")
+                }
+                setActiveMember(target)
+                await realtimeHub.reloadExtensionContext(pushSessionUpdate: true)
+                configRevision &+= 1
+                let spoken = "已切换到「\(target.name)」（\(target.role.shortLabel)）身份。"
+                await auditLogStore.record(AuditLogEntry(
+                    memberName: target.name,
+                    source: source,
+                    route: lastTurnRoute,
+                    outbound: .none,
+                    summary: "[家庭成员档案] 切换活跃成员 → \(target.name)（\(target.role.rawValue)）",
+                    actionsExecuted: ["切换家庭成员 · \(target.name)"],
+                    verified: true
+                ))
+                return (spoken, false, "已切换成员 · \(target.name)")
+
+            case .delete:
+                guard let target = resolved.targetMember else {
+                    return ("没找到要移除的家庭成员。", true, "删除成员失败")
+                }
+                let removed = try await familyMemberStore.removeSafely(id: target.id)
+                if activeMember?.id == removed.id {
+                    let remaining = await familyMemberStore.list()
+                    setActiveMember(remaining.first)
+                } else {
+                    await realtimeHub.reloadExtensionContext(pushSessionUpdate: true)
+                }
+                configRevision &+= 1
+                let spoken = "已移除家庭成员「\(removed.name)」的档案。"
+                await auditLogStore.record(AuditLogEntry(
+                    memberName: actor,
+                    source: source,
+                    route: lastTurnRoute,
+                    outbound: .none,
+                    summary: "[家庭成员档案] 已移除成员「\(removed.name)」",
+                    actionsExecuted: ["移除家庭成员 · \(removed.name)"],
+                    verified: true
+                ))
+                return (spoken, false, "已移除成员 · \(removed.name)")
+
+            case .upsert:
+                let p = resolved.payload
+                let saved: FamilyMember
+                if let existing = resolved.targetMember {
+                    let effectiveOptIn: Bool? = {
+                        if let explicit = p.visualRecognitionOptIn { return explicit }
+                        if let traits = p.visualTraits, !traits.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            return true
+                        }
+                        return nil
+                    }()
+                    saved = try await familyMemberStore.updateProfile(
+                        id: existing.id,
+                        appendAliases: p.aliases,
+                        relationship: p.relationship,
+                        role: resolved.resolvedRole,
+                        appendPreferences: p.preferences,
+                        visualTraits: p.visualTraits,
+                        visualRecognitionOptIn: effectiveOptIn
+                    )
+                } else {
+                    let newName = (p.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let newRole = resolved.resolvedRole ?? .member
+                    let hasTraits = !(p.visualTraits?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    let optIn = p.visualRecognitionOptIn ?? hasTraits
+                    saved = try await familyMemberStore.add(
+                        name: newName,
+                        role: newRole,
+                        aliases: p.aliases ?? [],
+                        relationship: p.relationship,
+                        preferences: p.preferences ?? [],
+                        visualTraits: p.visualTraits,
+                        visualRecognitionOptIn: optIn
+                    )
+                }
+                if activeMember?.id == saved.id {
+                    setActiveMember(saved)
+                }
+                await realtimeHub.reloadExtensionContext(pushSessionUpdate: true)
+                configRevision &+= 1
+                var notes = [String]()
+                if !saved.aliases.isEmpty { notes.append("称呼：\(saved.aliases.joined(separator: "/"))") }
+                if let rel = saved.relationship { notes.append("关系：\(rel)") }
+                if !saved.preferences.isEmpty { notes.append("偏好 \(saved.preferences.count) 项") }
+                if saved.visualRecognitionOptIn && !(saved.visualTraits?.isEmpty ?? true) {
+                    notes.append("已开启本地视觉识人参考")
+                }
+                let detailSuffix = notes.isEmpty ? "" : "（\(notes.joined(separator: "，"))）"
+                let spoken = "已保存家庭成员「\(saved.name)」（\(saved.role.shortLabel)）档案\(detailSuffix)。"
+                await auditLogStore.record(AuditLogEntry(
+                    memberName: actor,
+                    source: source,
+                    route: lastTurnRoute,
+                    outbound: .none,
+                    summary: "[家庭成员档案] 保存成员「\(saved.name)」（\(saved.role.rawValue)，视觉识人=\(saved.visualRecognitionOptIn)）",
+                    actionsExecuted: ["更新家庭成员 · \(saved.name)"],
+                    verified: true
+                ))
+                return (spoken, false, "已更新成员 · \(saved.name)")
+            }
         }
     }
 
