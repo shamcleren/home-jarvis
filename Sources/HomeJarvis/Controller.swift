@@ -183,15 +183,37 @@ final class Controller {
         cameraBindings.filter(\.canLook).map(\.alias).sorted()
     }
 
+    var effectiveCameraPromptLabels: [String] {
+        cameraBindings
+            .filter(\.canLook)
+            .sorted { $0.alias < $1.alias }
+            .map { binding in
+                let room = binding.room.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !room.isEmpty && !binding.alias.contains(room) {
+                    return "\(binding.alias)（\(room)）"
+                }
+                return binding.alias
+            }
+    }
+
     var effectiveAnnouncementSpeakerAliases: [String] {
-        effectiveHomeBindings.filter(\.isMediaPlayer).map(\.name).sorted()
+        var names = Set(effectiveHomeBindings.filter(\.isMediaPlayer).map(\.name))
+        if let fallbackDefault = resolvedDefaultAnnouncementSpeakerName {
+            names.insert(fallbackDefault)
+        }
+        return names.sorted()
     }
 
     var resolvedDefaultAnnouncementSpeakerName: String? {
         let speakers = effectiveHomeBindings.filter(\.isMediaPlayer)
-        if !defaultAnnouncementSpeakerEntityID.isEmpty,
-           let matched = speakers.first(where: { $0.entity == defaultAnnouncementSpeakerEntityID }) {
-            return matched.name
+        let cleanDefaultID = defaultAnnouncementSpeakerEntityID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanDefaultID.isEmpty {
+            if let matched = speakers.first(where: { $0.entity == cleanDefaultID }) {
+                return matched.name
+            }
+            if HomeBinding.validID(cleanDefaultID), cleanDefaultID.hasPrefix("media_player.") {
+                return "默认音箱"
+            }
         }
         if speakers.count == 1 {
             return speakers[0].name
@@ -2416,6 +2438,19 @@ final class Controller {
                     }
                     return reply(result.answer, warning: result.warning)
                 }
+                // Pre-LLM deterministic fast route when the user explicitly names a bound camera or asks to view a camera:
+                // skips fragile local tool selection and still enforces 100% of ExecutionPolicy, DataPolicy, and HA privacy gates.
+                if !shortcut,
+                   let explicitCameraIntent = VisionRouter.detectCameraLookIntent(sentence, bindings: cameraBindings),
+                   explicitCameraIntent.isExplicitCameraMention {
+                    let step = ToolCall(
+                        .cameraLook,
+                        value: 0,
+                        text: explicitCameraIntent.question,
+                        scope: explicitCameraIntent.cameraAlias
+                    )
+                    return try await executeCameraLookStep(step, sentence: sentence)
+                }
                 expandThisTurn = !shortcut && compatibleBrain == nil && desktopEnabled && automatic && Media.shouldExpand(sentence,enabled:movieFullScreen)
                 if !shortcut, compatibleBrain == nil, desktopEnabled, cloudVision, live.opened == nil, LiveSpeech.refersToScreen(sentence),
                    let foreground, foreground.processIdentifier != getpid() {
@@ -2435,6 +2470,7 @@ final class Controller {
                     let activeBindings = effectiveHomeBindings
                     let readOnlyBindings = activeBindings.filter { !$0.isScene && $0.phoneName == nil }
                     let normalizedSentence = SpokenChineseNormalizer.normalize(sentence)
+                    let naturalCameraIntent = VisionRouter.detectCameraLookIntent(sentence, bindings: cameraBindings)
                     let targets = try HomeTargets(
                         normalizedSentence,
                         bindings: activeBindings,
@@ -2443,7 +2479,8 @@ final class Controller {
                         catalog: catalog,
                         roomAliases: roomAliases
                     )
-                    if let fastMatch = CompatibleFastPath.match(
+                    if naturalCameraIntent == nil,
+                       let fastMatch = CompatibleFastPath.match(
                         normalizedSentence,
                         targets: targets,
                         bindings: activeBindings,
@@ -2557,7 +2594,7 @@ final class Controller {
                     // or inspection so a hallucinated/empty-promise zero-tool reply can NEVER be spoken
                     // before our runtime guardrail verifies it.
                     let useStreamingTransport = onAssistantDelta != nil
-                    let streamingDeltaHandler: (@Sendable (String) async -> Void)? = actionIntent == nil ? onAssistantDelta : nil
+                    let streamingDeltaHandler: (@Sendable (String) async -> Void)? = (actionIntent == nil && naturalCameraIntent == nil) ? onAssistantDelta : nil
                     lastTurnRoute = .localLLM
                     lastCompatibleLLMActiveAt = .now
                     let proposal: Plan
@@ -2612,6 +2649,19 @@ final class Controller {
                         let isHonestRefusal = CompatibleResponseGuard.isExplicitHonestRefusal(plain.reply)
                         let fabricated = CompatibleResponseGuard.isFabricatedReply(plain.reply, intent: actionIntent)
                         let perfunctory = CompatibleResponseGuard.isPerfunctoryAckReply(plain.reply)
+
+                        // Structural anti-hallucination guardrail for natural live-scene visual questions:
+                        // When a bound camera covers the asked room/scene and the LLM returned zero tool calls,
+                        // NEVER allow zero-capture fabricated visual descriptions (e.g. "还有人在那儿呢") to reach TTS.
+                        if let camIntent = naturalCameraIntent, !isHonestRefusal {
+                            let step = ToolCall(
+                                .cameraLook,
+                                value: 0,
+                                text: camIntent.question,
+                                scope: camIntent.cameraAlias
+                            )
+                            return try await executeCameraLookStep(step, sentence: sentence)
+                        }
 
                         // Structural anti-false-success guardrail:
                         // When the user expressed an explicit executable intent (control, live status query, or app launch)
@@ -2740,6 +2790,20 @@ final class Controller {
                         _ = try validatedProposal.checked(mediaOnly: false, desktop: false)
                         return try await executeSpeakerAnnounceStep(only, sentence: sentence)
                     }
+                    // Anti-misroute guardrail: when the user asks a natural visual scene/object question (e.g. "茶几上有什么")
+                    // without asking about lights/appliances, intercept a mistaken `home_status` light query and route to `camera_look`.
+                    if let camIntent = naturalCameraIntent,
+                       !validatedProposal.steps.isEmpty,
+                       validatedProposal.steps.allSatisfy({ $0.action == .homeStatus }),
+                       !VisionRouter.mentionsNonCameraHomeDevice(sentence) {
+                        let step = ToolCall(
+                            .cameraLook,
+                            value: 0,
+                            text: camIntent.question,
+                            scope: camIntent.cameraAlias
+                        )
+                        return try await executeCameraLookStep(step, sentence: sentence)
+                    }
                     if validatedProposal.steps.allSatisfy({ $0.action.household }) {
                         let resolvedPlan: Plan
                         // When a generic room phrase ("卧室灯"/"房间灯") maps to multiple fixtures in the room,
@@ -2844,11 +2908,12 @@ final class Controller {
                     if let opened = live.opened { state += " · 已提前打开" + (opened.localizedName ?? "播放器") + "，仍需返回完整动作" }
                     let currentMember = activeMember?.memoryMemberKey ?? (memberName.isEmpty ? nil : memberName)
                     let memoryContext = shortcut ? "" : await memoryStore.promptContext(member: currentMember, maxItems: 10, maxChars: 600)
+                    let naturalCameraIntent = shortcut ? nil : VisionRouter.detectCameraLookIntent(sentence, bindings: cameraBindings)
                     lastTurnRoute = .cloud
                     // Hybrid SSE streaming fast path: for pure conversational Q&A when a voice pipeline
                     // supplied `onAssistantDelta`, stream cloud text chunks directly into LocalTTS clause buffer;
                     // any tool-capable utterance or streaming error seamlessly falls back to `planText(...)`.
-                    if let onAssistantDelta, !shortcut,
+                    if let onAssistantDelta, !shortcut, naturalCameraIntent == nil,
                        CloudBrain.isLikelyPureConversational(sentence, bindings: activeBindings) {
                         if let streamed = try? await brain.streamConversationalReply(
                             sentence,
@@ -2886,6 +2951,18 @@ final class Controller {
                     }
                     if plan.steps.allSatisfy({ $0.action.isSpeakerAnnounce }), let only = plan.steps.first {
                         return try await executeSpeakerAnnounceStep(only, sentence: sentence)
+                    }
+                    if let camIntent = naturalCameraIntent {
+                        if plan.steps.isEmpty && !CompatibleResponseGuard.isExplicitHonestRefusal(plan.reply) {
+                            let step = ToolCall(.cameraLook, value: 0, text: camIntent.question, scope: camIntent.cameraAlias)
+                            return try await executeCameraLookStep(step, sentence: sentence)
+                        }
+                        if !plan.steps.isEmpty,
+                           plan.steps.allSatisfy({ $0.action == .homeStatus }),
+                           !VisionRouter.mentionsNonCameraHomeDevice(sentence) {
+                            let step = ToolCall(.cameraLook, value: 0, text: camIntent.question, scope: camIntent.cameraAlias)
+                            return try await executeCameraLookStep(step, sentence: sentence)
+                        }
                     }
                     // Resolve all named apps before starting a multi-step request.
                     if plan.steps.count > 1 {
@@ -3025,8 +3102,9 @@ final class Controller {
         onContentDelta: (@Sendable (String) async -> Void)? = nil
     ) async throws -> Plan {
         if let compatible = planner as? CompatibleBrain {
-            let camAliases = effectiveCameraAliases
+            let camAliases = effectiveCameraPromptLabels
             let speakerAliases = effectiveAnnouncementSpeakerAliases
+            let defaultSpeaker = resolvedDefaultAnnouncementSpeakerName
             if useStreaming || onContentDelta != nil {
                 return try await compatible.planStreaming(
                     text,
@@ -3038,6 +3116,7 @@ final class Controller {
                     memoryContext: memoryContext,
                     cameraAliases: camAliases,
                     speakerAliases: speakerAliases,
+                    defaultSpeakerAlias: defaultSpeaker,
                     onContentDelta: onContentDelta
                 )
             }
@@ -3050,7 +3129,8 @@ final class Controller {
                 persona: persona,
                 memoryContext: memoryContext,
                 cameraAliases: camAliases,
-                speakerAliases: speakerAliases
+                speakerAliases: speakerAliases,
+                defaultSpeakerAlias: defaultSpeaker
             )
         }
         if useStreaming || onContentDelta != nil {

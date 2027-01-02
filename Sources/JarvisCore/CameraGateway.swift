@@ -258,10 +258,16 @@ public enum CameraSettings {
     /// Never invents or guesses an unconfigured camera.
     public static func findBinding(_ rawQuery: String, in bindings: [CameraBinding]) -> CameraBinding? {
         guard !bindings.isEmpty else { return nil }
-        let cleaned = rawQuery
+        var cleaned = rawQuery
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "「", with: "")
             .replacingOccurrences(of: "」", with: "")
+        // Strip optional trailing room annotation echoed from prompts (e.g. "主摄（客厅）" -> "主摄").
+        if let idx = cleaned.range(of: "（")?.lowerBound, cleaned.hasSuffix("）") {
+            cleaned = String(cleaned[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let idx = cleaned.range(of: "(")?.lowerBound, cleaned.hasSuffix(")") {
+            cleaned = String(cleaned[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let compact = cleaned.filter { !$0.isWhitespace }
 
         if compact.isEmpty || ["摄像头", "摄像机", "监控", "相机", "画面", "default"].contains(compact.lowercased()) {

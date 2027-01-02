@@ -208,7 +208,8 @@ extension CompatibleBrain: TextPlanner {
         persona: AssistantPersona,
         memoryContext: String,
         cameraAliases: [String],
-        speakerAliases: [String]
+        speakerAliases: [String],
+        defaultSpeakerAlias: String? = nil
     ) async throws -> Plan {
         try await planInternal(
             text,
@@ -220,6 +221,7 @@ extension CompatibleBrain: TextPlanner {
             memoryContext: memoryContext,
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
+            defaultSpeakerAlias: defaultSpeakerAlias,
             allowTools: true
         )
     }
@@ -259,6 +261,7 @@ extension CompatibleBrain: TextPlanner {
         memoryContext: String,
         cameraAliases: [String],
         speakerAliases: [String],
+        defaultSpeakerAlias: String? = nil,
         onContentDelta: (@Sendable (String) async -> Void)?
     ) async throws -> Plan {
         try await planStreamingInternal(
@@ -271,6 +274,7 @@ extension CompatibleBrain: TextPlanner {
             memoryContext: memoryContext,
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
+            defaultSpeakerAlias: defaultSpeakerAlias,
             allowTools: true,
             onContentDelta: onContentDelta
         )
@@ -285,7 +289,8 @@ extension CompatibleBrain: TextPlanner {
         persona: AssistantPersona = .default,
         memoryContext: String = "",
         cameraAliases: [String] = [],
-        speakerAliases: [String] = []
+        speakerAliases: [String] = [],
+        defaultSpeakerAlias: String? = nil
     ) async throws {
         try Task.checkCancellation()
         let allowedFixtures = try Self.normalizedFixtures(fixtures)
@@ -294,7 +299,8 @@ extension CompatibleBrain: TextPlanner {
             persona: persona,
             memoryContext: memoryContext,
             cameraAliases: cameraAliases,
-            speakerAliases: speakerAliases
+            speakerAliases: speakerAliases,
+            defaultSpeakerAlias: defaultSpeakerAlias
         )
         _ = try await postChat(body)
     }
@@ -306,7 +312,8 @@ extension CompatibleBrain: TextPlanner {
         persona: AssistantPersona = .default,
         memoryContext: String = "",
         cameraAliases: [String] = [],
-        speakerAliases: [String] = []
+        speakerAliases: [String] = [],
+        defaultSpeakerAlias: String? = nil
     ) throws -> Data {
         let allowedFixtures = try Self.normalizedFixtures(fixtures)
         let (systemPrompt, tools) = Self.buildStableSystemAndTools(
@@ -315,6 +322,7 @@ extension CompatibleBrain: TextPlanner {
             memoryContext: memoryContext,
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
+            defaultSpeakerAlias: defaultSpeakerAlias,
             allowTools: true
         )
         var payload: [String: Any] = [
@@ -465,6 +473,7 @@ extension CompatibleBrain: TextPlanner {
         memoryContext: String,
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
+        defaultSpeakerAlias: String? = nil,
         allowTools: Bool
     ) async throws -> Plan {
         try Task.checkCancellation()
@@ -485,6 +494,7 @@ extension CompatibleBrain: TextPlanner {
             memoryContext: memoryContext,
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
+            defaultSpeakerAlias: defaultSpeakerAlias,
             allowTools: allowTools
         )
 
@@ -520,6 +530,7 @@ extension CompatibleBrain: TextPlanner {
         memoryContext: String,
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
+        defaultSpeakerAlias: String? = nil,
         allowTools: Bool,
         onContentDelta: (@Sendable (String) async -> Void)?
     ) async throws -> Plan {
@@ -541,6 +552,7 @@ extension CompatibleBrain: TextPlanner {
             memoryContext: memoryContext,
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
+            defaultSpeakerAlias: defaultSpeakerAlias,
             allowTools: allowTools,
             stream: true
         )
@@ -740,6 +752,7 @@ extension CompatibleBrain: TextPlanner {
         memoryContext: String,
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
+        defaultSpeakerAlias: String? = nil,
         allowTools: Bool
     ) -> (systemPrompt: String, tools: [[String: Any]]?) {
         guard allowTools else {
@@ -747,16 +760,24 @@ extension CompatibleBrain: TextPlanner {
         }
         let cleanCameras = Array(Set(cameraAliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
         let cleanSpeakers = Array(Set(speakerAliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+        let cleanDefaultSpeaker = defaultSpeakerAlias?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var sections = [persona.systemPrefix(), Self.toolSystemBasePrefix]
         if let fixtures {
             sections.append(Self.homeToolsSystemSuffix + "\n已绑定设备：" + Self.compactFixtureInventory(fixtures))
         }
         if !cleanCameras.isEmpty {
-            sections.append("看摄像头画面调\(cameraLookToolName)（仅限已配置：\(cleanCameras.joined(separator: "、"))）。")
+            sections.append("你的「眼睛」是已接入的家用摄像头（\(cleanCameras.joined(separator: "、"))）：凡涉及看家里现场、现在怎么样、有没有人/都有谁在、茶几桌上有什么、门口快递等（即使没说「摄像头」），必须主动用眼睛调用\(cameraLookToolName)实拍查看，严禁瞎猜或改查灯敷衍。")
         }
         if !cleanSpeakers.isEmpty {
-            sections.append("音箱语音播报/全屋广播调\(speakerAnnounceToolName)（可用音箱：\(cleanSpeakers.joined(separator: "、"))，最多80字）。")
+            let speakerLabels = cleanSpeakers.map { name -> String in
+                if let def = cleanDefaultSpeaker, !def.isEmpty, name == def {
+                    return "\(name)（默认播报音箱）"
+                }
+                return name
+            }
+            let mouthLabel = (cleanDefaultSpeaker?.isEmpty == false) ? "「\(cleanDefaultSpeaker!)」" : ""
+            sections.append("你向空间/家人喊话的「嘴巴」是默认播报音箱\(mouthLabel)（可用：\(speakerLabels.joined(separator: "、"))）：凡涉及向客厅/房间播报、喊人、广播提醒，主动调\(speakerAnnounceToolName)喊话（说默认音箱或未指定时target留空，最多80字）；仅跟当前通话人一对一聊天仍直接语音回复，不要误广播。")
         }
         let cleanMemory = memoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanMemory.isEmpty {
@@ -936,7 +957,7 @@ extension CompatibleBrain: TextPlanner {
                 "type": "function",
                 "function": [
                     "name": Self.cameraLookToolName,
-                    "description": "看摄像头画面",
+                    "description": "按需看摄像头画面（含问房间现在怎么样/都有谁在/茶几桌上有啥/有没有人，严禁凭空猜测）",
                     "parameters": cameraLookParameters
                 ]
             ])
@@ -955,7 +976,7 @@ extension CompatibleBrain: TextPlanner {
                 "type": "function",
                 "function": [
                     "name": Self.speakerAnnounceToolName,
-                    "description": "音箱播报",
+                    "description": "音箱语音播报（说默认音箱或未指定时target留空）",
                     "parameters": speakerAnnounceParameters
                 ]
             ])
@@ -972,6 +993,7 @@ extension CompatibleBrain: TextPlanner {
         memoryContext: String,
         cameraAliases: [String] = [],
         speakerAliases: [String] = [],
+        defaultSpeakerAlias: String? = nil,
         allowTools: Bool,
         stream: Bool = false
     ) throws -> Data {
@@ -981,6 +1003,7 @@ extension CompatibleBrain: TextPlanner {
             memoryContext: memoryContext,
             cameraAliases: cameraAliases,
             speakerAliases: speakerAliases,
+            defaultSpeakerAlias: defaultSpeakerAlias,
             allowTools: allowTools
         )
 

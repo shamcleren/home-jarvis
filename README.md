@@ -8,6 +8,14 @@
 
 ---
 
+## 系统架构全景
+
+![Home Jarvis Architecture](Docs/assets/architecture.svg)
+
+> 完整五官数据流、Mermaid 源码与 `DataPolicy` / `ExecutionPolicy` 安全隐私边界见 [Docs/Architecture.md](Docs/Architecture.md)。
+
+---
+
 ## 核心能力矩阵（v0.1 → v0.5.0）
 
 | 能力域 | 核心特性 | 验证口径 |

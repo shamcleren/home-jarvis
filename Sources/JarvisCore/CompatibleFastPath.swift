@@ -35,7 +35,11 @@ public enum SpokenChineseNormalizer {
         ("确定宽了没", "确定关了没"),
         ("确定宽着吗", "确定关着吗"),
         ("确认宽了吗", "确认关了吗"),
-        ("确认宽了没", "确认关了没")
+        ("确认宽了没", "确认关了没"),
+        ("默认音响", "默认音箱"),
+        ("音响博宝", "音箱播报"),
+        ("音箱博宝", "音箱播报"),
+        ("博宝开饭", "播报开饭")
     ]
 
     private static let regexRules: [(NSRegularExpression, String)] = {
@@ -49,7 +53,11 @@ public enum SpokenChineseNormalizer {
             (#"((?:灯|开关|卧室|主卧|客厅|厨房|房间|全屋)[^，,。？！?!]{0,4})宽了(吗|没)"#, "$1关了$2"),
             (#"((?:灯|开关|卧室|主卧|客厅|厨房|房间|全屋)[^，,。？！?!]{0,4})宽(掉|上)"#, "$1关$2"),
             // Whisper homophone "关调" -> "关掉" in explicit lighting/room context.
-            (#"((?:灯|开关|卧室|主卧|客厅|厨房|房间|全屋)[^，,。？！?!]{0,6})关调"#, "$1关掉")
+            (#"((?:灯|开关|卧室|主卧|客厅|厨房|房间|全屋)[^，,。？！?!]{0,6})关调"#, "$1关掉"),
+            // Whisper homophone "查几上/查几那/茶机上" -> "茶几上/茶几那" (never alters "查几个"/"查几天").
+            (#"(?:查几|茶机|擦几)(?=[上里边旁那这])"#, "茶几"),
+            // Whisper homophone "博宝/波报/播包" in speaker announcement context -> "播报".
+            (#"((?:音箱|音响|喇叭|全屋|默认)[^，,。？！?!]{0,4})(?:博宝|波报|播包)"#, "$1播报")
         ]
         return specs.compactMap { pattern, template in
             guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
@@ -1500,6 +1508,7 @@ public enum CompatibleResponseGuard {
 
     private static let fabricatedHomeStateMarkers = [
         "亮着", "开着", "熄着", "关着", "在书房", "在客厅", "在卧室", "看动画片", "看书", "在二楼", "在一楼",
+        "还有人在", "有人在", "没人在", "没有人", "茶几上", "桌上有",
         "刚才把", "刚才已经"
     ]
 

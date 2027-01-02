@@ -12,6 +12,11 @@ public struct HomeCatalog: Sendable {
         let device_id,original_name,name,disabled_by:String?
         let entity_id,platform:String
     }
+    struct StateRow: Decodable {
+        let entity_id: String
+        struct Attrs: Decodable { let friendly_name: String? }
+        let attributes: Attrs?
+    }
     struct AreaRow: Decodable { let area_id,name:String }
     public struct Device: Sendable, Identifiable {
         public let id,name,area,model:String
@@ -21,36 +26,101 @@ public struct HomeCatalog: Sendable {
     public let devices:[Device]
     public var entityCount:Int { devices.reduce(0) { $0 + $1.entities.count } }
 
-    init(devices:Data,entities:Data,areas:Data) throws {
+    init(devices:Data,entities:Data,areas:Data,states:Data? = nil) throws {
         let decoder = JSONDecoder()
         let rows = try decoder.decode(Result<DeviceRow>.self,from:devices).result
         let members = try decoder.decode(Result<EntityRow>.self,from:entities).result
-        // Support all real Home Assistant integration platforms (xiaomi_home, aqara, homekit_controller,
+        var friendlyByEntityID = [String: String]()
+        if let states, let decodedStates = try? decoder.decode([StateRow].self, from: states) {
+            for row in decodedStates {
+                if let fn = row.attributes?.friendly_name?.trimmingCharacters(in: .whitespacesAndNewlines), !fn.isEmpty {
+                    friendlyByEntityID[row.entity_id] = fn
+                }
+            }
+        }
+        // Support all real Home Assistant integration platforms (xiaomi_home, aqara, apple_tv, homekit_controller,
         // mqtt/Zigbee2MQTT, matter, yeelight, hue, zha, tuya, esphome, sonos, etc.), skipping only synthetic demo entries.
         let excludedPlatforms: Set<String> = ["demo"]
-        let byID = Dictionary(
-            grouping: members.filter { !excludedPlatforms.contains($0.platform.lowercased()) },
-            by: { $0.device_id }
-        )
+        let validMembers = members.filter { !excludedPlatforms.contains($0.platform.lowercased()) }
+        let byID = Dictionary(grouping: validMembers, by: { $0.device_id })
         let rooms = try decoder.decode(Result<AreaRow>.self,from:areas).result
-        self.devices = rows.compactMap { row -> Device? in
+        let knownDeviceIDs = Set(rows.map(\.id))
+
+        var builtDevices: [Device] = rows.compactMap { row -> Device? in
             let entries = byID[row.id] ?? []
             let hasNonDemoIdentifier = row.identifiers?.contains(where: { pair in
                 guard let first = pair.first?.lowercased() else { return false }
                 return !excludedPlatforms.contains(first)
             }) == true
             guard !entries.isEmpty || hasNonDemoIdentifier else { return nil }
-            let name = (row.name_by_user ?? row.name ?? "未命名").trimmingCharacters(in:.whitespacesAndNewlines)
+            let rawDeviceName = (row.name_by_user ?? row.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = rawDeviceName.isEmpty ? "未命名" : rawDeviceName
             let area = rooms.first(where:{$0.area_id == row.area_id})?.name ?? "未分区"
             let model = row.model ?? ""
-            let controls = row.disabled_by == nil ? entries.compactMap { Self.control($0,name:name,model:model) } : []
+            let controls = row.disabled_by == nil ? entries.compactMap {
+                Self.control(
+                    $0,
+                    name: rawDeviceName,
+                    model: model,
+                    friendlyName: friendlyByEntityID[$0.entity_id]
+                )
+            } : []
             let labels = entries.map { item in
                 let kind = String(item.entity_id.prefix(while:{$0 != "."}))
-                let label = (item.name ?? item.original_name ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+                let label = (item.name ?? item.original_name ?? friendlyByEntityID[item.entity_id] ?? "")
+                    .trimmingCharacters(in:.whitespacesAndNewlines)
                 return (label.isEmpty ? kind : label + " · " + kind) + (item.disabled_by == nil ? "" : "（未启用）")
             }
             return Device(id:row.id,name:name,area:area,model:model,entities:labels.sorted(),controls:controls)
-        }.sorted { ($0.area + $0.name).localizedStandardCompare($1.area + $1.name) == .orderedAscending }
+        }
+
+        // Also capture standalone `media_player.*` entities without a matching `device_registry` row
+        // (e.g. certain AirPlay / Apple TV / DLNA / group media players whose `device_id` is nil).
+        var coveredEntities = Set(builtDevices.flatMap { $0.controls.map(\.entity) })
+        for item in validMembers where item.entity_id.hasPrefix("media_player.") && item.disabled_by == nil {
+            let hasDevice = item.device_id.map { knownDeviceIDs.contains($0) } ?? false
+            guard !hasDevice || !coveredEntities.contains(item.entity_id) else { continue }
+            if let binding = Self.control(
+                item,
+                name: "",
+                model: "",
+                friendlyName: friendlyByEntityID[item.entity_id]
+            ), coveredEntities.insert(binding.entity).inserted {
+                builtDevices.append(Device(
+                    id: "entity:\(item.entity_id)",
+                    name: binding.name,
+                    area: "未分区",
+                    model: item.platform,
+                    entities: ["\(binding.name) · media_player"],
+                    controls: [binding]
+                ))
+            }
+        }
+        // Finally, include any active `media_player.*` present in `/api/states` that was absent from entity_registry.
+        for (entityID, friendly) in friendlyByEntityID where entityID.hasPrefix("media_player.") {
+            guard !coveredEntities.contains(entityID), HomeBinding.validID(entityID) else { continue }
+            let clean = Self.sanitizeAlias(friendly)
+            let resolvedAlias = clean.isEmpty ? Self.fallbackSlugAlias(for: entityID) : clean
+            if let binding = try? HomeBinding.parse(resolvedAlias + "=" + entityID).first,
+               coveredEntities.insert(binding.entity).inserted {
+                builtDevices.append(Device(
+                    id: "state:\(entityID)",
+                    name: binding.name,
+                    area: "未分区",
+                    model: "media_player",
+                    entities: ["\(binding.name) · media_player"],
+                    controls: [binding]
+                ))
+            }
+        }
+
+        self.devices = builtDevices.sorted { ($0.area + $0.name).localizedStandardCompare($1.area + $1.name) == .orderedAscending }
+    }
+
+    private static func fallbackSlugAlias(for entityID: String) -> String {
+        let slug = entityID.split(separator: ".", maxSplits: 1).dropFirst().first.map(String.init) ?? entityID
+        let clean = sanitizeAlias(slug.replacingOccurrences(of: "_", with: " "))
+        return clean.isEmpty ? "音箱" : clean
     }
 
     private static func sanitizeAlias(_ raw: String) -> String {
@@ -59,9 +129,11 @@ public struct HomeCatalog: Sendable {
         return String(filtered.prefix(32))
     }
 
-    private static func control(_ item:EntityRow,name:String,model:String) -> HomeBinding? {
+    private static func control(_ item:EntityRow,name:String,model:String,friendlyName:String? = nil) -> HomeBinding? {
         let id = item.entity_id
-        guard item.disabled_by == nil, HomeBinding.validID(id), !name.isEmpty else { return nil }
+        guard item.disabled_by == nil, HomeBinding.validID(id) else { return nil }
+        let isMediaPlayer = id.hasPrefix("media_player.")
+        guard isMediaPlayer || !name.isEmpty else { return nil }
         let feature = (item.name ?? item.original_name ?? "").trimmingCharacters(in:.whitespaces)
         let origFeature = (item.original_name ?? "").trimmingCharacters(in: .whitespaces)
         let lowerModel = model.lowercased()
@@ -134,7 +206,19 @@ public struct HomeCatalog: Sendable {
             guard let resolvedSuffix = suffix else { return nil }
             alias = name + resolvedSuffix
         } else if id.hasPrefix("media_player.") {
-            alias = name
+            // Preserve human-readable names for apple_tv / HomePod / AirPlay / Sonos / XiaoAi even when
+            // `entity.name` is nil (common in HA `apple_tv` integration where the name lives on device_registry
+            // or state `attributes.friendly_name`).
+            let candidates: [String?] = [
+                item.name,
+                friendlyName,
+                name.isEmpty || name == "未命名" ? nil : name,
+                item.original_name
+            ]
+            let picked = candidates
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty && $0 != "未命名" }
+            alias = picked ?? fallbackSlugAlias(for: id)
         } else if id.hasPrefix("lock.") {
             alias = name.contains("锁") ? name : name + "门锁"
         } else if id.hasPrefix("alarm_control_panel.") {
@@ -151,17 +235,35 @@ public struct HomeCatalog: Sendable {
     /// Never replace a manually named circuit or guess between duplicate names.
     public func merged(with manual:[HomeBinding]) -> [HomeBinding] {
         let used = Set(manual.map(\.entity))
-        let names = Set(manual.map(\.name))
+        var names = Set(manual.map(\.name))
         let proposed = devices.flatMap(\.controls)
         let groups = Dictionary(grouping:proposed,by:\.name)
-        return manual + proposed.filter { !used.contains($0.entity) && !names.contains($0.name) && groups[$0.name]?.count == 1 }
+        var extras = [HomeBinding]()
+        for item in proposed where !used.contains(item.entity) {
+            if !names.contains(item.name) && groups[item.name]?.count == 1 {
+                names.insert(item.name)
+                extras.append(item)
+            } else if item.isMediaPlayer {
+                // Disambiguate colliding media_player aliases using a short entity suffix instead of dropping speakers.
+                let slug = String(item.entity.split(separator: ".", maxSplits: 1).dropFirst().first ?? "")
+                let suffix = String(slug.suffix(6))
+                let candidate = Self.sanitizeAlias("\(item.name)_\(suffix)")
+                if !candidate.isEmpty, !names.contains(candidate),
+                   let disambiguated = try? HomeBinding.parse(candidate + "=" + item.entity).first {
+                    names.insert(disambiguated.name)
+                    extras.append(disambiguated)
+                }
+            }
+        }
+        return manual + extras
     }
 }
 
 extension HomeHub {
     public func catalog() async throws -> HomeCatalog {
         let results = try await registry()
-        return try HomeCatalog(devices:results.devices,entities:results.entities,areas:results.areas)
+        let states = try? await fetchStatesRaw()
+        return try HomeCatalog(devices:results.devices,entities:results.entities,areas:results.areas,states:states)
     }
 }
 

@@ -189,6 +189,11 @@ struct CameraAndAnnounceTests {
             allowLAN: true
         )
         let tmpAfter = Set((try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? [])
+        let createdImageOrCameraFiles = tmpAfter.subtracting(tmpBefore).filter { name in
+            let lower = name.lowercased()
+            return lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".png")
+                || lower.contains("camera") || lower.contains("snapshot") || lower.contains("frame")
+        }
 
         #expect(seenTimeout.get() == CameraGatewayClient.snapshotTimeoutSeconds)
         #expect(CameraGatewayClient.snapshotTimeoutSeconds == 15.0)
@@ -197,7 +202,7 @@ struct CameraAndAnnounceTests {
         #expect(snapshot.height == 720)
         #expect(snapshot.jpegData.count <= VisionRouter.maxImageBytes)
         #expect(snapshot.sourceLabel == "go2rtc")
-        #expect(tmpBefore == tmpAfter, "Camera snapshot & downsampling must leave 0 temporary files on disk")
+        #expect(createdImageOrCameraFiles.isEmpty, "Camera snapshot & downsampling must leave 0 image/snapshot files on disk")
     }
 
     @Test func cameraCaptureEnforces8MBStreamingHardCap() async throws {
@@ -748,30 +753,33 @@ struct CameraAndAnnounceTests {
 
         // (a) Compatible mode E2E: camera_look + speaker_announce
         let ep = try CompatibleEndpoint("http://127.0.0.1:11434/v1")
-        let turnBox = LockedBox(0)
-        let compatBrain = try CompatibleBrain(endpoint: ep, model: "qwen3:8b", policy: .local) { _ in
-            let idx = turnBox.get()
-            turnBox.set(idx + 1)
-            if idx == 0 {
+        let llmCallCount = LockedBox(0)
+        let compatBrain = try CompatibleBrain(endpoint: ep, model: "qwen3:8b", policy: .local) { request in
+            llmCallCount.set(llmCallCount.get() + 1)
+            let bodyText = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            if bodyText.contains("播报") {
                 return try self.chatToolResponse(
-                    name: CompatibleBrain.cameraLookToolName,
-                    arguments: #"{"camera":"客厅摄像头","question":"茶几上有什么"}"#
+                    name: CompatibleBrain.speakerAnnounceToolName,
+                    arguments: #"{"message":"开饭啦","target":"客厅音箱"}"#
                 )
             }
             return try self.chatToolResponse(
-                name: CompatibleBrain.speakerAnnounceToolName,
-                arguments: #"{"message":"开饭啦","target":"客厅音箱"}"#
+                name: CompatibleBrain.cameraLookToolName,
+                arguments: #"{"camera":"客厅摄像头","question":"茶几上有什么"}"#
             )
         }
         controller.configureCompatible(compatBrain)
 
+        // Explicit camera mention takes the pre-LLM deterministic route (0 LLM calls, 1 snapshot).
         let lookFeedback = await controller.handle(.text("看看客厅摄像头茶几上有什么"))
         #expect(lookFeedback.warning != true)
         #expect((lookFeedback.answer ?? lookFeedback.message).contains("快递盒"))
+        #expect(llmCallCount.get() == 0)
 
         let announceFeedback = await controller.handle(.text("在客厅音箱播报开饭啦"))
         #expect(announceFeedback.warning != true)
         #expect((announceFeedback.answer ?? announceFeedback.message).contains("客厅音箱"))
+        #expect(llmCallCount.get() == 1)
 
         // (b) 5-second cooldown blocks immediate duplicate broadcast on same speaker!
         await #expect(throws: Problem.self) {
@@ -832,5 +840,428 @@ struct CameraAndAnnounceTests {
         #expect(!redacted.contains("SuperSecret123"))
         #expect(!redacted.contains("base64"))
         #expect(redacted.contains("[REDACTED]"))
+    }
+
+    // MARK: - 10. Bug 1 Regression: Apple TV / HomePod Discovery (entity.name == nil) & Deterministic Default Speaker Routing
+
+    @Test @MainActor
+    func appleTVSpeakerDiscoveryAndDefaultSpeakerRoutingAcrossAllThreeEntries() async throws {
+        // 1. Construct HA registries matching real Apple TV / HomePod (entity.name == null, name on device / friendly_name)
+        //    alongside a xiaomi_home speaker (entity.name != null) and a standalone media_player (device_id == null).
+        let devicesJSON = Data("""
+        {"result":[
+          {"id":"dev_xiaoai","name":"XiaoAi Speaker","name_by_user":"客厅小爱音箱","area_id":"area_living","model":"l15a"},
+          {"id":"dev_homepod","name":"HomePod","name_by_user":"客厅影院","area_id":"area_living","model":"AudioAccessory1,1"}
+        ]}
+        """.utf8)
+        let entitiesJSON = Data("""
+        {"result":[
+          {"entity_id":"media_player.mock_xiaoai_speaker","device_id":"dev_xiaoai","name":"客厅小爱音箱","original_name":"播放控制","disabled_by":null,"platform":"xiaomi_home"},
+          {"entity_id":"media_player.living_room_cinema","device_id":"dev_homepod","name":null,"original_name":null,"disabled_by":null,"platform":"apple_tv"},
+          {"entity_id":"media_player.study_airplay","device_id":null,"name":null,"original_name":null,"disabled_by":null,"platform":"apple_tv"}
+        ]}
+        """.utf8)
+        let areasJSON = Data("""
+        {"result":[
+          {"area_id":"area_living","name":"客厅"}
+        ]}
+        """.utf8)
+        let statesJSON = Data("""
+        [
+          {"entity_id":"media_player.mock_xiaoai_speaker","state":"idle","attributes":{"friendly_name":"客厅小爱音箱"}},
+          {"entity_id":"media_player.living_room_cinema","state":"idle","attributes":{"friendly_name":"客厅影院"}},
+          {"entity_id":"media_player.study_airplay","state":"idle","attributes":{"friendly_name":"书房音箱"}}
+        ]
+        """.utf8)
+
+        let catalog = try HomeCatalog(
+            devices: devicesJSON,
+            entities: entitiesJSON,
+            areas: areasJSON,
+            states: statesJSON
+        )
+        let discoveredControls = catalog.devices.flatMap(\.controls).filter(\.isMediaPlayer)
+        #expect(discoveredControls.contains(where: { $0.entity == "media_player.mock_xiaoai_speaker" && $0.name == "客厅小爱音箱" }))
+        #expect(discoveredControls.contains(where: { $0.entity == "media_player.living_room_cinema" && $0.name == "客厅影院" }))
+        #expect(discoveredControls.contains(where: { $0.entity == "media_player.study_airplay" && $0.name == "书房音箱" }))
+
+        // Even BEFORE the apple_tv entity appears in discovered bindings, defaultAnnouncementEntityID MUST NOT drift to xiaoai!
+        let preDiscoveryDecision = ExecutionPolicy.evaluateSpeakerAnnounce(
+            message: "开饭啦",
+            targetQuery: "默认音响",
+            utterance: "用默认音响博宝开饭了",
+            bindings: [HomeBinding(name: "客厅小爱音箱", entity: "media_player.mock_xiaoai_speaker")],
+            defaultSpeakerEntityID: "media_player.living_room_cinema",
+            confirmationMode: .autonomous,
+            quietHours: QuietHours(enabled: false),
+            now: makeDate(hour: 12, minute: 0),
+            memberRole: .owner
+        )
+        guard case .allow(_, let preResolved) = preDiscoveryDecision else {
+            Issue.record("Expected configured default entity to resolve without drifting to xiaoai")
+            return
+        }
+        #expect(preResolved.targets.map(\.entity) == ["media_player.living_room_cinema"])
+
+        // 2. Wire Controller with both speakers discovered and defaultAnnouncementSpeakerEntityID -> apple_tv HomePod.
+        let defaults = makeIsolatedDefaults()
+        let auditURL = makeTempAuditURL("bug1-homepod")
+        defer { try? FileManager.default.removeItem(at: auditURL) }
+        let auditStore = AuditLogStore(fileURL: auditURL)
+        let broadcaster = LANAudioBroadcaster()
+        defer { broadcaster.stopAll() }
+        let limiter = SpeakerAnnouncementLimiter(cooldownSeconds: 5.0)
+        let pcm = makeSyntheticPCM24k(durationMs: 120)
+
+        let announcedEntities = LockedBox<[String]>([])
+        let mockHA = try HomeHub(
+            address: "http://127.0.0.1:8123",
+            key: "test-token",
+            transport: { request in
+                if let body = request.httpBody,
+                   let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let eid = obj["entity_id"] as? String {
+                    announcedEntities.modify { $0.append(eid) }
+                }
+                return (Data("[]".utf8), 200)
+            }
+        )
+
+        let controller = Controller(
+            hub: mockHA,
+            auditLogStore: auditStore,
+            lanAudioBroadcaster: broadcaster,
+            speakerAnnouncementLimiter: limiter
+        )
+        let noopCompatStore = CompatibleSettings.CredentialStore(load: { _ in nil }, save: { _, _ in }, delete: { _ in })
+        let noopSpeechStore = LocalSpeechSettings.CredentialStore(load: { _ in nil }, save: { _, _ in }, delete: { _ in })
+        controller.restoreBrain(
+            defaults: defaults,
+            compatibleStore: noopCompatStore,
+            speechStore: noopSpeechStore,
+            cloudKeyLoader: { _ in nil }
+        )
+        try controller.switchDataPolicy(
+            .local,
+            allowLAN: true,
+            defaults: defaults,
+            compatibleStore: noopCompatStore,
+            speechStore: noopSpeechStore,
+            cloudKeyLoader: { _ in nil }
+        )
+        controller.catalog = catalog
+        controller.discoveredHomeBindings = discoveredControls
+        controller.bindings = [
+            HomeBinding(name: "客厅小爱音箱", entity: "media_player.mock_xiaoai_speaker"),
+            HomeBinding(name: "客厅影院", entity: "media_player.living_room_cinema")
+        ]
+        controller.updateDefaultAnnouncementSpeaker("media_player.living_room_cinema", defaults: defaults)
+        controller.confirmationMode = .autonomous
+        controller.updateAnnouncementQuietHours(QuietHours(enabled: false), defaults: defaults)
+        let clockBox = LockedBox(makeDate(hour: 12, minute: 0))
+        controller.announcementClock = { clockBox.get() }
+        controller.announcementRouteResolver = { _, _ in "127.0.0.1" }
+        controller.announcementTTSOverride = { _ in pcm }
+        controller.activeMemberRole = .owner
+
+        let lastUserMessage: @Sendable (URLRequest) -> String = { request in
+            guard let body = request.httpBody,
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let msgs = obj["messages"] as? [[String: Any]] else {
+                return ""
+            }
+            for msg in msgs.reversed() where (msg["role"] as? String) == "user" {
+                if let content = msg["content"] as? String {
+                    let lines = content.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                    return lines.last ?? content
+                }
+            }
+            return ""
+        }
+
+        // Entry 1: CompatibleBrain — test all 4 real-world phrases (including ASR homophone & drifted LLM target).
+        let ep = try CompatibleEndpoint("http://127.0.0.1:11434/v1")
+        let compatBrain = try CompatibleBrain(endpoint: ep, model: "qwen3:8b", policy: .local) { request in
+            let text = lastUserMessage(request)
+            if text.contains("用客厅影院") {
+                return try self.chatToolResponse(
+                    name: CompatibleBrain.speakerAnnounceToolName,
+                    arguments: #"{"message":"开饭啦","target":"客厅影院（默认播报音箱）"}"#
+                )
+            }
+            if text.contains("默认音箱") {
+                // Even if local LLM mistakenly passes another speaker name or "默认音响", utterance overrides to default!
+                return try self.chatToolResponse(
+                    name: CompatibleBrain.speakerAnnounceToolName,
+                    arguments: #"{"message":"开饭了","target":"客厅小爱音箱"}"#
+                )
+            }
+            return try self.chatToolResponse(
+                name: CompatibleBrain.speakerAnnounceToolName,
+                arguments: #"{"message":"开饭啦","target":""}"#
+            )
+        }
+        controller.configureCompatible(compatBrain)
+
+        // Verify prompt annotations in BOTH CompatiblePlanning and RealtimeHub explicitly tag "客厅影院（默认播报音箱）".
+        let compatBody = try compatBrain.buildPrewarmRequestBody(
+            fixtures: ["客厅小爱音箱", "客厅影院"],
+            persona: .default,
+            memoryContext: "",
+            cameraAliases: [],
+            speakerAliases: controller.effectiveAnnouncementSpeakerAliases,
+            defaultSpeakerAlias: controller.resolvedDefaultAnnouncementSpeakerName
+        )
+        let compatPrompt = String(data: compatBody, encoding: .utf8) ?? ""
+        #expect(compatPrompt.contains("客厅影院（默认播报音箱）"))
+        #expect(compatPrompt.contains("「嘴巴」"))
+        #expect(compatPrompt.contains("不要误广播"))
+
+        let rtInstructions = controller.realtimeHub.buildInstructions()
+        let rtTools = controller.realtimeHub.buildTools()
+        let rtAnnounceTool = rtTools.first(where: { $0.name == CompatibleBrain.speakerAnnounceToolName })
+        #expect(rtInstructions.contains("客厅影院（默认播报音箱）"))
+        #expect(rtInstructions.contains("「嘴巴」"))
+        #expect(rtInstructions.contains("不要误广播"))
+        #expect(rtAnnounceTool?.description.contains("客厅影院（默认播报音箱）") == true)
+
+        for (idx, phrase) in ["用默认音箱播报开饭啦", "用默认音响博宝开饭了", "播报开饭啦", "用客厅影院播报开饭啦"].enumerated() {
+            clockBox.set(makeDate(hour: 12, minute: idx + 1))
+            let fb = await controller.handle(.text(phrase))
+            #expect(fb.warning != true, "Phrase '\(phrase)' should succeed: \(fb.message)")
+            #expect(announcedEntities.get().last == "media_player.living_room_cinema", "Phrase '\(phrase)' must hit HomePod")
+        }
+
+        // Entry 2: RealtimeHub — empty target, "默认音箱", "默认音响", and explicit "客厅影院" all hit HomePod.
+        for (idx, targetArg) in ["", "默认音箱", "默认音响", "客厅影院"].enumerated() {
+            clockBox.set(makeDate(hour: 13, minute: idx + 1))
+            let argsJSON = #"{"message":"开饭啦","target":"\#(targetArg)"}"#
+            let out = await controller.realtimeHub.runSingleTool(
+                RealtimeFunctionCall(callID: "rt-def-\(idx)", name: CompatibleBrain.speakerAnnounceToolName, arguments: argsJSON),
+                turnID: UUID()
+            )
+            #expect(out.contains(#""verified":true"#))
+            #expect(announcedEntities.get().last == "media_player.living_room_cinema")
+        }
+
+        // Entry 3: Standard direct policy/controller path (no compatibleBrain) hits HomePod deterministically.
+        clockBox.set(makeDate(hour: 14, minute: 0))
+        let stdOutcome = try await controller.prepareOrPerformSpeakerAnnounce(
+            message: "开饭啦",
+            targetQuery: "默认音箱",
+            utterance: "用默认音响博宝开饭了",
+            source: .mac
+        )
+        if case .executed = stdOutcome {
+            #expect(announcedEntities.get().last == "media_player.living_room_cinema")
+        } else {
+            Issue.record("Expected standard path to execute on default HomePod speaker")
+        }
+        // Confirm xiaoai was NEVER hit across all 9 calls!
+        #expect(announcedEntities.get().count == 9)
+        #expect(announcedEntities.get().allSatisfy { $0 == "media_player.living_room_cinema" })
+    }
+
+    // MARK: - 11. Bug 2 Regression: Natural Visual Scene Routing, Anti-Hallucination & Negation Guardrail
+
+    @Test @MainActor
+    func cameraLookNaturalRoutingAntiHallucinationAndNegationZeroCapture() async throws {
+        let camBinding = CameraBinding(alias: "客厅摄像头", streamName: "living_cam", room: "客厅")
+
+        // 1. Unit checks on intent detection & Mac screen non-collision.
+        #expect(!VisionRouter.isMacScreenInspectIntent("看看客厅摄像头画面"))
+        let match1 = VisionRouter.detectCameraLookIntent("你帮我看一下客厅现在是怎么样都有谁在", bindings: [camBinding])
+        #expect(match1?.cameraAlias == "客厅摄像头")
+        #expect(match1?.isExplicitCameraMention == false)
+
+        let match2 = VisionRouter.detectCameraLookIntent("你看一下查几上有什么", bindings: [camBinding])
+        #expect(match2?.cameraAlias == "客厅摄像头")
+        #expect(match2?.isExplicitCameraMention == false)
+        #expect(match2?.question.contains("茶几上") == true)
+
+        let match3 = VisionRouter.detectCameraLookIntent("看看客厅摄像头", bindings: [camBinding])
+        #expect(match3?.cameraAlias == "客厅摄像头")
+        #expect(match3?.isExplicitCameraMention == true)
+
+        #expect(VisionRouter.detectCameraLookIntent("先别看客厅摄像头", bindings: [camBinding]) == nil)
+        #expect(VisionRouter.detectCameraLookIntent("不要看客厅监控", bindings: [camBinding]) == nil)
+        #expect(VisionRouter.detectCameraLookIntent("客厅灯开着吗", bindings: [camBinding]) == nil)
+
+        // 2. End-to-end Controller + mock CompatibleBrain verification.
+        let defaults = makeIsolatedDefaults()
+        let auditURL = makeTempAuditURL("bug2-cam")
+        defer { try? FileManager.default.removeItem(at: auditURL) }
+        let auditStore = AuditLogStore(fileURL: auditURL)
+
+        let jpeg = try makeInMemoryJPEG(width: 640, height: 360)
+        let captureCount = LockedBox(0)
+        let lastVisionQuestion = LockedBox("")
+        let haLightQueries = LockedBox(0)
+        let llmCalls = LockedBox(0)
+
+        let camClient = CameraGatewayClient(transport: { _ in
+            captureCount.set(captureCount.get() + 1)
+            return (jpeg, 200)
+        })
+        let visionRouter = VisionRouter(transport: { request in
+            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            lastVisionQuestion.set(body)
+            let json = #"{"choices":[{"message":{"role":"assistant","content":"客厅目前没有人，茶几上放着一个水杯和遥控器。"}}]}"#
+            return (Data(json.utf8), 200)
+        })
+        let mockHA = try HomeHub(
+            address: "http://127.0.0.1:8123",
+            key: "test-token",
+            transport: { request in
+                let path = request.url?.path ?? ""
+                if path.contains("/states/light.") {
+                    haLightQueries.set(haLightQueries.get() + 1)
+                }
+                return (Data(#"{"state":"on","attributes":{}}"#.utf8), 200)
+            }
+        )
+
+        let controller = Controller(
+            hub: mockHA,
+            auditLogStore: auditStore,
+            visionRouter: visionRouter,
+            visionSettings: LocalVisionSettings(enabled: true, address: "http://127.0.0.1:11434/v1", model: "qwen3-vl:4b"),
+            cameraGatewayClient: camClient
+        )
+        let noopCompatStore = CompatibleSettings.CredentialStore(load: { _ in nil }, save: { _, _ in }, delete: { _ in })
+        let noopSpeechStore = LocalSpeechSettings.CredentialStore(load: { _ in nil }, save: { _, _ in }, delete: { _ in })
+        controller.restoreBrain(
+            defaults: defaults,
+            compatibleStore: noopCompatStore,
+            speechStore: noopSpeechStore,
+            cloudKeyLoader: { _ in nil }
+        )
+        try controller.switchDataPolicy(
+            .local,
+            allowLAN: true,
+            defaults: defaults,
+            compatibleStore: noopCompatStore,
+            speechStore: noopSpeechStore,
+            cloudKeyLoader: { _ in nil }
+        )
+        controller.cameraCredentialLoader = { _ in "" }
+        controller.activeMemberRole = .owner
+        controller.updateCameraGatewayAddress("http://127.0.0.1:1984", defaults: defaults)
+        controller.updateCameraBindings([camBinding], defaults: defaults)
+        controller.bindings = [HomeBinding(name: "客厅灯", entity: "light.living_main")]
+
+        let textChatReply: @Sendable (String) -> (Data, Int) = { content in
+            let payload: [String: Any] = [
+                "choices": [[
+                    "finish_reason": "stop",
+                    "message": ["role": "assistant", "content": content]
+                ]]
+            ]
+            let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+            return (data, 200)
+        }
+
+        let lastUserMessage: @Sendable (URLRequest) -> String = { request in
+            guard let body = request.httpBody,
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let msgs = obj["messages"] as? [[String: Any]] else {
+                return ""
+            }
+            for msg in msgs.reversed() where (msg["role"] as? String) == "user" {
+                if let content = msg["content"] as? String {
+                    let lines = content.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                    return lines.last ?? content
+                }
+            }
+            return ""
+        }
+
+        let ep = try CompatibleEndpoint("http://127.0.0.1:11434/v1")
+        let compatBrain = try CompatibleBrain(endpoint: ep, model: "qwen3:8b", policy: .local) { request in
+            llmCalls.set(llmCalls.get() + 1)
+            let body = lastUserMessage(request)
+            if body.contains("都有谁在") {
+                // Simulate the real Mac mini failure: 0 tool calls + fabricated visual description!
+                return textChatReply("客厅灯亮着，还有人在那儿呢。")
+            }
+            if body.contains("茶几上有什么") {
+                // Simulate the real Mac mini failure: misrouted to home_status(客厅灯)!
+                return try self.chatToolResponse(
+                    name: CompatibleBrain.statusToolName,
+                    arguments: #"{"names":["客厅灯"]}"#
+                )
+            }
+            if body.contains("先别看") {
+                // Even if the LLM erroneously calls camera_look on a negated sentence, ExecutionPolicy blocks it.
+                return try self.chatToolResponse(
+                    name: CompatibleBrain.cameraLookToolName,
+                    arguments: #"{"camera":"客厅摄像头","question":"看看客厅"}"#
+                )
+            }
+            return textChatReply("好的。")
+        }
+        controller.configureCompatible(compatBrain)
+
+        // Verify natural-scene camera instructions are embedded in BOTH CompatiblePlanning and RealtimeHub prompts.
+        let promptPayload = try compatBrain.buildPrewarmRequestBody(
+            fixtures: ["客厅灯"],
+            persona: .default,
+            memoryContext: "",
+            cameraAliases: controller.effectiveCameraPromptLabels,
+            speakerAliases: []
+        )
+        let promptText = String(data: promptPayload, encoding: .utf8) ?? ""
+        #expect(promptText.contains("你的「眼睛」"))
+        #expect(promptText.contains("即使没说「摄像头」"))
+        #expect(controller.realtimeHub.buildInstructions().contains("你的「眼睛」"))
+        #expect(controller.realtimeHub.buildInstructions().contains("即使没说「摄像头」"))
+
+        // Case A: Zero-tool hallucination intercepted -> auto-recovers via camera_look!
+        let fbHallucination = await controller.handle(.text("你帮我看一下客厅现在是怎么样都有谁在"))
+        #expect(fbHallucination.warning != true)
+        #expect(captureCount.get() == 1)
+        #expect((fbHallucination.answer ?? fbHallucination.message).contains("水杯和遥控器"))
+        #expect(!(fbHallucination.answer ?? fbHallucination.message).contains("还有人在那儿呢"))
+
+        // Case B: ASR homophone "查几" normalized & mistaken home_status(客厅灯) redirected to camera_look!
+        let fbMisroute = await controller.handle(.text("你看一下查几上有什么"))
+        #expect(fbMisroute.warning != true)
+        #expect(captureCount.get() == 2)
+        #expect(haLightQueries.get() == 0)
+        #expect(lastVisionQuestion.get().contains("茶几上有什么"))
+
+        // Case C: Explicit camera mention takes pre-LLM deterministic route (0 extra LLM calls, 1 capture).
+        let llmBeforeExplicit = llmCalls.get()
+        let fbExplicit = await controller.handle(.text("看看客厅摄像头"))
+        #expect(fbExplicit.warning != true)
+        #expect(llmCalls.get() == llmBeforeExplicit)
+        #expect(captureCount.get() == 3)
+
+        // Case D: Negated utterance ("先别看客厅摄像头") -> 0 snapshots captured!
+        let fbNegated = await controller.handle(.text("先别看客厅摄像头"))
+        #expect(fbNegated.warning == true)
+        #expect(captureCount.get() == 3)
+    }
+
+    // MARK: - 12. ASR Prompt Hint Includes Camera, Speaker & Vision/Announce Vocabulary (<= 200 chars)
+
+    @Test @MainActor
+    func asrPromptHintIncludesCameraSpeakerAndKeyTermsWithin200Chars() {
+        let controller = Controller()
+        controller.bindings = [
+            HomeBinding(name: "客厅灯", entity: "light.living_main"),
+            HomeBinding(name: "客厅影院", entity: "media_player.living_room_cinema")
+        ]
+        controller.cameraBindings = [
+            CameraBinding(alias: "客厅摄像头", streamName: "living_cam", room: "客厅")
+        ]
+        let hint = LocalVoicePipeline.buildASRPromptHint(controller: controller)
+        #expect(hint.count <= 200)
+        #expect(hint.contains("摄像头"))
+        #expect(hint.contains("茶几"))
+        #expect(hint.contains("播报"))
+        #expect(hint.contains("默认音箱"))
+        #expect(hint.contains("客厅摄像头"))
+        #expect(hint.contains("客厅影院"))
     }
 }

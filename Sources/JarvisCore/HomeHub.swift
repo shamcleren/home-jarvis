@@ -87,7 +87,7 @@ public struct HomeBinding: Equatable, Sendable {
         return kind + "「" + name + "」"
     }
     private static let supported = #"^(light|scene|switch|climate|cover|fan|sensor|media_player|lock|alarm_control_panel)\.[a-z0-9_]{1,128}$"#
-    static func validID(_ id:String) -> Bool {
+    public static func validID(_ id:String) -> Bool {
         !id.contains(where:\.isNewline) && id.range(of:supported,options:.regularExpression) != nil
     }
     public static func parse(_ lines:String) throws -> [Self] {
@@ -272,6 +272,11 @@ public struct HomeHub: Sendable {
         try Task.checkCancellation()
         do { return try await transport(request) }
         catch { throw Self.networkError(error) }
+    }
+
+    /// Best-effort raw `/api/states` read used by `HomeCatalog` to enrich `media_player.*` friendly names.
+    func fetchStatesRaw() async throws -> Data {
+        try await request("states")
     }
 
     /// Reads the raw state string of an explicitly validated HA entity (e.g. camera privacy/power switch).

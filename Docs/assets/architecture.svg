@@ -1,0 +1,289 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 1440 756" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Home Jarvis 最终系统架构图">
+<style>
+  svg { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif; }
+  .zone-bg { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.4; stroke-dasharray: 6 4; rx: 14; }
+  .zone-brain { fill: #f3f7ff; stroke: #60a5fa; stroke-width: 1.6; rx: 14; }
+  .box { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.25; rx: 10; }
+  .box-dashed { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1.25; stroke-dasharray: 5 3; rx: 10; }
+  .box-brain-head { fill: #2563eb; rx: 9; }
+  .box-guard { fill: #fffbeb; stroke: #f59e0b; stroke-width: 1.25; rx: 9; }
+  .box-eye { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1.3; rx: 10; }
+  .box-mouth { fill: #f0fdf4; stroke: #86efac; stroke-width: 1.3; rx: 10; }
+  .box-hands { fill: #f5f3ff; stroke: #c4b5fd; stroke-width: 1.3; rx: 10; }
+  .t-main-title { font-size: 18px; font-weight: 700; fill: #0f172a; }
+  .t-zone { font-size: 13px; font-weight: 700; fill: #1e293b; }
+  .t-head-inv { font-size: 13px; font-weight: 700; fill: #ffffff; }
+  .t-node { font-size: 12px; font-weight: 700; fill: #0f172a; }
+  .t-sub { font-size: 10.5px; fill: #475569; }
+  .t-mono { font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; fill: #475569; }
+  .t-guard { font-size: 11px; font-weight: 700; fill: #78350f; }
+  .t-guard-sub { font-size: 10.3px; fill: #475569; }
+  .t-badge { font-size: 9.6px; font-weight: 600; }
+  .t-wire { font-size: 10px; font-weight: 600; fill: #334155; }
+  .wire-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 8; }
+  .pill-live { fill: #dcfce7; stroke: #86efac; stroke-width: 1; rx: 8; }
+  .pill-live-t { fill: #15803d; }
+  .pill-dev { fill: #dbeafe; stroke: #93c5fd; stroke-width: 1; rx: 8; }
+  .pill-dev-t { fill: #1d4ed8; }
+  .pill-plan { fill: #f1f5f9; stroke: #cbd5e1; stroke-width: 1; rx: 8; }
+  .pill-plan-t { fill: #64748b; }
+  .w-ear { stroke: #0891b2; stroke-width: 2.1; fill: none; }
+  .w-eye { stroke: #2563eb; stroke-width: 2.1; fill: none; }
+  .w-mouth { stroke: #16a34a; stroke-width: 2.1; fill: none; }
+  .w-hands { stroke: #7c3aed; stroke-width: 2.1; fill: none; }
+  .w-opt { stroke: #94a3b8; stroke-width: 1.7; stroke-dasharray: 5 4; fill: none; }
+</style>
+  <rect x="0" y="0" width="1440" height="756" rx="16" fill="#ffffff"/>
+  <defs>
+    <marker id="arr-ear" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0891b2"/>
+    </marker>
+    <marker id="arr-eye" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-mouth" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#16a34a"/>
+    </marker>
+    <marker id="arr-hands" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arr-opt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <!-- Title & Legend -->
+  <text x="16" y="30" class="t-main-title">Home Jarvis 本地优先家庭 AI 管家 · 最终系统架构图（脱敏版）</text>
+
+  <g transform="translate(868, 12)">
+    <rect x="0" y="2" width="12" height="12" rx="3" fill="#0891b2"/>
+    <text x="18" y="12" class="t-sub">耳·语音入口</text>
+    <rect x="98" y="2" width="12" height="12" rx="3" fill="#2563eb"/>
+    <text x="116" y="12" class="t-sub">眼·4K 视觉</text>
+    <rect x="192" y="2" width="12" height="12" rx="3" fill="#16a34a"/>
+    <text x="210" y="12" class="t-sub">口·Hi-Fi 播报</text>
+    <rect x="304" y="2" width="12" height="12" rx="3" fill="#7c3aed"/>
+    <text x="322" y="12" class="t-sub">手脚·控家</text>
+    <line x1="400" y1="8" x2="424" y2="8" class="w-opt"/>
+    <text x="432" y="12" class="t-sub">规划 / 预留</text>
+  </g>
+
+  <!-- ==================== ZONE 1: LEFT (EARS & ENTRY) x:16..316 (w=300) ==================== -->
+  <rect x="16" y="50" width="300" height="690" class="zone-bg"/>
+  <text x="32" y="76" class="t-zone">① 交互入口与听觉（耳）</text>
+
+  <!-- L1: iPhone (x:32..300 w=268) -->
+  <rect x="32" y="96" width="268" height="172" class="box"/>
+  <text x="46" y="120" class="t-node">📱 iPhone 随身入口</text>
+  <rect x="234" y="106" width="54" height="18" class="pill-live"/>
+  <text x="261" y="118.5" text-anchor="middle" class="t-badge pill-live-t">已上线</text>
+  <text x="46" y="146" class="t-sub">• 按住 / 免按键统一 24kHz 语音</text>
+  <text x="46" y="168" class="t-sub">• 全双工实时打断，0 串音</text>
+  <text x="46" y="190" class="t-sub">• 多成员设备身份自动识别</text>
+  <text x="46" y="212" class="t-sub">• 拍照识图 + Tailscale 离家直连</text>
+  <text x="46" y="244" class="t-mono">协议：TLS-PSK 加密帧流</text>
+
+  <!-- L2: Mac Desktop (x:32..300 w=268) -->
+  <rect x="32" y="290" width="268" height="168" class="box"/>
+  <text x="46" y="314" class="t-node">🖥️ Mac 桌面端</text>
+  <rect x="234" y="300" width="54" height="18" class="pill-live"/>
+  <text x="261" y="312.5" text-anchor="middle" class="t-badge pill-live-t">已上线</text>
+  <text x="46" y="340" class="t-sub">• 36pt 纯图标微缩浮标</text>
+  <text x="46" y="362" class="t-sub">• 极简设置 + 对话改配置</text>
+  <text x="46" y="384" class="t-sub">• 看屏排障 + 本机高质量朗读</text>
+  <text x="46" y="406" class="t-sub">• 离线唤醒已接真麦（待配麦）</text>
+  <text x="46" y="438" class="t-mono">组件：MacWakeWordListener</text>
+
+  <!-- L3: Independent Hardware Satellite Mic (x:32..300 w=268) -->
+  <rect x="32" y="480" width="268" height="240" class="box-dashed"/>
+  <text x="46" y="504" class="t-node">👂 独立硬件卫星麦</text>
+  <rect x="224" y="490" width="64" height="18" class="pill-plan"/>
+  <text x="256" y="502.5" text-anchor="middle" class="t-badge pill-plan-t">远场规划</text>
+  <text x="46" y="532" class="t-sub">• 方案 A：HA Voice PE 语音卫星</text>
+  <text x="46" y="554" class="t-sub">• 方案 B：ESP32-S3 远场开发板</text>
+  <text x="46" y="576" class="t-sub">• 方案 C：Mac mini USB 全向麦</text>
+  <text x="46" y="604" class="t-sub">• 硬件 XMOS 降噪 + 端侧唤醒</text>
+  <text x="46" y="626" class="t-sub">• 低延迟流式上行，随时打断</text>
+  <text x="46" y="658" class="t-mono">代码底座已预留：</text>
+  <text x="46" y="678" class="t-mono">SatelliteAudio (16kHz ↔ 24kHz)</text>
+  <text x="46" y="698" class="t-mono">SatelliteBridge 协议适配层</text>
+
+  <!-- ==================== ZONE 2: CENTER (BRAIN HUB) x:404..884 (w=480) ==================== -->
+  <rect x="404" y="50" width="480" height="690" class="zone-brain"/>
+  <text x="420" y="76" class="t-zone">② 家庭大脑中枢 · Mac mini M4（16 GB · 7×24 常驻）</text>
+
+  <!-- Brain Header (x:420..868 w=448) -->
+  <rect x="420" y="92" width="448" height="36" class="box-brain-head"/>
+  <text x="644" y="114.5" text-anchor="middle" class="t-head-inv">🧠 HomeJarvis.app（纯原生 Swift 6 · Apache-2.0 · 零第三方依赖）</text>
+
+  <!-- Brain Row 1 (2 cols: x:420..636 w=216, x:652..868 w=216) -->
+  <rect x="420" y="140" width="216" height="94" class="box"/>
+  <text x="434" y="162" class="t-node">⚡ Pre-LLM 快路径</text>
+  <text x="434" y="183" class="t-sub">• 控灯 / 媒体 / 应用直达</text>
+  <text x="434" y="202" class="t-sub">• 0ms 跳过模型 + 垫话</text>
+  <text x="434" y="222" class="t-mono">24kHz PCM 短句缓存</text>
+
+  <rect x="652" y="140" width="216" height="94" class="box"/>
+  <text x="666" y="162" class="t-node">🧩 记忆与家庭工具</text>
+  <text x="666" y="183" class="t-sub">• 拟人化人设 &amp; 长期记忆</text>
+  <text x="666" y="202" class="t-sub">• 计时 / 提醒 / 清单 / 简报</text>
+  <text x="666" y="222" class="t-mono">Mac 控制 · NAS 只读检索</text>
+
+  <!-- Brain Row 2: Eye & Mouth Gateways -->
+  <rect x="420" y="246" width="216" height="110" class="box-eye"/>
+  <text x="434" y="268" class="t-node">👁️ 视觉路由 · 眼</text>
+  <rect x="568" y="254" width="58" height="18" class="pill-dev"/>
+  <text x="597" y="266.5" text-anchor="middle" class="t-badge pill-dev-t">已入主干</text>
+  <text x="434" y="290" class="t-sub">• 按需抓拍，不做 24h 录像</text>
+  <text x="434" y="309" class="t-sub">• 4K→1280px 纯内存缩图</text>
+  <text x="434" y="328" class="t-sub">• HA 隐私开关预检 · 0 落盘</text>
+  <text x="434" y="346" class="t-mono">CameraGateway (15s)</text>
+
+  <rect x="652" y="246" width="216" height="110" class="box-mouth"/>
+  <text x="666" y="268" class="t-node">🔊 音箱播报 · 口</text>
+  <rect x="800" y="254" width="58" height="18" class="pill-dev"/>
+  <text x="829" y="266.5" text-anchor="middle" class="t-badge pill-dev-t">已入主干</text>
+  <text x="666" y="290" class="t-sub">• Kokoro / Apple 内存 WAV</text>
+  <text x="666" y="309" class="t-sub">• 原生 NWListener 临时口</text>
+  <text x="666" y="328" class="t-sub">• 25s TTL · HEAD/Range</text>
+  <text x="666" y="346" class="t-mono">80字上限 · 冷却 · 夜间确认</text>
+
+  <!-- Brain Row 3: Security & Privacy Guardrails (x:420..868 w=448, 3 crisp lines!) -->
+  <rect x="420" y="368" width="448" height="86" class="box-guard"/>
+  <text x="434" y="389" class="t-guard">🛡️ 全局安全与隐私三闸门（三入口编译期强制）</text>
+  <text x="434" y="408" class="t-guard-sub">• DataPolicy：Local 模式严禁公网外传图音文</text>
+  <text x="434" y="426" class="t-guard-sub">• ExecutionPolicy：高危/夜间确认 + child/guest 护栏</text>
+  <text x="434" y="444" class="t-guard-sub">• AuditLogStore：脱敏审计，不落图片 base64 与密钥</text>
+
+  <!-- Brain Row 4: Local vs Cloud AI Engines -->
+  <rect x="420" y="466" width="216" height="142" class="box"/>
+  <text x="434" y="488" class="t-node">⚡ 本地模型栈（离线）</text>
+  <text x="434" y="510" class="t-sub">• 大脑：Ollama gemma4:12b</text>
+  <text x="434" y="529" class="t-sub">• 视觉：qwen3-vl:4b</text>
+  <text x="434" y="548" class="t-sub">• 听写：whisper-small</text>
+  <text x="434" y="567" class="t-sub">• 语音：Kokoro-FastAPI</text>
+  <text x="434" y="592" class="t-mono">FA+q8_0 · 0 费用 0 外连</text>
+
+  <rect x="652" y="466" width="216" height="142" class="box"/>
+  <text x="666" y="488" class="t-node">☁️ 云端模式（可选）</text>
+  <text x="666" y="510" class="t-sub">• 实时：gpt-realtime-2.1-mini</text>
+  <text x="666" y="529" class="t-sub">• 文字：gpt-6-luna (Hybrid)</text>
+  <text x="666" y="548" class="t-sub">• 视觉：gpt-6.1-terra</text>
+  <text x="666" y="567" class="t-sub">• 首包 ~839ms 体验对照</text>
+  <text x="666" y="592" class="t-mono">随时切换 · 断网自动兜底</text>
+
+  <!-- Brain Row 5: Protocol Adapters (x:420..868 w=448) -->
+  <rect x="420" y="620" width="448" height="100" class="box"/>
+  <text x="434" y="642" class="t-node">🔌 通用局域网协议适配层（零私网硬编码）</text>
+  <text x="434" y="664" class="t-sub">• HomeHub：HA REST/WS 全品类控制 + 状态回读核验</text>
+  <text x="434" y="684" class="t-sub">• CameraGateway：go2rtc 抓拍 + HA camera_proxy</text>
+  <text x="434" y="704" class="t-sub">• SatelliteBridge：16kHz ↔ 24kHz 卫星麦接入预留</text>
+
+  <!-- ==================== ZONE 3: RIGHT-TOP (NAS RELAY) x:976..1346 (w=370) ==================== -->
+  <rect x="976" y="50" width="370" height="308" class="zone-bg"/>
+  <text x="992" y="76" class="t-zone">③ 物联与媒体中继 · 家庭 NAS（Docker）</text>
+
+  <!-- R0: Sun-Panel (x:992..1330 w=338) -->
+  <rect x="992" y="92" width="338" height="42" class="box"/>
+  <text x="1006" y="117" class="t-node">🧭 Sun-Panel</text>
+  <text x="1104" y="117" class="t-sub">局域网服务统一导航页</text>
+  <rect x="1264" y="103" width="54" height="18" class="pill-live"/>
+  <text x="1291" y="115.5" text-anchor="middle" class="t-badge pill-live-t">已上线</text>
+
+  <!-- R1: Home Assistant (x:992..1330 w=338) -->
+  <rect x="992" y="146" width="338" height="102" class="box"/>
+  <text x="1006" y="168" class="t-node">🏡 Home Assistant</text>
+  <rect x="1264" y="154" width="54" height="18" class="pill-live"/>
+  <text x="1291" y="166.5" text-anchor="middle" class="t-badge pill-live-t">已上线</text>
+  <text x="1006" y="191" class="t-sub">• xiaomi_home（家电 + 摄像头开关/AI 事件）</text>
+  <text x="1006" y="210" class="t-sub">• 官方 apple_tv 集成（HomePod media_player）</text>
+  <text x="1006" y="233" class="t-mono">全屋设备总控 · 状态同步 · 音箱播报调度</text>
+
+  <!-- R2: go2rtc (x:992..1330 w=338) -->
+  <rect x="992" y="260" width="338" height="82" class="box-eye"/>
+  <text x="1006" y="282" class="t-node">🎥 go2rtc（独立容器 v1.11）</text>
+  <rect x="1264" y="268" width="54" height="18" class="pill-live"/>
+  <text x="1291" y="280.5" text-anchor="middle" class="t-badge pill-live-t">已上线</text>
+  <text x="1006" y="304" class="t-sub">• 免刷机原生 xiaomi/miss (cs2+tcp) 拉流</text>
+  <text x="1006" y="326" class="t-mono">4K H.265 解码 → /api/frame.jpeg（不占 Mac 内存）</text>
+
+  <!-- ==================== ZONE 4: RIGHT-BOTTOM (DEVICES) x:976..1346 (w=370) ==================== -->
+  <rect x="976" y="408" width="370" height="332" class="zone-bg"/>
+  <text x="992" y="434" class="t-zone">④ 现实世界终端（眼 · 口 · 手 · 脚）</text>
+
+  <!-- D1: Eye (x:992..1330 w=338) -->
+  <rect x="992" y="452" width="338" height="86" class="box-eye"/>
+  <text x="1006" y="474" class="t-node">👁️ 眼 · 小米智能摄像机 4（4K）</text>
+  <rect x="1254" y="460" width="64" height="18" class="pill-live"/>
+  <text x="1286" y="472.5" text-anchor="middle" class="t-badge pill-live-t">4K PoC 通</text>
+  <text x="1006" y="497" class="t-sub">• 4K (3840×2160) 超微光全彩 · 360° 云台</text>
+  <text x="1006" y="517" class="t-sub">• 专注按需视觉 + HA 开关防偷拍 + AI 事件</text>
+
+  <!-- D2: Mouth (x:992..1330 w=338) -->
+  <rect x="992" y="550" width="338" height="86" class="box-mouth"/>
+  <text x="1006" y="572" class="t-node">🔊 口 · Apple HomePod 立体声对</text>
+  <rect x="1254" y="558" width="64" height="18" class="pill-live"/>
+  <text x="1286" y="570.5" text-anchor="middle" class="t-badge pill-live-t">实耳完美</text>
+  <text x="1006" y="595" class="t-sub">• Hi-Fi 中文清晰播报（0 杂音 · 0 断续）</text>
+  <text x="1006" y="615" class="t-sub">• 兼管小爱等 HA 音箱 · HomeKit/Matter 中枢</text>
+
+  <!-- D3: Hands & Feet (x:992..1330 w=338) -->
+  <rect x="992" y="648" width="338" height="76" class="box-hands"/>
+  <text x="1006" y="670" class="t-node">🦾 手脚 · 全屋家电 &amp; Mac/NAS</text>
+  <rect x="1264" y="656" width="54" height="18" class="pill-live"/>
+  <text x="1291" y="668.5" text-anchor="middle" class="t-badge pill-live-t">已上线</text>
+  <text x="1006" y="693" class="t-sub">• 灯 / 开关 / 空调 / 窗帘 / 风扇 / 传感器</text>
+  <text x="1006" y="712" class="t-sub">• Mac 桌面应用控制 + NAS 资料库只读检索</text>
+
+  <!-- ==================== CLEAN ROUTED ARROWS (ZERO OVERLAP) ==================== -->
+
+  <!-- Left -> Center: iPhone <-> Brain -->
+  <path d="M 300 182 L 402 182" class="w-ear" marker-start="url(#arr-ear)" marker-end="url(#arr-ear)"/>
+  <rect x="314" y="158" width="76" height="18" class="wire-bg"/>
+  <text x="352" y="170.5" text-anchor="middle" class="t-wire">24kHz / PSK</text>
+
+  <!-- Left -> Center: Mac Desktop <-> Brain -->
+  <path d="M 300 374 L 402 374" class="w-ear" marker-start="url(#arr-ear)" marker-end="url(#arr-ear)"/>
+  <rect x="318" y="350" width="68" height="18" class="wire-bg"/>
+  <text x="352" y="362.5" text-anchor="middle" class="t-wire">桌面 / 唤醒</text>
+
+  <!-- Left -> Center: Independent Hardware Satellite Mic <-> Brain SatelliteBridge -->
+  <path d="M 300 600 L 352 600 L 352 698 L 418 698" class="w-opt" marker-start="url(#arr-opt)" marker-end="url(#arr-opt)"/>
+  <rect x="314" y="576" width="76" height="18" class="wire-bg"/>
+  <text x="352" y="588.5" text-anchor="middle" class="t-wire">16k ↔ 24k</text>
+
+  <!-- Center -> Right-Top: Mouth (play_media + WAV -> HA) -->
+  <path d="M 868 272 L 912 272 L 912 174 L 990 174" class="w-mouth" marker-end="url(#arr-mouth)"/>
+  <rect x="872" y="148" width="96" height="18" class="wire-bg"/>
+  <text x="920" y="160.5" text-anchor="middle" class="t-wire">play_media+WAV</text>
+
+  <!-- Center -> Right-Top: Eye (VisionRouter <-> go2rtc) -->
+  <path d="M 868 312 L 990 312" class="w-eye" marker-start="url(#arr-eye)" marker-end="url(#arr-eye)"/>
+  <rect x="886" y="290" width="84" height="18" class="wire-bg"/>
+  <text x="928" y="302.5" text-anchor="middle" class="t-wire">HTTP 4K 抓拍</text>
+
+  <!-- Center -> Right-Top: Hands (HomeHub <-> HA) -->
+  <path d="M 868 662 L 934 662 L 934 210 L 990 210" class="w-hands" marker-start="url(#arr-hands)" marker-end="url(#arr-hands)"/>
+  <rect x="888" y="636" width="82" height="18" class="wire-bg"/>
+  <text x="929" y="648.5" text-anchor="middle" class="t-wire">HA REST / WS</text>
+
+  <!-- Right-Top -> Right-Bottom: go2rtc -> Xiaomi Camera 4 (straight down!) -->
+  <path d="M 1094 342 L 1094 450" class="w-eye" marker-start="url(#arr-eye)" marker-end="url(#arr-eye)"/>
+  <rect x="1038" y="373" width="112" height="18" class="wire-bg"/>
+  <text x="1094" y="385.5" text-anchor="middle" class="t-wire">cs2+tcp 4K HEVC</text>
+
+  <!-- Right-Top -> Right-Bottom: HA -> HomePod (Mouth) along clean right gutter -->
+  <path d="M 1330 196 L 1384 196 L 1384 593 L 1332 593" class="w-mouth" marker-end="url(#arr-mouth)"/>
+  <rect x="1336" y="373" width="96" height="18" class="wire-bg"/>
+  <text x="1384" y="385.5" text-anchor="middle" class="t-wire">AirPlay 2 / pyatv</text>
+
+  <!-- Right-Top -> Right-Bottom: HA -> Smart Home Devices (Hands) -->
+  <path d="M 992 230 L 958 230 L 958 686 L 990 686" class="w-hands" marker-start="url(#arr-hands)" marker-end="url(#arr-hands)"/>
+  <rect x="924" y="566" width="68" height="18" class="wire-bg"/>
+  <text x="958" y="578.5" text-anchor="middle" class="t-wire">米家 / HA</text>
+
+  <!-- Right-Top -> Right-Bottom: HA privacy switch / AI events -> Camera 4 (dashed tap) -->
+  <path d="M 958 494 L 990 494" class="w-opt" marker-start="url(#arr-opt)" marker-end="url(#arr-opt)"/>
+
+</svg>

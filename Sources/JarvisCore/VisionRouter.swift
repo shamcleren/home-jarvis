@@ -185,6 +185,11 @@ public struct VisionRouter: Sendable {
             return false
         }
 
+        // Never hijack explicit camera look utterances containing "画面" (e.g. "看看客厅摄像头画面").
+        if cameraLookExplicitNouns.contains(where: compact.contains) {
+            return false
+        }
+
         if strongScreenNouns.contains(where: compact.contains) {
             return screenInspectVerbs.contains(where: compact.contains) || compact.contains("是什么")
         }
@@ -197,6 +202,183 @@ public struct VisionRouter: Sendable {
         }
 
         return false
+    }
+
+    // MARK: - Intent Detection for On-Demand Camera Inspection (`camera_look`)
+
+    public struct CameraLookIntentMatch: Equatable, Sendable {
+        public let cameraAlias: String
+        public let question: String
+        public let isExplicitCameraMention: Bool
+
+        public init(cameraAlias: String, question: String, isExplicitCameraMention: Bool) {
+            self.cameraAlias = cameraAlias
+            self.question = question
+            self.isExplicitCameraMention = isExplicitCameraMention
+        }
+    }
+
+    private static let cameraConfigExclusionMarkers = [
+        "隐私区", "设为", "设置", "配置", "关闭播报", "取消隐私"
+    ]
+
+    private static let cameraLookExplicitNouns = [
+        "摄像头", "摄像机", "监控"
+    ]
+
+    private static let cameraLookVerbs = [
+        "看看", "看一下", "看下", "看一眼", "帮我看", "给我看", "替我看", "瞅一眼", "瞧一眼",
+        "查看", "画面", "什么情况", "怎么样", "啥样", "有什么", "有没有", "谁在", "都有谁", "拍一下"
+    ]
+
+    private static let strongVisualSceneMarkers = [
+        "都有谁", "有谁在", "谁在", "有没有人", "有人吗", "有人在吗", "有没人",
+        "茶几上", "茶几", "桌子上", "桌上", "沙发上", "地上", "茶几那",
+        "有没有快递", "快递到了吗", "门口有", "门外", "画面",
+        "现在怎么样", "现在是怎么样", "现在啥样", "什么情况",
+        "在干嘛", "在干什么", "睡了吗", "醒了吗", "哭了吗"
+    ]
+
+    private static let strongObjectOrPeopleSceneMarkers = [
+        "都有谁", "有谁在", "谁在", "有没有人", "有人吗", "有人在吗", "有没人",
+        "茶几上", "茶几", "桌子上", "桌上", "沙发上", "地上",
+        "有没有快递", "快递到了吗", "门口有", "门外", "画面",
+        "在干嘛", "在干什么", "睡了吗", "醒了吗", "哭了吗"
+    ]
+
+    private static let nonCameraDeviceStatusWords = [
+        "灯", "开关", "空调", "窗帘", "卷帘", "风扇", "净化器", "门锁", "安防",
+        "温度", "湿度", "电量", "pm2.5", "开着吗", "亮着吗", "关着吗", "多少度", "几度", "音箱", "音响"
+    ]
+
+    /// Returns `true` when the utterance explicitly asks about a non-camera home device/sensor state
+    /// (lights, switches, climate, covers, fans, temperature/humidity, speakers).
+    public static func mentionsNonCameraHomeDevice(_ raw: String) -> Bool {
+        let normalized = SpokenChineseNormalizer.normalize(raw)
+        let compact = normalized.lowercased().filter { !$0.isWhitespace }
+        return nonCameraDeviceStatusWords.contains(where: compact.contains)
+    }
+
+    /// Detects explicit camera look commands (`isExplicitCameraMention == true`) AND natural room/scene visual
+    /// questions (`isExplicitCameraMention == false`, e.g. "看看客厅现在怎么样都有谁在" / "你看一下茶几上有什么")
+    /// against configured `CameraBinding`s. Strictly respects negation/quote suppression and Mac screen exclusion.
+    public static func detectCameraLookIntent(
+        _ raw: String,
+        bindings: [CameraBinding]
+    ) -> CameraLookIntentMatch? {
+        let lookable = bindings.filter(\.canLook)
+        guard !lookable.isEmpty else { return nil }
+
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 240 else { return nil }
+        let normalized = SpokenChineseNormalizer.normalize(trimmed)
+        let compactRaw = trimmed.lowercased().filter { !$0.isWhitespace }
+        let compact = normalized.lowercased().filter { !$0.isWhitespace }
+
+        // Never fire on negated/quoted/hypothetical utterances, Mac screen inspection, or camera config commands.
+        if ExecutionPolicy.isCameraLookSuppressedByUtterance(trimmed)
+            || ExecutionPolicy.isCameraLookSuppressedByUtterance(normalized)
+            || isMacScreenInspectIntent(trimmed)
+            || cameraConfigExclusionMarkers.contains(where: { compactRaw.contains($0) || compact.contains($0) }) {
+            return nil
+        }
+
+        // Helper: resolve which bound camera matches the utterance by explicit alias, room, or single-camera fallback.
+        func resolveCamera(allowSingleFallback: Bool) -> CameraBinding? {
+            for binding in lookable {
+                let aliasCompact = binding.alias.lowercased().filter { !$0.isWhitespace }
+                if !aliasCompact.isEmpty, compact.contains(aliasCompact) {
+                    return binding
+                }
+            }
+            var roomMatches = [CameraBinding]()
+            for binding in lookable {
+                let roomCompact = binding.room.lowercased().filter { !$0.isWhitespace }
+                if !roomCompact.isEmpty, compact.contains(roomCompact) {
+                    roomMatches.append(binding)
+                    continue
+                }
+                var stem = binding.alias.lowercased().filter { !$0.isWhitespace }
+                for suffix in ["摄像头", "摄像机", "监控", "相机"] where stem.hasSuffix(suffix) && stem.count > suffix.count {
+                    stem.removeLast(suffix.count)
+                    break
+                }
+                if stem.count >= 2, compact.contains(stem) {
+                    roomMatches.append(binding)
+                }
+            }
+            if roomMatches.count == 1 {
+                return roomMatches[0]
+            }
+            // Contextual furniture/entrance room hints when multiple cameras are configured.
+            let inferredRoomKeywords: [String]
+            if ["茶几", "沙发", "电视柜"].contains(where: compact.contains) {
+                inferredRoomKeywords = ["客厅"]
+            } else if ["门口", "门外", "快递", "玄关", "入户"].contains(where: compact.contains) {
+                inferredRoomKeywords = ["门口", "玄关", "入户"]
+            } else {
+                inferredRoomKeywords = []
+            }
+            if !inferredRoomKeywords.isEmpty {
+                let hinted = lookable.filter { binding in
+                    let r = binding.room.lowercased()
+                    let a = binding.alias.lowercased()
+                    return inferredRoomKeywords.contains { kw in r.contains(kw) || a.contains(kw) }
+                }
+                if hinted.count == 1 {
+                    return hinted[0]
+                }
+            }
+            if allowSingleFallback, lookable.count == 1 {
+                return lookable[0]
+            }
+            return nil
+        }
+
+        // 1. Explicit camera mention (exact bound alias OR "摄像头/摄像机/监控" + look verb).
+        let mentionsExactAlias = lookable.contains {
+            let a = $0.alias.lowercased().filter { !$0.isWhitespace }
+            return !a.isEmpty && compact.contains(a)
+        }
+        let mentionsCameraWord = cameraLookExplicitNouns.contains(where: compact.contains)
+        if mentionsExactAlias || (mentionsCameraWord && cameraLookVerbs.contains(where: compact.contains)) {
+            if let matched = resolveCamera(allowSingleFallback: true) {
+                return CameraLookIntentMatch(
+                    cameraAlias: matched.alias,
+                    question: normalized,
+                    isExplicitCameraMention: true
+                )
+            }
+        }
+
+        // 2. Natural room/scene visual question (even without saying "摄像头").
+        let hasVisualScene = strongVisualSceneMarkers.contains(where: compact.contains)
+        guard hasVisualScene else { return nil }
+
+        let hasStrongPeopleOrObject = strongObjectOrPeopleSceneMarkers.contains(where: compact.contains)
+        // Don't hijack explicit light/climate/sensor queries like "客厅灯现在什么情况" unless people/objects are asked.
+        if !hasStrongPeopleOrObject && nonCameraDeviceStatusWords.contains(where: compact.contains) {
+            return nil
+        }
+
+        // Require either a bound room match OR (single camera home + look verb + people/object visual query).
+        if let roomMatched = resolveCamera(allowSingleFallback: false) {
+            return CameraLookIntentMatch(
+                cameraAlias: roomMatched.alias,
+                question: normalized,
+                isExplicitCameraMention: false
+            )
+        }
+        let hasLookVerb = cameraLookVerbs.contains(where: compact.contains)
+        if hasStrongPeopleOrObject, hasLookVerb, let single = resolveCamera(allowSingleFallback: true) {
+            return CameraLookIntentMatch(
+                cameraAlias: single.alias,
+                question: normalized,
+                isExplicitCameraMention: false
+            )
+        }
+
+        return nil
     }
 
     // MARK: - Image Analysis

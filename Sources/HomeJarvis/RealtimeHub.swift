@@ -333,14 +333,21 @@ final class RealtimeHub {
         parts.append("长期记忆：用户要求「记住/以后注意/忘掉某事」或查询以往记住的偏好事实时，调用 memory_manage（默认存家庭共享，个人私事标 personal）。")
         parts.append("Mac mini 与 NAS：查本机磁盘内存与服务状态或打开常用应用调用 mac_control（system_status / open_app）；搜索已添加的 NAS 影音或家庭文档目录调用 library_search（仅只读）。")
         parts.append("家庭工具与情景：设/查/取消计时器提醒、管理采购清单/待办/备忘录、播报家居简报，或执行自定义复合情景（如看电影、晚安）调用 family_utility。")
-        let cameraAliases = controller.effectiveCameraAliases
-        if !cameraAliases.isEmpty {
-            parts.append("家用摄像头：可按需查看实时画面（仅限：\(cameraAliases.joined(separator: "、"))），调用 \(CompatibleBrain.cameraLookToolName)。")
+        let cameraLabels = controller.effectiveCameraPromptLabels
+        if !cameraLabels.isEmpty {
+            parts.append("你的「眼睛」是已接入的家用摄像头（\(cameraLabels.joined(separator: "、"))）：凡涉及看家里现场、现在怎么样、有没有人/都有谁在、茶几/桌上有什么、门口有没有快递等情况（即使没说「摄像头」三字），必须主动用眼睛调用 \(CompatibleBrain.cameraLookToolName) 实拍查看，严禁瞎猜或拿查灯光敷衍。")
         }
         let speakerAliases = controller.effectiveAnnouncementSpeakerAliases
         if !speakerAliases.isEmpty {
-            let defNote = controller.resolvedDefaultAnnouncementSpeakerName.map { "，默认「\($0)」" } ?? ""
-            parts.append("音箱语音播报：可通过家庭音箱播报或全屋广播（可用：\(speakerAliases.joined(separator: "、"))\(defNote)），调用 \(CompatibleBrain.speakerAnnounceToolName)（单次最多80字）；若返回 requires_confirmation=true，请简短复述并询问确认后调用 confirm_pending。")
+            let defaultName = controller.resolvedDefaultAnnouncementSpeakerName
+            let annotatedSpeakers = speakerAliases.map { name in
+                if let defaultName, name == defaultName {
+                    return "\(name)（默认播报音箱）"
+                }
+                return name
+            }
+            let mouthLabel = defaultName.map { "「\($0)」" } ?? ""
+            parts.append("你向空间/家人喊话的「嘴巴」是默认播报音箱\(mouthLabel)（可用：\(annotatedSpeakers.joined(separator: "、"))）：凡涉及向客厅/房间播报、喊人、广播提醒，主动用你的默认音箱调用 \(CompatibleBrain.speakerAnnounceToolName) 喊话（单次最多80字；说「默认音箱」或未指定具体音箱时 target 留空；若返回 requires_confirmation=true，请简短复述并询问确认后调用 confirm_pending）。注意：仅跟当前通话人一对一聊天时仍通过当前语音直接回复，不要误广播。")
         }
         if !cachedMemoryPrompt.isEmpty {
             parts.append("已记住的长期信息：\n" + cachedMemoryPrompt)
@@ -693,10 +700,10 @@ final class RealtimeHub {
             list.append(configTool)
         }
 
-        if let controller, !controller.effectiveCameraAliases.isEmpty,
+        if let controller, !controller.effectiveCameraPromptLabels.isEmpty,
            let cameraTool = try? RealtimeTool(
             name: CompatibleBrain.cameraLookToolName,
-            description: "按需抓拍并识别已配置家用摄像头的实时画面（严格遵守本地隐私与遮蔽开关）。可用摄像头：" + controller.effectiveCameraAliases.joined(separator: "、"),
+            description: "按需抓拍并识别已配置家用摄像头的实时画面（严格遵守本地隐私与遮蔽开关）。只要用户询问已绑定房间的现场情况、都有谁在、茶几/桌上有什么、门口有没有快递等（即使没说「摄像头」三字），都必须调用本工具，严禁改查灯光或猜测画面。可用摄像头：" + controller.effectiveCameraPromptLabels.joined(separator: "、"),
             parameters: [
                 "type": "object",
                 "properties": [
@@ -706,7 +713,7 @@ final class RealtimeHub {
                     ],
                     "question": [
                         "type": "string",
-                        "description": "要观察回答的问题，如「看看客厅现在什么情况」「门口有没有快递」"
+                        "description": "要观察回答的问题，如「看看客厅现在怎么样都有谁在」「茶几上有什么」「门口有没有快递」"
                     ]
                 ] as [String: Any],
                 "required": ["question"]
@@ -715,26 +722,34 @@ final class RealtimeHub {
             list.append(cameraTool)
         }
 
-        if let controller, !controller.effectiveAnnouncementSpeakerAliases.isEmpty,
-           let announceTool = try? RealtimeTool(
-            name: CompatibleBrain.speakerAnnounceToolName,
-            description: "通过家庭 Home Assistant 音箱（如 HomePod / 小爱音箱）播报语音或全屋广播（单次最多 80 字）。可用音箱：" + controller.effectiveAnnouncementSpeakerAliases.joined(separator: "、"),
-            parameters: [
-                "type": "object",
-                "properties": [
-                    "message": [
-                        "type": "string",
-                        "description": "要播报的简体中文内容，最多 80 字"
-                    ],
-                    "target": [
-                        "type": "string",
-                        "description": "目标音箱别名、房间名、「全屋」或留空使用默认播报音箱"
-                    ]
-                ] as [String: Any],
-                "required": ["message"]
-            ]
-           ) {
-            list.append(announceTool)
+        if let controller, !controller.effectiveAnnouncementSpeakerAliases.isEmpty {
+            let defaultName = controller.resolvedDefaultAnnouncementSpeakerName
+            let annotatedSpeakers = controller.effectiveAnnouncementSpeakerAliases.map { name in
+                if let defaultName, name == defaultName {
+                    return "\(name)（默认播报音箱）"
+                }
+                return name
+            }
+            if let announceTool = try? RealtimeTool(
+                name: CompatibleBrain.speakerAnnounceToolName,
+                description: "通过家庭 Home Assistant 音箱（如 HomePod / 通用 HA 音箱）播报语音或全屋广播（单次最多 80 字）。说「默认音箱」或未指定具体音箱时 target 留空。可用音箱：" + annotatedSpeakers.joined(separator: "、"),
+                parameters: [
+                    "type": "object",
+                    "properties": [
+                        "message": [
+                            "type": "string",
+                            "description": "要播报的简体中文内容，最多 80 字"
+                        ],
+                        "target": [
+                            "type": "string",
+                            "description": "目标音箱别名、房间名、「全屋」；说「默认音箱」或未指定具体音箱时请留空"
+                        ]
+                    ] as [String: Any],
+                    "required": ["message"]
+                ]
+            ) {
+                list.append(announceTool)
+            }
         }
 
         return list
@@ -836,8 +851,9 @@ final class RealtimeHub {
                 fixtures: stableFixtures,
                 persona: controller.persona,
                 memoryContext: memoryContext,
-                cameraAliases: controller.effectiveCameraAliases,
-                speakerAliases: controller.effectiveAnnouncementSpeakerAliases
+                cameraAliases: controller.effectiveCameraPromptLabels,
+                speakerAliases: controller.effectiveAnnouncementSpeakerAliases,
+                defaultSpeakerAlias: controller.resolvedDefaultAnnouncementSpeakerName
             )
             controller.markCompatibleLLMActiveNow()
             return true

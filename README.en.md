@@ -8,6 +8,14 @@ Licensed under **Apache-2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
 ---
 
+## System Architecture
+
+![Home Jarvis Architecture](Docs/assets/architecture.svg)
+
+> See [Docs/Architecture.md](Docs/Architecture.md) for the full five-senses data flow, Mermaid source diagrams, and `DataPolicy` / `ExecutionPolicy` security boundaries.
+
+---
+
 ## Capability Matrix (v0.1 → v0.5.0)
 
 | Domain | Key Capabilities | Verification Status |

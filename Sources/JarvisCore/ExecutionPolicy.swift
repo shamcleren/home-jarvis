@@ -863,34 +863,74 @@ public enum ExecutionPolicy {
         "all", "全屋", "全屋音箱", "全屋喇叭", "所有音箱", "全部音箱", "家里所有音箱", "家里全部音箱", "全屋广播", "广播"
     ]
 
+    private static let defaultSpeakerTargetPhrases: Set<String> = [
+        "默认", "默认音箱", "默认音响", "默认喇叭", "音箱", "音响", "喇叭",
+        "家里音箱", "家里音响", "家中音箱", "家中音响", "default"
+    ]
+
+    private static let explicitDefaultSpeakerUtteranceMarkers: [String] = [
+        "默认音箱", "默认音响", "默认喇叭", "用默认"
+    ]
+
     /// Resolves one or more `media_player.*` announcement targets strictly against the active Home Assistant pool.
+    /// When `defaultEntityID` is configured and the user asks for the default speaker (or leaves target empty),
+    /// deterministically targets `defaultEntityID` and NEVER silently drifts to another speaker.
     public static func resolveAnnouncementSpeakers(
         targetQuery: String,
         in bindings: [HomeBinding],
-        defaultEntityID: String = ""
+        defaultEntityID: String = "",
+        utterance: String = ""
     ) -> (targets: [HomeBinding], isBroadcast: Bool, error: String?) {
         let speakers = bindings.filter(\.isMediaPlayer)
-        guard !speakers.isEmpty else {
-            return ([], false, "家里还没有可用的播报音箱，请先连接 Home Assistant 并同步音箱设备。")
+        let cleanDefault = defaultEntityID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validDefaultEntity = cleanDefault.hasPrefix("media_player.") && HomeBinding.validID(cleanDefault)
+            ? cleanDefault
+            : nil
+
+        let normalizedUtterance = SpokenChineseNormalizer.normalize(utterance).filter { !$0.isWhitespace }
+        let utteranceExplicitlyRequestsDefault = explicitDefaultSpeakerUtteranceMarkers.contains {
+            normalizedUtterance.contains($0)
         }
 
-        let cleaned = targetQuery
+        var cleaned = SpokenChineseNormalizer.normalize(targetQuery)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "「", with: "")
             .replacingOccurrences(of: "」", with: "")
+        // Strip optional prompt annotations echoed by LLMs (e.g. "客厅影院（默认播报音箱）" -> "客厅影院").
+        if let idx = cleaned.range(of: "（")?.lowerBound, cleaned.hasSuffix("）") {
+            cleaned = String(cleaned[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let idx = cleaned.range(of: "(")?.lowerBound, cleaned.hasSuffix(")") {
+            cleaned = String(cleaned[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let compact = cleaned.filter { !$0.isWhitespace }
         let lower = compact.lowercased()
 
-        if compact.isEmpty || ["默认", "默认音箱", "音箱", "喇叭", "default"].contains(lower) {
-            let cleanDefault = defaultEntityID.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanDefault.isEmpty, let def = speakers.first(where: { $0.entity == cleanDefault }) {
-                return ([def], false, nil)
+        // Deterministic default speaker resolution:
+        // If target is empty, a default-speaker phrase ("默认音箱"/"默认音响"/"default"), OR the user's own
+        // utterance explicitly requested the default speaker, ALWAYS honor `defaultEntityID` when configured!
+        if compact.isEmpty
+            || defaultSpeakerTargetPhrases.contains(lower)
+            || (utteranceExplicitlyRequestsDefault && validDefaultEntity != nil) {
+            if let defaultID = validDefaultEntity {
+                if let def = speakers.first(where: { $0.entity == defaultID }) {
+                    return ([def], false, nil)
+                }
+                // Even if catalog has not discovered the default entity yet (or restrictToBoundTargets is on),
+                // honor the owner's explicitly configured default speaker and NEVER drift to another speaker.
+                return ([HomeBinding(name: "默认音箱", entity: defaultID)], false, nil)
+            }
+            if speakers.isEmpty {
+                return ([], false, "家里还没有可用的播报音箱，请先连接 Home Assistant 并同步音箱设备。")
             }
             if speakers.count == 1, let only = speakers.first {
                 return ([only], false, nil)
             }
             let names = speakers.map(\.name).joined(separator: "、")
             return ([], false, "家里有多台音箱（\(names)），请告诉我要在哪台播报，或在设置中指定默认播报音箱。")
+        }
+
+        guard !speakers.isEmpty else {
+            return ([], false, "家里还没有可用的播报音箱，请先连接 Home Assistant 并同步音箱设备。")
         }
 
         if broadcastSpeakerPhrases.contains(lower) {
@@ -969,7 +1009,8 @@ public enum ExecutionPolicy {
         let resolution = resolveAnnouncementSpeakers(
             targetQuery: targetQuery,
             in: allowedPool,
-            defaultEntityID: defaultSpeakerEntityID
+            defaultEntityID: defaultSpeakerEntityID,
+            utterance: utterance
         )
         if let error = resolution.error {
             return .deny(message: error)

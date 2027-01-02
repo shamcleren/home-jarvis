@@ -1489,11 +1489,12 @@ final class LocalVoicePipeline {
         let maxTotalChars = 200
         let builtInRooms = ["卧室", "小房间", "衣帽间", "客厅", "厨房", "过道"]
         let controlVerbs = ["全关了", "都关掉", "打开", "调亮", "调暗", "暂停"]
+        let visionAndAnnounceWords = ["摄像头", "茶几", "播报", "默认音箱"]
         let appAndScreenWords = ["浏览器", "Chrome", "Safari", "Orca", "腾讯视频", "Infuse", "屏幕"]
 
         var fixedTerms = [String]()
         var seenFixed = Set<String>()
-        for term in builtInRooms + controlVerbs + appAndScreenWords {
+        for term in builtInRooms + controlVerbs + visionAndAnnounceWords + appAndScreenWords {
             if seenFixed.insert(term).inserted {
                 fixedTerms.append(term)
             }
@@ -1515,10 +1516,18 @@ final class LocalVoicePipeline {
             dynamicChars += addedCost
         }
 
+        // Prioritize configured cameras & announcement speakers so Whisper transcribes them accurately.
+        for cam in controller.cameraBindings {
+            tryAddDynamic(cam.alias)
+            if !cam.room.isEmpty { tryAddDynamic(cam.room) }
+        }
+        for speaker in controller.effectiveHomeBindings where speaker.isMediaPlayer {
+            tryAddDynamic(speaker.name)
+        }
         for room in controller.roomAliases.keys.sorted() {
             tryAddDynamic(room)
         }
-        for binding in controller.effectiveHomeBindings {
+        for binding in controller.effectiveHomeBindings where !binding.isMediaPlayer {
             tryAddDynamic(binding.name)
         }
 

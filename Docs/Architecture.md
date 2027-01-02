@@ -3,6 +3,8 @@
 > 本文档面向开源社区，采用通用占位架构描述（不含任何私网 IP、个人设备名或凭据）。
 > 相关设计文档：[本地优先路线图](LocalFirstRoadmap.md) · [Realtime 实时语音架构](RealtimeArchitecture.md) · [本地中文 TTS 选型指南](LocalTTSGuide.md) · [产品全量总规划](ProductMasterPlan.md)。
 
+![Home Jarvis 系统架构图](assets/architecture.svg)
+
 ---
 
 ## 一、系统全景架构图
