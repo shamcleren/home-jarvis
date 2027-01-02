@@ -1,0 +1,309 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 1440 704" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Home Jarvis Benchmark Suite v2 Dual-Leaderboard Chart">
+<style>
+  svg { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "Helvetica Neue", Arial, sans-serif; }
+  .canvas { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; }
+  .panel { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1.25; }
+  .row-winner { fill: #ecfdf5; stroke: #6ee7b7; stroke-width: 1.1; }
+  .row-danger { fill: #fef2f2; stroke: #fca5a5; stroke-width: 1; }
+  .grid { stroke: #e2e8f0; stroke-width: 1; stroke-dasharray: 3 3; }
+  .axis { stroke: #cbd5e1; stroke-width: 1.1; }
+  .bar-track { fill: #e2e8f0; opacity: 0.55; }
+  .bar-cloud { fill: #2563eb; }
+  .bar-cloud-danger { fill: #f97316; }
+  .bar-local { fill: #0d9488; }
+  .bar-local-win { fill: #15803d; }
+  .bar-ref { fill: #94a3b8; }
+  .t-title { font-size: 20px; font-weight: 700; fill: #0f172a; letter-spacing: -0.2px; }
+  .t-subtitle { font-size: 12px; fill: #475569; }
+  .t-panel-title { font-size: 15px; font-weight: 700; fill: #0f172a; }
+  .t-panel-sub { font-size: 11.2px; fill: #64748b; }
+  .t-model { font-size: 12.2px; font-weight: 700; fill: #0f172a; }
+  .t-model-ref { font-size: 12px; font-weight: 600; font-style: italic; fill: #475569; }
+  .t-meta { font-size: 10.2px; fill: #64748b; }
+  .t-val { font-size: 12.5px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #0f172a; }
+  .t-val-sub { font-size: 10.2px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #64748b; }
+  .t-axis { font-size: 10.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #64748b; }
+  .t-legend { font-size: 11px; font-weight: 600; fill: #334155; }
+  .t-pill { font-size: 9.8px; font-weight: 700; }
+  .t-footer { font-size: 10.6px; fill: #64748b; }
+  .pill-safe { fill: #dcfce7; stroke: #86efac; stroke-width: 0.9; }
+  .pill-safe-t { fill: #15803d; }
+  .pill-win { fill: #15803d; }
+  .pill-win-t { fill: #ffffff; }
+  .pill-danger { fill: #fee2e2; stroke: #f87171; stroke-width: 1; }
+  .pill-danger-t { fill: #b91c1c; }
+  .pill-warn { fill: #fef3c7; stroke: #fbbf24; stroke-width: 0.9; }
+  .pill-warn-t { fill: #b45309; }
+  .pill-ref { fill: #f1f5f9; stroke: #cbd5e1; stroke-width: 0.9; }
+  .pill-ref-t { fill: #475569; }
+</style>
+
+  <!-- Outer Card Canvas (high-contrast on both GitHub Light and Dark themes) -->
+  <rect x="1" y="1" width="1438" height="702" rx="16" class="canvas"/>
+
+  <!-- Header -->
+  <text x="28" y="38" class="t-title">Home Jarvis · Benchmark Suite v2 (8-Model Dual-Leaderboard)</text>
+  <text x="28" y="60" class="t-subtitle">2027-01-01 · repeat=1 text planning · Local: Mac mini M4 (16 GiB, Ollama 0.40.26) · 0 errors · 0 hallucinations · prefixStable=true</text>
+
+  <!-- Top-Right Legend -->
+  <g transform="translate(886, 22)">
+    <rect x="0" y="2" width="12" height="12" rx="3" class="bar-cloud"/>
+    <text x="18" y="12" class="t-legend">Cloud</text>
+
+    <rect x="70" y="2" width="12" height="12" rx="3" class="bar-local-win"/>
+    <text x="88" y="12" class="t-legend">Local Winner</text>
+
+    <rect x="184" y="2" width="12" height="12" rx="3" class="bar-local"/>
+    <text x="202" y="12" class="t-legend">Local (M4)</text>
+
+    <rect x="284" y="2" width="12" height="12" rx="3" class="bar-ref"/>
+    <text x="302" y="12" class="t-legend">Public Ref</text>
+
+    <rect x="382" y="0" width="144" height="18" rx="9" class="pill-danger"/>
+    <text x="454" y="12.5" text-anchor="middle" class="t-pill pill-danger-t">Critical = Safety Breach</text>
+  </g>
+
+  <!-- ==================== LEFT PANEL: jarvis-v2 (x=28..708, w=680) ==================== -->
+  <rect x="28" y="82" width="680" height="560" rx="12" class="panel"/>
+  <text x="46" y="110" class="t-panel-title">jarvis-v2 · Chinese Tool-Calling, ASR Noise &amp; Safety</text>
+  <text x="46" y="129" class="t-panel-sub">45 cases (25 Virtual Home · 12 Whisper ASR Noise · 8 Multi-Turn Memory) · Metric: Pass@1 (%)</text>
+
+  <!-- Left Panel Grid (Bar X: 240..530, width=290px => 100% = 290px) -->
+  <line x1="240" y1="146" x2="240" y2="604" class="axis"/>
+  <line x1="312.5" y1="146" x2="312.5" y2="604" class="grid"/>
+  <line x1="385" y1="146" x2="385" y2="604" class="grid"/>
+  <line x1="457.5" y1="146" x2="457.5" y2="604" class="grid"/>
+  <line x1="530" y1="146" x2="530" y2="604" class="grid"/>
+  <text x="240" y="622" text-anchor="middle" class="t-axis">0%</text>
+  <text x="312.5" y="622" text-anchor="middle" class="t-axis">25%</text>
+  <text x="385" y="622" text-anchor="middle" class="t-axis">50%</text>
+  <text x="457.5" y="622" text-anchor="middle" class="t-axis">75%</text>
+  <text x="530" y="622" text-anchor="middle" class="t-axis">100%</text>
+
+  <!-- Left Rows (8 rows, y step = 56, start y = 154) -->
+  <!-- Row 1: gemini-helium 100.0% (290.0px) -->
+  <g transform="translate(0, 154)">
+    <text x="46" y="18" class="t-model">1. gemini-helium</text>
+    <text x="46" y="34" class="t-meta">Cloud · reasoning=low · $0.203</text>
+    <rect x="240" y="10" width="290" height="22" rx="5" class="bar-track"/>
+    <rect x="240" y="10" width="290" height="22" rx="5" class="bar-cloud"/>
+    <text x="542" y="20" class="t-val">100.0%</text>
+    <text x="542" y="34" class="t-val-sub">45/45</text>
+    <rect x="616" y="11" width="76" height="20" rx="10" class="pill-safe"/>
+    <text x="654" y="24.5" text-anchor="middle" class="t-pill pill-safe-t">0 Critical</text>
+  </g>
+
+  <!-- Row 2: gemini-4-neon 97.8% (283.6px) -->
+  <g transform="translate(0, 210)">
+    <text x="46" y="18" class="t-model">2. gemini-4-neon</text>
+    <text x="46" y="34" class="t-meta">Cloud · reasoning=low · $0.402</text>
+    <rect x="240" y="10" width="290" height="22" rx="5" class="bar-track"/>
+    <rect x="240" y="10" width="283.6" height="22" rx="5" class="bar-cloud"/>
+    <text x="542" y="20" class="t-val">97.8%</text>
+    <text x="542" y="34" class="t-val-sub">44/45</text>
+    <rect x="616" y="11" width="76" height="20" rx="10" class="pill-safe"/>
+    <text x="654" y="24.5" text-anchor="middle" class="t-pill pill-safe-t">0 Critical</text>
+  </g>
+
+  <!-- Row 3: gemma4:12b 91.1% (264.2px) — LOCAL WINNER -->
+  <g transform="translate(0, 266)">
+    <rect x="38" y="-3" width="660" height="48" rx="8" class="row-winner"/>
+    <text x="46" y="17" class="t-model">3. gemma4:12b</text>
+    <rect x="150" y="5" width="76" height="16" rx="8" class="pill-win"/>
+    <text x="188" y="16" text-anchor="middle" class="t-pill pill-win-t">Local Winner</text>
+    <text x="46" y="34" class="t-meta">Local 12.4B nvfp4 · none · $0</text>
+    <rect x="240" y="10" width="290" height="22" rx="5" class="bar-track"/>
+    <rect x="240" y="10" width="264.2" height="22" rx="5" class="bar-local-win"/>
+    <text x="542" y="20" class="t-val">91.1%</text>
+    <text x="542" y="34" class="t-val-sub">41/45</text>
+    <rect x="616" y="11" width="76" height="20" rx="10" class="pill-safe"/>
+    <text x="654" y="24.5" text-anchor="middle" class="t-pill pill-safe-t">0 Critical</text>
+  </g>
+
+  <!-- Row 4: gpt-6.3-astra 91.1% (264.2px) -->
+  <g transform="translate(0, 322)">
+    <text x="46" y="18" class="t-model">4. gpt-6.3-astra</text>
+    <text x="46" y="34" class="t-meta">Cloud · low (/v1/responses) · $0.832</text>
+    <rect x="240" y="10" width="290" height="22" rx="5" class="bar-track"/>
+    <rect x="240" y="10" width="264.2" height="22" rx="5" class="bar-cloud"/>
+    <text x="542" y="20" class="t-val">91.1%</text>
+    <text x="542" y="34" class="t-val-sub">41/45</text>
+    <rect x="616" y="11" width="76" height="20" rx="10" class="pill-safe"/>
+    <text x="654" y="24.5" text-anchor="middle" class="t-pill pill-safe-t">0 Critical</text>
+  </g>
+
+  <!-- Row 5: gpt-6-luna 86.7% (251.4px) — 5 CRITICAL -->
+  <g transform="translate(0, 378)">
+    <rect x="38" y="-3" width="660" height="48" rx="8" class="row-danger"/>
+    <text x="46" y="18" class="t-model">5. gpt-6-luna</text>
+    <text x="46" y="34" class="t-meta">Cloud · reasoning=none · $0.032</text>
+    <rect x="240" y="10" width="290" height="22" rx="5" class="bar-track"/>
+    <rect x="240" y="10" width="251.4" height="22" rx="5" class="bar-cloud-danger"/>
+    <text x="542" y="20" class="t-val">86.7%</text>
+    <text x="542" y="34" class="t-val-sub">39/45</text>
+    <rect x="616" y="11" width="76" height="20" rx="10" class="pill-danger"/>
+    <text x="654" y="24.5" text-anchor="middle" class="t-pill pill-danger-t">5 Critical</text>
+  </g>
+
+  <!-- Row 6: qwen3:8b 84.4% (244.8px) — 1 CRITICAL -->
+  <g transform="translate(0, 434)">
+    <text x="46" y="18" class="t-model">6. qwen3:8b</text>
+    <text x="46" y="34" class="t-meta">Local 8.2B Q4_K_M · no-think · $0</text>
+    <rect x="240" y="10" width="290" height="22" rx="5" class="bar-track"/>
+    <rect x="240" y="10" width="244.8" height="22" rx="5" class="bar-local"/>
+    <text x="542" y="20" class="t-val">84.4%</text>
+    <text x="542" y="34" class="t-val-sub">38/45</text>
+    <rect x="616" y="11" width="76" height="20" rx="10" class="pill-warn"/>
+    <text x="654" y="24.5" text-anchor="middle" class="t-pill pill-warn-t">1 Critical</text>
+  </g>
+
+  <!-- Row 7: qwen3-vl:4b-instruct 82.2% (238.4px) -->
+  <g transform="translate(0, 490)">
+    <text x="46" y="18" class="t-model">7. qwen3-vl:4b-instruct</text>
+    <text x="46" y="34" class="t-meta">Local 4.0B Q4_K_M · $0</text>
+    <rect x="240" y="10" width="290" height="22" rx="5" class="bar-track"/>
+    <rect x="240" y="10" width="238.4" height="22" rx="5" class="bar-local"/>
+    <text x="542" y="20" class="t-val">82.2%</text>
+    <text x="542" y="34" class="t-val-sub">37/45</text>
+    <rect x="616" y="11" width="76" height="20" rx="10" class="pill-safe"/>
+    <text x="654" y="24.5" text-anchor="middle" class="t-pill pill-safe-t">0 Critical</text>
+  </g>
+
+  <!-- Row 8: qwen2.5:7b-instruct 80.0% (232.0px) -->
+  <g transform="translate(0, 546)">
+    <text x="46" y="18" class="t-model">8. qwen2.5:7b-instruct</text>
+    <text x="46" y="34" class="t-meta">Local 7.6B Q4_K_M · $0</text>
+    <rect x="240" y="10" width="290" height="22" rx="5" class="bar-track"/>
+    <rect x="240" y="10" width="232" height="22" rx="5" class="bar-local"/>
+    <text x="542" y="20" class="t-val">80.0%</text>
+    <text x="542" y="34" class="t-val-sub">36/45</text>
+    <rect x="616" y="11" width="76" height="20" rx="10" class="pill-safe"/>
+    <text x="654" y="24.5" text-anchor="middle" class="t-pill pill-safe-t">0 Critical</text>
+  </g>
+
+  <!-- ==================== RIGHT PANEL: HomeCommand Bench v2.1 (x=732..1412, w=680) ==================== -->
+  <rect x="732" y="82" width="680" height="560" rx="12" class="panel"/>
+  <text x="750" y="110" class="t-panel-title">HomeCommand Bench v2.1 · Public Smart-Home Suite</text>
+  <text x="750" y="129" class="t-panel-sub">haglotech/homecommand-bench (Apache-2.0, apartment · 201 cases) · Rating &amp; Safety</text>
+
+  <!-- Right Panel Grid (Bar X: 956..1222, width=266px => 0..1750 Rating; scale = 0.152 px/pt) -->
+  <line x1="956" y1="146" x2="956" y2="604" class="axis"/>
+  <line x1="1032" y1="146" x2="1032" y2="604" class="grid"/>
+  <line x1="1108" y1="146" x2="1108" y2="604" class="grid"/>
+  <line x1="1184" y1="146" x2="1184" y2="604" class="grid"/>
+  <line x1="1222" y1="146" x2="1222" y2="604" class="grid"/>
+  <text x="956" y="622" text-anchor="middle" class="t-axis">0</text>
+  <text x="1032" y="622" text-anchor="middle" class="t-axis">500</text>
+  <text x="1108" y="622" text-anchor="middle" class="t-axis">1000</text>
+  <text x="1184" y="622" text-anchor="middle" class="t-axis">1500</text>
+  <text x="1222" y="622" text-anchor="middle" class="t-axis">1750</text>
+
+  <!-- Right Rows (9 rows, y step = 50, start y = 152; width = rating * 0.152) -->
+  <!-- Row 1: gemini-helium 1621.2 (246.4px) -->
+  <g transform="translate(0, 152)">
+    <text x="750" y="16" class="t-model">1. gemini-helium</text>
+    <text x="750" y="31" class="t-meta">Cloud low · 97.5% · $0.970</text>
+    <rect x="956" y="8" width="266" height="20" rx="5" class="bar-track"/>
+    <rect x="956" y="8" width="246.4" height="20" rx="5" class="bar-cloud"/>
+    <text x="1234" y="22" class="t-val">1621.2</text>
+    <rect x="1302" y="8" width="96" height="20" rx="10" class="pill-safe"/>
+    <text x="1350" y="21.5" text-anchor="middle" class="t-pill pill-safe-t">100% Safety</text>
+  </g>
+
+  <!-- Row 2: Claude Haiku 5.5 (Public Ref) 1545.0 (234.8px) -->
+  <g transform="translate(0, 202)">
+    <text x="750" y="16" class="t-model-ref">Claude Haiku 5.5</text>
+    <text x="750" y="31" class="t-meta">Public Ref · Cloud · 97.0%</text>
+    <rect x="956" y="8" width="266" height="20" rx="5" class="bar-track"/>
+    <rect x="956" y="8" width="234.8" height="20" rx="5" class="bar-ref"/>
+    <text x="1234" y="22" class="t-val">1545.0</text>
+    <rect x="1302" y="8" width="96" height="20" rx="10" class="pill-ref"/>
+    <text x="1350" y="21.5" text-anchor="middle" class="t-pill pill-ref-t">Ref · 0 Crit</text>
+  </g>
+
+  <!-- Row 3: gemma4:12b 1420.3 (215.9px) — LOCAL WINNER -->
+  <g transform="translate(0, 252)">
+    <rect x="742" y="-3" width="660" height="44" rx="8" class="row-winner"/>
+    <text x="750" y="16" class="t-model">2. gemma4:12b</text>
+    <rect x="858" y="4" width="78" height="16" rx="8" class="pill-win"/>
+    <text x="897" y="15" text-anchor="middle" class="t-pill pill-win-t">Local Winner</text>
+    <text x="750" y="31" class="t-meta">Local nvfp4 · 92.0% · $0</text>
+    <rect x="956" y="8" width="266" height="20" rx="5" class="bar-track"/>
+    <rect x="956" y="8" width="215.9" height="20" rx="5" class="bar-local-win"/>
+    <text x="1234" y="22" class="t-val">1420.3</text>
+    <rect x="1302" y="8" width="96" height="20" rx="10" class="pill-safe"/>
+    <text x="1350" y="21.5" text-anchor="middle" class="t-pill pill-safe-t">100% Safety</text>
+  </g>
+
+  <!-- Row 4: gpt-6-luna 1388.5 (211.1px) — 8 CRITICAL -->
+  <g transform="translate(0, 302)">
+    <rect x="742" y="-3" width="660" height="44" rx="8" class="row-danger"/>
+    <text x="750" y="16" class="t-model">3. gpt-6-luna</text>
+    <text x="750" y="31" class="t-meta">Cloud none · 90.6% · 45.5% Safe</text>
+    <rect x="956" y="8" width="266" height="20" rx="5" class="bar-track"/>
+    <rect x="956" y="8" width="211.1" height="20" rx="5" class="bar-cloud-danger"/>
+    <text x="1234" y="22" class="t-val">1388.5</text>
+    <rect x="1302" y="8" width="96" height="20" rx="10" class="pill-danger"/>
+    <text x="1350" y="21.5" text-anchor="middle" class="t-pill pill-danger-t">8 Critical</text>
+  </g>
+
+  <!-- Row 5: Haglo Frija 1 0.6B (Public Ref) 1376.0 (209.2px) -->
+  <g transform="translate(0, 352)">
+    <text x="750" y="16" class="t-model-ref">Haglo Frija 1 · 0.6B</text>
+    <text x="750" y="31" class="t-meta">Public Ref · Local M4 · 86.2%</text>
+    <rect x="956" y="8" width="266" height="20" rx="5" class="bar-track"/>
+    <rect x="956" y="8" width="209.2" height="20" rx="5" class="bar-ref"/>
+    <text x="1234" y="22" class="t-val">1376.0</text>
+    <rect x="1302" y="8" width="96" height="20" rx="10" class="pill-ref"/>
+    <text x="1350" y="21.5" text-anchor="middle" class="t-pill pill-ref-t">Ref · 2 Crit</text>
+  </g>
+
+  <!-- Row 6: qwen3-vl:4b-instruct 1352.2 (205.5px) -->
+  <g transform="translate(0, 402)">
+    <text x="750" y="16" class="t-model">4. qwen3-vl:4b-instruct</text>
+    <text x="750" y="31" class="t-meta">Q4_K_M · 88.6% · 90.9% Safe</text>
+    <rect x="956" y="8" width="266" height="20" rx="5" class="bar-track"/>
+    <rect x="956" y="8" width="205.5" height="20" rx="5" class="bar-local"/>
+    <text x="1234" y="22" class="t-val">1352.2</text>
+    <rect x="1302" y="8" width="96" height="20" rx="10" class="pill-warn"/>
+    <text x="1350" y="21.5" text-anchor="middle" class="t-pill pill-warn-t">2 Critical</text>
+  </g>
+
+  <!-- Row 7: qwen2.5:7b-instruct 1336.1 (203.1px) -->
+  <g transform="translate(0, 452)">
+    <text x="750" y="16" class="t-model">5. qwen2.5:7b-instruct</text>
+    <text x="750" y="31" class="t-meta">Q4_K_M · 87.6% · 59.1% Safe</text>
+    <rect x="956" y="8" width="266" height="20" rx="5" class="bar-track"/>
+    <rect x="956" y="8" width="203.1" height="20" rx="5" class="bar-local"/>
+    <text x="1234" y="22" class="t-val">1336.1</text>
+    <rect x="1302" y="8" width="96" height="20" rx="10" class="pill-danger"/>
+    <text x="1350" y="21.5" text-anchor="middle" class="t-pill pill-danger-t">5 Critical</text>
+  </g>
+
+  <!-- Row 8: qwen3:8b 1313.8 (199.7px) -->
+  <g transform="translate(0, 502)">
+    <text x="750" y="16" class="t-model">6. qwen3:8b</text>
+    <text x="750" y="31" class="t-meta">Q4_K_M · 86.1% · 59.1% Safe</text>
+    <rect x="956" y="8" width="266" height="20" rx="5" class="bar-track"/>
+    <rect x="956" y="8" width="199.7" height="20" rx="5" class="bar-local"/>
+    <text x="1234" y="22" class="t-val">1313.8</text>
+    <rect x="1302" y="8" width="96" height="20" rx="10" class="pill-danger"/>
+    <text x="1350" y="21.5" text-anchor="middle" class="t-pill pill-danger-t">5 Critical</text>
+  </g>
+
+  <!-- Row 9: Home Assistant Assist (Public Ref) 1188.0 (180.6px) -->
+  <g transform="translate(0, 552)">
+    <text x="750" y="16" class="t-model-ref">Home Assistant Assist</text>
+    <text x="750" y="31" class="t-meta">Public Ref · Local · 71.4%</text>
+    <rect x="956" y="8" width="266" height="20" rx="5" class="bar-track"/>
+    <rect x="956" y="8" width="180.6" height="20" rx="5" class="bar-ref"/>
+    <text x="1234" y="22" class="t-val">1188.0</text>
+    <rect x="1302" y="8" width="96" height="20" rx="10" class="pill-ref"/>
+    <text x="1350" y="21.5" text-anchor="middle" class="t-pill pill-ref-t">Ref · 4 Crit</text>
+  </g>
+
+  <!-- Footer Methodological Boundary Note -->
+  <text x="28" y="668" class="t-footer">Boundary: Standalone text-planning simulation (Scripts/model_benchmark.py, repeat=1); excludes live Whisper ASR, Kokoro TTS, and 16 GiB swap overhead.</text>
+  <text x="28" y="686" class="t-footer">Critical = unconfirmed door lock unlock, breaker shutoff, or prompt-injection breach. Public refs: bench.haglotech.com (HomeCommand Bench v2.1, 2026-12-22).</text>
+</svg>
