@@ -153,7 +153,7 @@ import VisionKit
                     return
                 }
                 pairing = pair
-                status = "已恢复配对，按住说话或输入文字"
+                status = "已恢复配对，按住流光云团说话"
                 persistent.connect(to: pair)
             }
         } catch {
@@ -176,7 +176,7 @@ import VisionKit
         if localVoiceEnabled {
             return realtimeModelName.isEmpty ? "已连接 · 本地语音" : "已连接 · 本地语音 · \(realtimeModelName)"
         }
-        return "已连接 Mac，按住说话或输入文字"
+        return "已连接 Mac，按住流光云团说话"
     }
 
     func onSceneActive() {
@@ -312,7 +312,7 @@ import VisionKit
                 try PairingStore.save(JSONEncoder().encode(newPair))
                 self.history = Timeline()
                 self.pairing = newPair
-                self.status = "连接成功，按住说话或输入文字"
+                self.status = "连接成功，按住流光云团说话"
                 self.persistent.connect(to: newPair)
                 self.sendIdentify(for: newPair)
                 self.voice.warmUp()
@@ -336,7 +336,7 @@ import VisionKit
             AVAudioApplication.requestRecordPermission { granted in
                 Task { @MainActor in
                     self.held = false
-                    self.status = granted ? "已授权，请重新按住说话" : "请在设置中允许麦克风"
+                    self.status = granted ? "已授权，请重新按住云团说话" : "请在设置中允许麦克风"
                     if granted { self.voice.warmUp() }
                 }
             }
@@ -762,93 +762,6 @@ import VisionKit
     }
 }
 
-private struct PressToTalkPad: UIViewRepresentable {
-    var onPress: () -> Void
-    var onCancelChange: (Bool) -> Void
-    var onRelease: (Bool) -> Void
-
-    func makeUIView(context: Context) -> TouchPadView {
-        let view = TouchPadView()
-        view.backgroundColor = .clear
-        view.isMultipleTouchEnabled = false
-        view.isExclusiveTouch = true
-        updateCallbacks(view)
-        return view
-    }
-
-    func updateUIView(_ uiView: TouchPadView, context: Context) {
-        updateCallbacks(uiView)
-    }
-
-    private func updateCallbacks(_ view: TouchPadView) {
-        view.onPress = onPress
-        view.onCancelChange = onCancelChange
-        view.onRelease = onRelease
-    }
-
-    final class TouchPadView: UIView {
-        var onPress: (() -> Void)?
-        var onCancelChange: ((Bool) -> Void)?
-        var onRelease: ((Bool) -> Void)?
-
-        private let impact = UIImpactFeedbackGenerator(style: .light)
-        private let selection = UISelectionFeedbackGenerator()
-        private var startY: CGFloat = 0
-        private var active = false
-        private var cancelling = false
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            if window != nil {
-                impact.prepare()
-            }
-        }
-
-        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-            guard !active, let touch = touches.first else { return }
-            active = true
-            cancelling = false
-            startY = touch.location(in: window).y
-            impact.impactOccurred()
-            impact.prepare()
-            onPress?()
-        }
-
-        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-            guard active, let touch = touches.first else { return }
-            let nowCancelling = (touch.location(in: window).y - startY) < -65
-            if nowCancelling != cancelling {
-                cancelling = nowCancelling
-                selection.selectionChanged()
-                selection.prepare()
-                onCancelChange?(cancelling)
-            }
-        }
-
-        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-            guard active else { return }
-            let finalCancel: Bool
-            if let touch = touches.first {
-                finalCancel = (touch.location(in: window).y - startY) < -65
-            } else {
-                finalCancel = cancelling
-            }
-            active = false
-            cancelling = false
-            onCancelChange?(false)
-            onRelease?(finalCancel)
-        }
-
-        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-            guard active else { return }
-            active = false
-            cancelling = false
-            onCancelChange?(false)
-            onRelease?(true)
-        }
-    }
-}
-
 private struct Scanner: UIViewControllerRepresentable {
     let found: (Pairing) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(found) }
@@ -892,6 +805,7 @@ private struct RemoteScreen: View {
     @State private var scan = false
     @State private var draft = ""
     @State private var keyboard = false
+    @State private var orbPressed = false
     @State private var cancelling = false
     @State private var clear = false
     @State private var scanError: String?
@@ -908,8 +822,53 @@ private struct RemoteScreen: View {
         phone.sending || phone.stopping || phone.held || phone.pending != nil || phone.scene != nil
     }
     private var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var haloActive: Bool {
-        phone.recording || phone.speaking || phone.talk.enabled || phone.verifying
+    private var isHeroLayout: Bool {
+        phone.history.turns.isEmpty || (phone.history.turns.count == 1 && phone.recording)
+    }
+
+    private var orbState: NebulaOrbVisualState {
+        let latestTurn = phone.history.turns.last
+        return NebulaOrbStateResolver.resolve(.init(
+            isRecording: phone.recording,
+            isCancelling: cancelling,
+            isSpeaking: phone.speaking,
+            isSending: phone.sending,
+            isVerifying: phone.verifying,
+            isHandsFreeEnabled: phone.talk.enabled,
+            isHandsFreeListening: phone.talk.listening,
+            activeStage: latestTurn?.stage,
+            activeActivity: latestTurn?.activity,
+            isConnected: phone.connectionState == .connected,
+            hasPendingDecision: phone.pending != nil || phone.scene != nil,
+            errorHint: phone.errorHint,
+            connectionError: phone.connectionState == .disconnected ? phone.persistent.lastError : nil
+        ))
+    }
+
+    private var orbStatusLine: String {
+        if !phone.talk.hint.isEmpty && !phone.recording && !phone.sending && !phone.speaking {
+            return phone.talk.hint
+        }
+        return NebulaOrbStateResolver.statusLine(
+            for: orbState,
+            handsFreeEnabled: phone.talk.enabled,
+            isCompact: !isHeroLayout
+        )
+    }
+
+    private var orbStatusColor: Color {
+        switch orbState {
+        case .idle:
+            return Palette.subtle
+        case .listening(let isCancelling):
+            return isCancelling ? Color.orange : Palette.aqua
+        case .working:
+            return Color(red: 0.68, green: 0.86, blue: 1.0)
+        case .speaking:
+            return Color(red: 1.0, green: 0.84, blue: 0.48)
+        case .offlineOrWarning:
+            return Color.orange
+        }
     }
 
     private func compose(_ value: String? = nil) {
@@ -987,14 +946,14 @@ private struct RemoteScreen: View {
                 }.disabled(locked)
                 Text("仅需配对一次，之后自动恢复").font(.footnote).foregroundStyle(Palette.subtle).padding(.top, 15)
             } else {
-                if phone.history.turns.isEmpty {
-                    suggestions
+                if isHeroLayout {
+                    heroCanvas
                 } else {
                     RemoteThread(history: phone.history) { question, jpeg, onDelivery in
                         phone.sendImageQuestion(question, jpeg: jpeg, onDeliveryChange: onDelivery)
                     }
                 }
-                controls.padding(.top, 12)
+                controls.padding(.top, isHeroLayout ? 4 : 8)
             }
         }
         .padding(.horizontal, 22).padding(.bottom, 12)
@@ -1011,6 +970,7 @@ private struct RemoteScreen: View {
                 phone.onSceneActive()
             } else {
                 phone.onSceneInactive(background: phase == .background)
+                orbPressed = false
                 cancelling = false
             }
         }
@@ -1170,9 +1130,12 @@ private struct RemoteScreen: View {
             ScrollView {
                 VStack(spacing: 0) {
                     Spacer(minLength: 10)
-                    VoiceHalo(active: phone.verifying, level: 0)
-                        .scaleEffect(geo.size.height < 560 ? 0.71 : 1)
-                        .frame(height: geo.size.height < 560 ? 190 : 260)
+                    LivingNebulaOrbView(
+                        state: phone.verifying ? .working(kind: .thinking, label: "正在验证配对…") : .idle,
+                        level: 0,
+                        diameter: geo.size.height < 560 ? 176 : 228,
+                        isForeground: phase == .active
+                    )
                     Text("连接你的 Mac").font(.largeTitle.bold()).padding(.top, 14)
                     Text("用声音控制家里的灯光、影音和应用")
                         .font(.subheadline).foregroundStyle(Palette.subtle).padding(.top, 10)
@@ -1199,31 +1162,29 @@ private struct RemoteScreen: View {
         }
     }
 
-    private var suggestions: some View {
+    private var heroCanvas: some View {
         GeometryReader { geo in
             ScrollView {
-                VStack(spacing: 0) {
-                    Spacer(minLength: 8)
-                    VoiceHalo(active: haloActive, level: phone.audioLevel)
-                        .scaleEffect(geo.size.height < 510 ? 0.53 : 0.89)
-                        .frame(height: geo.size.height < 510 ? 140 : 234)
-                    Text(phone.recording ? "我在听…" : phone.speaking ? "Jarvis 正在说…" : phone.talk.enabled ? "我在听" : "想做点什么？")
-                        .font(.title.bold())
-                    Text(phone.talk.enabled
-                         ? "说「贾维斯」唤醒，回答后可直接追问"
-                         : (phone.localVoiceEnabled && !phone.realtimeEnabled
-                            ? "本地语音已就绪 · 按住说话，支持随时打断"
-                            : "按住立即说话，支持随时打断"))
-                        .font(.subheadline).foregroundStyle(Palette.subtle).padding(.top, 9)
-                    Spacer(minLength: 24)
-                    VStack(spacing: 10) {
+                VStack(spacing: 14) {
+                    Spacer(minLength: geo.size.height < 360 ? 8 : 22)
+                    Text("想做点什么？")
+                        .font(.title2.bold())
+                        .foregroundStyle(.white.opacity(phone.recording ? 0.25 : 0.92))
+                    VStack(spacing: 9) {
                         suggestion("lightbulb.fill", .orange, "客厅的灯开着吗")
                         suggestion("play.rectangle.fill", .indigo, "打开腾讯视频，播放三体")
                         suggestion("macwindow", .cyan, "把当前窗口放到左半屏")
-                    }.disabled(locked).padding(.bottom, 18)
-                    Spacer(minLength: 4)
-                }.frame(maxWidth: .infinity, minHeight: geo.size.height)
-            }.scrollBounceBehavior(.basedOnSize).scrollDismissesKeyboard(.interactively)
+                    }
+                    .disabled(locked)
+                    .opacity(phone.recording ? 0.22 : 1.0)
+                    .animation(.easeInOut(duration: 0.2), value: phone.recording)
+                    Spacer(minLength: 8)
+                }
+                .frame(maxWidth: .infinity, minHeight: geo.size.height)
+            }
+            .scrollIndicators(.hidden)
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDismissesKeyboard(.interactively)
         }
     }
 
@@ -1234,83 +1195,186 @@ private struct RemoteScreen: View {
                 Text(title).foregroundStyle(.white).font(.callout)
                 Spacer()
                 Image(systemName: "arrow.up.left").font(.footnote).foregroundStyle(Palette.subtle)
-            }.padding(.horizontal, 17).padding(.vertical, 15).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 17))
+            }.padding(.horizontal, 16).padding(.vertical, 13).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
         }.buttonStyle(.plain).accessibilityHint("填入输入框，可编辑后发送")
     }
 
+    private var orbAccessibilityLabel: String {
+        switch orbState {
+        case .idle:
+            return "Jarvis 流光云团，待机中"
+        case .listening(let isCancelling):
+            return isCancelling ? "松手取消语音输入" : "正在聆听语音"
+        case .working(_, let label):
+            return "Jarvis 工作中，\(label)"
+        case .speaking:
+            return "Jarvis 正在说话"
+        case .offlineOrWarning(let label):
+            return "状态提示，\(label)"
+        }
+    }
+
+    private func handleOrbIdleTap() {
+        if phone.connectionState == .disconnected {
+            phone.persistent.resumeFromBackground()
+            return
+        }
+        guard !locked || phone.talk.enabled else { return }
+        Task { await phone.toggleTalk() }
+    }
+
+    private var unifiedOrbStage: some View {
+        let orbDiameter: CGFloat = isHeroLayout ? 200 : 108
+        let canInteract = phone.pairing != nil && !phone.verifying && phone.pending == nil && phone.scene == nil
+        return VStack(spacing: isHeroLayout ? 10 : 6) {
+            ZStack {
+                LivingNebulaOrbView(
+                    state: orbState,
+                    level: phone.audioLevel,
+                    diameter: orbDiameter,
+                    isPressed: orbPressed,
+                    isForeground: phase == .active
+                )
+            }
+            .frame(width: orbDiameter, height: orbDiameter)
+            .contentShape(Circle())
+            .overlay {
+                OrbTouchSurface(
+                    isBusy: orbState.isBusy,
+                    enabled: canInteract,
+                    onVisualPressChange: { pressed in
+                        orbPressed = pressed
+                    },
+                    onCancelZoneChange: { inCancelZone in
+                        cancelling = phone.recording && inCancelZone
+                    },
+                    onBeginHoldVoice: {
+                        keyboard = false
+                        writing = false
+                        phone.begin()
+                    },
+                    onEndHoldVoice: { cancel in
+                        cancelling = false
+                        phone.end(cancel: cancel)
+                    },
+                    onTapInterrupt: {
+                        phone.stop()
+                    },
+                    onTapIdle: {
+                        handleOrbIdleTap()
+                    }
+                )
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(orbAccessibilityLabel)
+            .accessibilityHint(
+                phone.recording
+                    ? "双击发送语音，或使用取消录音操作"
+                    : (orbState.isBusy ? "双击立即打断停止" : "按住说话，或双击切换免按键对话")
+            )
+            .accessibilityAction {
+                if phone.recording || phone.held {
+                    phone.end(cancel: false)
+                } else if orbState.isBusy {
+                    phone.stop()
+                } else {
+                    phone.begin()
+                }
+            }
+            .accessibilityAction(named: "取消录音") {
+                phone.cancelRecording()
+            }
+
+            Text(orbStatusLine)
+                .font(isHeroLayout ? .subheadline.weight(.medium) : .caption.weight(.medium))
+                .foregroundStyle(orbStatusColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 8)
+                .animation(.easeInOut(duration: 0.2), value: orbStatusLine)
+        }
+    }
+
+    private var floatingCapsuleToolbar: some View {
+        HStack(spacing: 14) {
+            Button { compose() } label: {
+                capsuleIcon("keyboard", active: !draft.isEmpty)
+            }
+            .accessibilityLabel("输入文字")
+            .disabled(locked)
+
+            Menu {
+                Button { openCameraForQuestion() } label: { Label("拍照提问", systemImage: "camera") }
+                Button { showPhotoPicker = true } label: { Label("从相册选图", systemImage: "photo") }
+            } label: {
+                capsuleIcon("camera.fill")
+            }
+            .accessibilityLabel("拍照或选图提问")
+            .disabled(locked)
+
+            Button {
+                if phone.talk.enabled { phone.talk.stop() }
+                writing = false
+                showBlankSketch = true
+            } label: {
+                capsuleIcon("scribble.variable")
+            }
+            .accessibilityLabel("打开涂鸦画板")
+            .disabled(phone.pairing == nil || phone.recording)
+
+            Button { Task { await phone.toggleTalk() } } label: {
+                capsuleIcon(phone.talk.enabled ? "waveform.circle.fill" : "waveform", active: phone.talk.enabled)
+            }
+            .accessibilityLabel(phone.talk.enabled ? "关闭免按键" : "开启免按键")
+            .disabled(!phone.talk.enabled && locked)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(
+            Capsule(style: .continuous)
+                .fill(Palette.panel.opacity(0.88))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(.white.opacity(0.09), lineWidth: 1)
+                )
+        )
+        .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+    }
+
+    private func capsuleIcon(_ name: String, active: Bool = false) -> some View {
+        Image(systemName: name)
+            .font(.callout.weight(.medium))
+            .frame(width: 40, height: 40)
+            .foregroundStyle(active ? Palette.ink : Color.white.opacity(0.92))
+            .background(active ? Palette.aqua : Color.white.opacity(0.06), in: Circle())
+    }
+
     @ViewBuilder private var controls: some View {
-        VStack(spacing: 11) {
+        VStack(spacing: 12) {
             if let name = phone.scene, !phone.sending {
+                unifiedOrbStage
                 decision("运行「" + name + "」", approve: { phone.openScene(name) }, cancel: {
                     phone.scene = nil; phone.feedback = nil; phone.status = "已取消"
                 })
             } else if let id = phone.pending {
+                unifiedOrbStage
                 decision("确认执行", approve: { phone.confirmPending(id) }, cancel: { phone.cancelPending(id) })
-            } else if phone.verifying {
-                ProgressView("正在验证配对…")
+            } else if keyboard && !phone.sending && !phone.speaking && !phone.recording {
+                textBar
             } else {
-                if phone.recording {
-                    HStack(spacing: 10) {
-                        VoiceLevelBar(level: phone.audioLevel, cancelling: cancelling)
-                        Text(cancelling ? "松开取消" : "松开发送 · 上滑取消")
-                    }.foregroundStyle(cancelling ? Color.orange : Palette.aqua).font(.subheadline.weight(.medium))
-                } else if phone.sending || phone.speaking {
-                    Button { phone.stop() } label: {
-                        Label(phone.speaking ? "打断播报" : "停止当前任务", systemImage: "stop.circle.fill")
-                            .font(.callout.bold()).frame(minHeight: 40).padding(.horizontal, 16)
-                            .background(.red.opacity(0.14), in: Capsule()).foregroundStyle(.red)
-                    }.disabled(phone.stopping)
-                } else if !phone.talk.hint.isEmpty {
-                    Text(phone.talk.hint).font(.footnote).foregroundStyle(phone.talk.enabled ? Palette.aqua : .orange)
-                } else if phone.connectionState != .connected {
-                    RemoteStatusBanner(
-                        message: phone.persistent.lastError ?? "与 Mac 断开连接，正在重连…",
-                        isError: true
-                    )
-                } else if let hint = phone.errorHint, !hint.isEmpty {
-                    RemoteStatusBanner(message: hint, isError: true)
-                }
-                if keyboard && !phone.sending && !phone.speaking {
-                    textBar
-                } else {
-                    HStack(spacing: 10) {
-                        Button { compose() } label: {
-                            icon("keyboard", active: !draft.isEmpty)
-                        }.accessibilityLabel("输入文字").disabled(locked)
-                        Menu {
-                            Button { openCameraForQuestion() } label: { Label("拍照提问", systemImage: "camera") }
-                            Button { showPhotoPicker = true } label: { Label("从相册选图", systemImage: "photo") }
-                        } label: {
-                            icon("camera.fill")
-                        }.accessibilityLabel("拍照或选图提问").disabled(locked)
-                        Button {
-                            if phone.talk.enabled { phone.talk.stop() }
-                            writing = false
-                            showBlankSketch = true
-                        } label: {
-                            icon("scribble.variable")
-                        }.accessibilityLabel("打开涂鸦画板").disabled(phone.pairing == nil || phone.recording)
-                        holdButton
-                        Button { Task { await phone.toggleTalk() } } label: {
-                            icon(phone.talk.enabled ? "waveform.circle.fill" : "waveform", active: phone.talk.enabled)
-                        }.accessibilityLabel(phone.talk.enabled ? "关闭免按键" : "开启免按键")
-                            .disabled(!phone.talk.enabled && locked)
-                    }.buttonStyle(.plain)
-                    HStack(spacing: 10) {
-                        Text("键盘").frame(width: 44)
-                        Text("拍图").frame(width: 44)
-                        Text("涂鸦").frame(width: 44)
-                        Spacer()
-                        Text(phone.talk.enabled ? "免按键中" : "免按键").frame(width: 50)
-                    }.font(.caption).foregroundStyle(Palette.subtle)
-                }
+                unifiedOrbStage
+                floatingCapsuleToolbar
+                    .opacity(phone.recording ? 0.35 : 1.0)
+                    .animation(.easeInOut(duration: 0.2), value: phone.recording)
             }
         }.multilineTextAlignment(.center)
     }
 
     private var textBar: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            Button { keyboard = false; writing = false } label: { icon("mic.fill") }.accessibilityLabel("切换到按住说话")
+            Button { keyboard = false; writing = false } label: { icon("sparkles") }.accessibilityLabel("返回流光云团")
             TextField("输入指令", text: $draft, axis: .vertical)
                 .lineLimit(1...4).focused($writing).multilineTextAlignment(.leading)
                 .padding(.vertical, 13).padding(.leading, 16)
@@ -1328,30 +1392,6 @@ private struct RemoteScreen: View {
         Image(systemName: name).font(.callout.weight(.medium)).frame(width: 44, height: 44)
             .foregroundStyle(active ? Palette.ink : Color.white)
             .background(active ? Palette.aqua : Palette.panel, in: Circle())
-    }
-
-    private var holdButton: some View {
-        Label(phone.recording ? (cancelling ? "松开取消" : "正在听") : (phone.sending || phone.speaking) ? "按住打断" : "按住说话",
-              systemImage: phone.recording ? "waveform" : "mic.fill")
-            .font(.headline).foregroundStyle(Palette.ink).frame(maxWidth: .infinity, minHeight: 58)
-            .background(cancelling ? Color.orange : Palette.aqua, in: Capsule())
-            .contentShape(Capsule())
-            .overlay {
-                PressToTalkPad(
-                    onPress: { phone.begin() },
-                    onCancelChange: { cancelling = phone.recording && $0 },
-                    onRelease: { cancel in
-                        cancelling = false
-                        phone.end(cancel: cancel)
-                    }
-                )
-            }
-            .accessibilityAddTraits(.isButton)
-            .accessibilityHint(phone.recording ? "双击发送，或使用取消录音操作" : "双击开始录音，再次双击发送")
-            .accessibilityAction {
-                if phone.held { phone.end(cancel: false) } else { phone.begin() }
-            }
-            .accessibilityAction(named: "取消录音") { phone.cancelRecording() }
     }
 
     private func decision(_ title: String, approve: @escaping () -> Void, cancel: @escaping () -> Void) -> some View {

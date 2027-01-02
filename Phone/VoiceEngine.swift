@@ -1,8 +1,93 @@
 import AVFoundation
 import Foundation
 
+/// Pure, deterministic speaker-routing and soft-clipping gain policy for iPhone full-duplex voice.
+/// Ensures internal speaker playback stays loud and never silently falls back to the low-power top earpiece,
+/// while faithfully respecting external Bluetooth headsets, wired headphones, AirPlay, USB audio, and CarPlay.
+enum PhoneAudioRoutePolicy {
+    /// Gain applied to normalized Float32 downlink PCM before soft-clipping (`~+3.2 dB` on speech).
+    static let playbackGain: Float = 1.45
+
+    /// Built-in internal ports (anything outside this set represents an external audio output device).
+    private static let builtInOutputRawValues: Set<String> = [
+        AVAudioSession.Port.builtInReceiver.rawValue,
+        AVAudioSession.Port.builtInSpeaker.rawValue
+    ]
+
+    /// Explicit external output ports that must never be overridden by `.speaker`.
+    private static let explicitExternalOutputRawValues: Set<String> = [
+        AVAudioSession.Port.bluetoothHFP.rawValue,
+        AVAudioSession.Port.bluetoothA2DP.rawValue,
+        AVAudioSession.Port.bluetoothLE.rawValue,
+        AVAudioSession.Port.headphones.rawValue,
+        AVAudioSession.Port.headsetMic.rawValue,
+        AVAudioSession.Port.airPlay.rawValue,
+        AVAudioSession.Port.carAudio.rawValue,
+        AVAudioSession.Port.usbAudio.rawValue,
+        AVAudioSession.Port.lineOut.rawValue,
+        AVAudioSession.Port.HDMI.rawValue
+    ]
+
+    /// Returns `true` when any active output port is an external headphone/Bluetooth/external device.
+    static func hasExternalAudioOutput(outputPorts: [AVAudioSession.Port]) -> Bool {
+        hasExternalAudioOutput(portRawValues: outputPorts.map(\.rawValue))
+    }
+
+    static func hasExternalAudioOutput(portRawValues: [String]) -> Bool {
+        for raw in portRawValues {
+            if explicitExternalOutputRawValues.contains(raw) || !builtInOutputRawValues.contains(raw) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` when there is no external headphone/Bluetooth output, so `.speaker` should be enforced.
+    static func shouldForceSpeaker(outputPorts: [AVAudioSession.Port]) -> Bool {
+        shouldForceSpeaker(portRawValues: outputPorts.map(\.rawValue))
+    }
+
+    static func shouldForceSpeaker(portRawValues: [String]) -> Bool {
+        !hasExternalAudioOutput(portRawValues: portRawValues)
+    }
+
+    /// Returns `true` when no external output is active AND the route has drifted off `.builtInSpeaker`
+    /// (for example to `.builtInReceiver` or an empty route), requiring a `.speaker` override reassertion.
+    /// Returns `false` when already purely on `.builtInSpeaker` so route-change listeners never loop.
+    static func needsSpeakerReassertion(outputPorts: [AVAudioSession.Port]) -> Bool {
+        needsSpeakerReassertion(portRawValues: outputPorts.map(\.rawValue))
+    }
+
+    static func needsSpeakerReassertion(portRawValues: [String]) -> Bool {
+        guard shouldForceSpeaker(portRawValues: portRawValues) else { return false }
+        if portRawValues.isEmpty { return true }
+        return portRawValues.contains { $0 != AVAudioSession.Port.builtInSpeaker.rawValue }
+    }
+
+    /// Converts a signed 16-bit PCM sample to Float32 with smooth `tanh` soft-limiting gain boost.
+    /// Preserves zero crossing, strict antisymmetry, and `(-1.0, 1.0)` headroom without harsh digital clipping.
+    @inline(__always)
+    static func boostedFloatSample(fromLittleEndianInt16 sample: Int16, gain: Float = playbackGain) -> Float {
+        let normalized = Float(Int16(littleEndian: sample)) * (1.0 / 32768.0)
+        return tanhf(normalized * gain)
+    }
+}
+
+private final class OneShotPCMInput: @unchecked Sendable {
+    private var buffer: AVAudioPCMBuffer?
+
+    init(buffer: AVAudioPCMBuffer) {
+        self.buffer = buffer
+    }
+
+    func take() -> AVAudioPCMBuffer? {
+        defer { buffer = nil }
+        return buffer
+    }
+}
+
 /// Foreground pre-warmed 24 kHz full-duplex voice engine for iPhone.
-/// - Manages AVAudioSession (.playAndRecord, .voiceChat hardware AEC) & AVAudioEngine strictly on a dedicated serial queue.
+/// - Manages AVAudioSession (.playAndRecord, .videoChat hardware AEC + explicit loudspeaker routing) & AVAudioEngine strictly on a dedicated serial queue.
 /// - Never touches AVAudioSession or AVAudioEngine synchronously on @MainActor.
 /// - Uses an atomic capture gate so standby transmits zero silence packets, while press-to-talk opens immediately (<30 ms).
 final class VoiceEngine: @unchecked Sendable {
@@ -121,6 +206,8 @@ final class VoiceEngine: @unchecked Sendable {
             self.converter?.reset()
             if needStart || !self.engine.isRunning {
                 self.configureAndStartOnAudioQueue(rebuildTap: false)
+            } else {
+                self.reassertSpeakerRouteIfNeededOnAudioQueue()
             }
         }
     }
@@ -166,7 +253,7 @@ final class VoiceEngine: @unchecked Sendable {
         }
     }
 
-    /// Schedules a 24 kHz mono Int16 PCM downlink chunk onto AVAudioPlayerNode.
+    /// Schedules a 24 kHz mono Int16 PCM downlink chunk onto AVAudioPlayerNode with soft-clipped gain boost.
     func enqueuePlayback(_ pcm: Data) {
         let sampleCount = pcm.count / 2
         guard sampleCount > 0 else { return }
@@ -192,16 +279,17 @@ final class VoiceEngine: @unchecked Sendable {
             var sumSquares: Float = 0
             pcm.withUnsafeBytes { raw in
                 let src = raw.bindMemory(to: Int16.self)
-                let scale: Float = 1.0 / 32768.0
                 for i in 0..<sampleCount {
-                    let f = Float(Int16(littleEndian: src[i])) * scale
-                    dst[i] = f
-                    sumSquares += f * f
+                    let y = PhoneAudioRoutePolicy.boostedFloatSample(fromLittleEndianInt16: src[i])
+                    dst[i] = y
+                    sumSquares += y * y
                 }
             }
             let rms = sqrt(sumSquares / Float(sampleCount))
             if !self.warmed || !self.engine.isRunning {
                 self.configureAndStartOnAudioQueue(rebuildTap: false)
+            } else {
+                self.reassertSpeakerRouteIfNeededOnAudioQueue()
             }
             guard self.playerAttached, self.engine.isRunning else {
                 self.decrementPending(epoch: epoch)
@@ -209,7 +297,8 @@ final class VoiceEngine: @unchecked Sendable {
             }
             // Conversion and hardware setup may have overlapped an interrupt.
             self.playback.ifCurrent(epoch) {
-                self.notifyLevel(min(1.0, rms * 4.2), force: false)
+                self.playerNode.volume = 1.0
+                self.notifyLevel(min(1.0, rms * 3.8), force: false)
                 if !self.playerNode.isPlaying { self.playerNode.play() }
                 self.playerActive = true
                 self.playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -230,29 +319,58 @@ final class VoiceEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Audio Queue Internals
+    // MARK: - Audio Queue Internals & Speaker Route Guard
+
+    /// Deterministic speaker guard: forces `.speaker` whenever no external headphone/Bluetooth output is connected,
+    /// and clears the override (`.none`) when an external output is present.
+    private func enforceSpeakerRouteOnAudioQueue(session: AVAudioSession, forceWhenInternal: Bool) {
+        let outputPorts = session.currentRoute.outputs.map(\.portType)
+        if PhoneAudioRoutePolicy.shouldForceSpeaker(outputPorts: outputPorts) {
+            if forceWhenInternal || PhoneAudioRoutePolicy.needsSpeakerReassertion(outputPorts: outputPorts) {
+                try? session.overrideOutputAudioPort(.speaker)
+            }
+        } else if forceWhenInternal {
+            try? session.overrideOutputAudioPort(.none)
+        }
+    }
+
+    private func reassertSpeakerRouteIfNeededOnAudioQueue() {
+        let session = AVAudioSession.sharedInstance()
+        let outputPorts = session.currentRoute.outputs.map(\.portType)
+        if PhoneAudioRoutePolicy.needsSpeakerReassertion(outputPorts: outputPorts) {
+            try? session.overrideOutputAudioPort(.speaker)
+        }
+    }
 
     private func configureAndStartOnAudioQueue(rebuildTap: Bool) {
-        if !rebuildTap, warmed, engine.isRunning { return }
+        if !rebuildTap, warmed, engine.isRunning {
+            reassertSpeakerRouteIfNeededOnAudioQueue()
+            return
+        }
         lock.withLock { configuring = true }
         defer { lock.withLock { configuring = false } }
 
         let session = AVAudioSession.sharedInstance()
         do {
+            // `.videoChat` keeps hardware AEC for barge-in while driving the full-power loudspeaker path
+            // (avoiding `.voiceChat`'s earpiece fallback and 6-10 dB voice-call attenuation).
             try session.setCategory(
                 .playAndRecord,
-                mode: .voiceChat,
-                options: [.defaultToSpeaker, .allowBluetoothHFP]
+                mode: .videoChat,
+                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
             )
             try? session.setPreferredSampleRate(24000)
             try? session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true)
+            enforceSpeakerRouteOnAudioQueue(session: session, forceWhenInternal: true)
 
             if !playerAttached {
                 engine.attach(playerNode)
                 engine.connect(playerNode, to: engine.mainMixerNode, format: outputFormat)
                 playerAttached = true
             }
+            playerNode.volume = 1.0
+            engine.mainMixerNode.outputVolume = 1.0
 
             if rebuildTap, tapInstalled {
                 engine.inputNode.removeTap(onBus: 0)
@@ -274,6 +392,8 @@ final class VoiceEngine: @unchecked Sendable {
                 engine.prepare()
                 try engine.start()
             }
+            // Re-verify speaker route after engine start in case Core Audio settled on `.builtInReceiver`.
+            reassertSpeakerRouteIfNeededOnAudioQueue()
             lock.withLock { self.warmed = true }
         } catch {
             lock.withLock { self.warmed = false }
@@ -289,16 +409,15 @@ final class VoiceEngine: @unchecked Sendable {
         let capacity = AVAudioFrameCount(max(512, Int(ceil(Double(buffer.frameLength) * ratio)) + 64))
         guard let out = AVAudioPCMBuffer(pcmFormat: captureFormat, frameCapacity: capacity) else { return }
 
-        var consumed = false
+        let inputState = OneShotPCMInput(buffer: buffer)
         var err: NSError?
         let status = conv.convert(to: out, error: &err) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .noDataNow
-                return nil
+            if let next = inputState.take() {
+                outStatus.pointee = .haveData
+                return next
             }
-            consumed = true
-            outStatus.pointee = .haveData
-            return buffer
+            outStatus.pointee = .noDataNow
+            return nil
         }
         guard status != .error, err == nil, out.frameLength > 0,
               let ptr = out.int16ChannelData?[0] else { return }
@@ -393,15 +512,26 @@ final class VoiceEngine: @unchecked Sendable {
         guard let info = notification.userInfo,
               let raw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
-        // Only rebuild on actual hardware attach/detach. Ignore .override/.categoryChange which our own setCategory triggers.
-        guard reason == .newDeviceAvailable || reason == .oldDeviceUnavailable else { return }
-        let shouldRebuild = lock.withLock { foreground && !configuring }
-        guard shouldRebuild else { return }
-        audioQueue.async { [weak self] in
-            guard let self else { return }
-            self.interruptPlayback()
-            if self.engine.isRunning { self.engine.stop() }
-            self.configureAndStartOnAudioQueue(rebuildTap: true)
+        let isForegroundAndIdle = lock.withLock { foreground && !configuring }
+        guard isForegroundAndIdle else { return }
+
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable:
+            // Hardware attached or detached: rebuild tap and re-apply deterministic speaker/headphone guard.
+            audioQueue.async { [weak self] in
+                guard let self else { return }
+                self.interruptPlayback()
+                if self.engine.isRunning { self.engine.stop() }
+                self.configureAndStartOnAudioQueue(rebuildTap: true)
+            }
+        case .categoryChange, .override, .routeConfigurationChange, .wakeFromSleep, .noSuitableRouteForCategory:
+            // Guard against silent iOS drift back to `.builtInReceiver` without tearing down the engine
+            // and without looping when already on `.builtInSpeaker` or external headphones.
+            audioQueue.async { [weak self] in
+                self?.reassertSpeakerRouteIfNeededOnAudioQueue()
+            }
+        default:
+            break
         }
     }
 }
