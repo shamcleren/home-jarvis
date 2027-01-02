@@ -884,6 +884,7 @@ public final class Client {
     private var link: NWConnection?
     private var deadline: Task<Void,Never>?
     private var waitingFallback: Task<Void,Never>?
+    private var currentAttemptReady = false
     public private(set) var failure: String?
     public private(set) var lastUsedRoute: PersistentClient.Route = .lan
     public var lanConnectTimeout: Duration = .milliseconds(1500)
@@ -907,6 +908,7 @@ public final class Client {
         waitingFallback = nil
         link?.cancel()
         link = nil
+        currentAttemptReady = false
         switch request {
         case .live: voiceQueue = []; capturing = true; dictating = false
         case .dictation: voiceQueue = []; capturing = true; dictating = true
@@ -926,6 +928,7 @@ public final class Client {
         waitingFallback?.cancel()
         waitingFallback = nil
         link?.cancel()
+        currentAttemptReady = false
 
         let targetHost = useRemote ? (pair.remoteHost ?? pair.host) : pair.host
         lastUsedRoute = useRemote ? .remote : .lan
@@ -936,7 +939,6 @@ public final class Client {
         )
         link = connection
 
-        var didBecomeReady = false
         let offline = hasRemote
             ? "连不上 Mac。请确认 Mac 已唤醒、家庭助手在运行，以及局域网或 Tailscale 远程网络正常。"
             : "连不上 Mac。请确认 Mac 已唤醒、家庭助手在运行、两端同一网络。地址或配对码变更后请重新扫码。"
@@ -948,6 +950,7 @@ public final class Client {
             self.waitingFallback?.cancel()
             self.waitingFallback = nil
             self.link = nil
+            self.currentAttemptReady = false
             self.voiceQueue = nil
             self.capturing = false
             self.failure = error
@@ -955,13 +958,14 @@ public final class Client {
             done(reply)
         }
 
-        let fallbackToRemote: @MainActor () -> Void = { [weak self, weak connection] in
-            guard let self, let connection, self.link === connection, !didBecomeReady, hasRemote, !useRemote else { return }
+        let fallbackToRemote: @MainActor @Sendable () -> Void = { [weak self, weak connection] in
+            guard let self, let connection, self.link === connection, !self.currentAttemptReady, hasRemote, !useRemote else { return }
             self.deadline?.cancel()
             self.deadline = nil
             self.waitingFallback?.cancel()
             self.waitingFallback = nil
             self.link = nil
+            self.currentAttemptReady = false
             connection.cancel()
             self.attemptSend(data: data, to: pair, port: port, useRemote: true, hasRemote: hasRemote,
                              progress: progress, done: done)
@@ -971,7 +975,7 @@ public final class Client {
         deadline = Task { @MainActor [weak self, weak connection] in
             do { try await Task.sleep(for: connectTimeout) } catch { return }
             guard let self, let connection, self.link === connection else { return }
-            if hasRemote && !useRemote && !didBecomeReady {
+            if hasRemote && !useRemote && !self.currentAttemptReady {
                 fallbackToRemote()
             } else {
                 complete(nil, offline)
@@ -983,7 +987,7 @@ public final class Client {
                 guard let self, let connection, self.link === connection else { return }
                 switch state {
                 case .ready:
-                    didBecomeReady = true
+                    self.currentAttemptReady = true
                     self.waitingFallback?.cancel()
                     self.waitingFallback = nil
                     self.arm(seconds: 8, message: "Mac 已连接但未回执，请检查家庭助手。", complete: complete)
@@ -995,16 +999,16 @@ public final class Client {
                         for frame in frames { Packet.send(frame, on: connection) {} }
                     }
                 case .waiting:
-                    if hasRemote && !useRemote && !didBecomeReady && self.waitingFallback == nil {
+                    if hasRemote && !useRemote && !self.currentAttemptReady && self.waitingFallback == nil {
                         let delay = self.lanWaitingFallbackDelay
                         self.waitingFallback = Task { @MainActor [weak self, weak connection] in
                             do { try await Task.sleep(for: delay) } catch { return }
-                            guard let self, let connection, self.link === connection, !didBecomeReady else { return }
+                            guard let self, let connection, self.link === connection, !self.currentAttemptReady else { return }
                             fallbackToRemote()
                         }
                     }
                 case .failed(let error):
-                    if hasRemote && !useRemote && !didBecomeReady {
+                    if hasRemote && !useRemote && !self.currentAttemptReady {
                         fallbackToRemote()
                     } else if case .tls = error {
                         complete(nil, "配对验证失败，请在 Mac 打开配对码并重新扫码。")
